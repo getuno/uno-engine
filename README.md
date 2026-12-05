@@ -69,7 +69,8 @@ every app. `files` is the bundle's contents with the build time zeroed. It is re
 byte-identical app bundles on any machine (three independent builds matched). `bundle` is the hash the signed
 manifest names, and it includes the build time. `code` is the shared JS or Python runtime. It is not bit-for-bit
 reproducible, because componentize-js and componentize-py write temporary paths into what they build; check their
-pinned versions instead. The live node will be redeployed from this public tree. Setup:
+pinned versions instead. Since 5 December 2026 the live node runs a pack built from this public tree (commit `cab67d0`): its `files`
+hashes match a fresh clone's for all five apps. Setup:
 [`spark/SETUP.md`](spark/SETUP.md).
 
 What a rebuild does not reproduce, by design: the operator's own keys (the node's TLS key, the pack signing key,
