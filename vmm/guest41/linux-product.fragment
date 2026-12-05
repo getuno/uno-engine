@@ -1,0 +1,143 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Gap 4.1 (docs/GUEST_KERNEL_41.md): the guest kernel of the product VMs under our cell VMM.
+# Base: libvmm's x86_64 guest config + d1/guest/linux-d1.fragment (vsock, balloon, virtio-mem, virtio-rng,
+# vmgenid, /proc/config.gz); this fragment is merged after it by
+#   scripts/d1/build-guest-kernel.sh build/product/linux guest41/linux-product.fragment     (make product-kernel)
+# and every CONFIG_...=y line here is checked in the final .config.
+# Rule: everything a Work rootfs (Ubuntu 24.04 + Docker, uno-box-agent) needs is built in (=y): the rootfs has no
+# /lib/modules for this kernel, so a module would never load.
+#
+# uname -r says which kernel a VM runs (7.1.0-uno41): the stand's checks and a Work rootfs's agent can tell
+CONFIG_LOCALVERSION="-uno41"
+# ---- devices of the cell VMM: virtio-pci (legacy + modern), already in the base; repeated so a base change is caught
+CONFIG_PCI=y
+CONFIG_PCI_MSI=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_PCI_LEGACY=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_VIRTIO_NET=y
+CONFIG_VIRTIO_CONSOLE=y
+# ---- the same kernel also boots under Firecracker (the migration period): virtio-mmio devices from the command line
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
+# ---- ACPI power: S5 power-off, the power button (PNP0C0C via the GED), the reset register
+CONFIG_ACPI=y
+CONFIG_ACPI_BUTTON=y
+# ---- vmgenid (D2) and virtio-mem (B3): from the D1 fragment; repeated so a base change is caught
+CONFIG_VMGENID=y
+CONFIG_VIRTIO_MEM=y
+CONFIG_MEMORY_HOTPLUG=y
+CONFIG_MEMORY_HOTREMOVE=y
+# ---- the Firecracker command line node-agent gives today (docs/B1_DESIGN.md §1.8): ip=... is the kernel's IP autoconfig,
+# reboot=k resets through the i8042 (the cell VMM has one too: v13/i8042.c, 0xFE = GUEST_REBOOT)
+CONFIG_IP_PNP=y
+CONFIG_SERIO_I8042=y
+CONFIG_KEYBOARD_ATKBD=y
+# ---- console: 16550 on COM1 (the cell VMM's console ring), earlyprintk
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_EARLY_PRINTK=y
+# ---- clock: PTP_KVM stays (Firecracker/KVM gives /dev/ptp0, uno-box-agent reads it there); under our VMM there is no
+# KVM paravirt interface, the driver does not bind, no /dev/ptp0 — the agent takes the time from MMDS (gap 2.4)
+CONFIG_PTP_1588_CLOCK=y
+CONFIG_PTP_1588_CLOCK_KVM=y
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_DRV_CMOS=y
+# ---- systemd (Ubuntu 24.04)
+CONFIG_DEVTMPFS=y
+CONFIG_CGROUPS=y
+CONFIG_INOTIFY_USER=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_EPOLL=y
+CONFIG_FHANDLE=y
+CONFIG_AUTOFS_FS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+CONFIG_PSI=y
+CONFIG_CRYPTO_USER_API_HASH=y
+CONFIG_UNIX_DIAG=y
+CONFIG_INET_DIAG=y
+CONFIG_NETLINK_DIAG=y
+CONFIG_PACKET=y
+CONFIG_IPV6=y
+# ---- Docker (moby contrib/check-config.sh, "generally necessary" and the parts Ubuntu 24.04's docker.io uses):
+# cgroup v2 with BPF device control, user namespaces, overlayfs, veth + bridge, iptables-nft (Ubuntu 24.04's default)
+CONFIG_NAMESPACES=y
+CONFIG_NET_NS=y
+CONFIG_PID_NS=y
+CONFIG_IPC_NS=y
+CONFIG_UTS_NS=y
+CONFIG_USER_NS=y
+CONFIG_CGROUP_CPUACCT=y
+CONFIG_CGROUP_DEVICE=y
+CONFIG_CGROUP_FREEZER=y
+CONFIG_CGROUP_SCHED=y
+CONFIG_CGROUP_PIDS=y
+CONFIG_CPUSETS=y
+CONFIG_MEMCG=y
+CONFIG_BLK_CGROUP=y
+CONFIG_BLK_DEV_THROTTLING=y
+CONFIG_CFS_BANDWIDTH=y
+CONFIG_FAIR_GROUP_SCHED=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_CGROUP_BPF=y
+CONFIG_KEYS=y
+CONFIG_POSIX_MQUEUE=y
+CONFIG_OVERLAY_FS=y
+CONFIG_FUSE_FS=y
+CONFIG_EXT4_FS=y
+CONFIG_EXT4_FS_POSIX_ACL=y
+CONFIG_EXT4_FS_SECURITY=y
+CONFIG_SQUASHFS=y
+CONFIG_VETH=y
+CONFIG_BRIDGE=y
+CONFIG_BRIDGE_NETFILTER=y
+CONFIG_VLAN_8021Q=y
+CONFIG_BRIDGE_VLAN_FILTERING=y
+CONFIG_VXLAN=y
+CONFIG_MACVLAN=y
+CONFIG_IPVLAN=y
+CONFIG_TUN=y
+CONFIG_NETFILTER=y
+CONFIG_NETFILTER_ADVANCED=y
+CONFIG_NF_CONNTRACK=y
+CONFIG_NF_NAT=y
+CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_INET=y
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+CONFIG_NFT_CT=y
+CONFIG_NFT_NAT=y
+CONFIG_NFT_MASQ=y
+CONFIG_NFT_REJECT=y
+CONFIG_NFT_COMPAT=y
+CONFIG_NETFILTER_XTABLES=y
+CONFIG_NETFILTER_XT_MARK=y
+CONFIG_NETFILTER_XT_NAT=y
+CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
+CONFIG_NETFILTER_XT_TARGET_CHECKSUM=y
+CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
+CONFIG_NETFILTER_XT_MATCH_COMMENT=y
+CONFIG_NETFILTER_XT_MATCH_MULTIPORT=y
+CONFIG_NETFILTER_XT_MATCH_MARK=y
+CONFIG_NETFILTER_XT_MATCH_STATISTIC=y
+# iptables-legacy too (Ubuntu's update-alternatives can switch to it; Docker then talks to the legacy tables)
+CONFIG_NETFILTER_XTABLES_LEGACY=y
+CONFIG_IP_NF_IPTABLES=y
+CONFIG_IP_NF_IPTABLES_LEGACY=y
+CONFIG_IP_NF_FILTER=y
+CONFIG_IP_NF_MANGLE=y
+CONFIG_IP_NF_RAW=y
+CONFIG_IP_NF_NAT=y
+CONFIG_IP_NF_TARGET_MASQUERADE=y
+CONFIG_IP6_NF_IPTABLES=y
+CONFIG_IP6_NF_IPTABLES_LEGACY=y
+CONFIG_IP6_NF_FILTER=y
+CONFIG_IP6_NF_MANGLE=y
+CONFIG_IP6_NF_NAT=y
+CONFIG_IP6_NF_TARGET_MASQUERADE=y

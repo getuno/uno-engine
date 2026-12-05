@@ -1,0 +1,21 @@
+== check-proven 2026-10-30T05:18Z · seL4 6e7c3b733d296cfd88d5fbf635c96e447a882374 · X64_verified · x86_64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+trees: pristine (tarball), spark (+9 spark patches from /work/vendor/spark), ours (+33 patches: svm, vtx, mcs), ours_amd (+17 patches: svm, amdvi)
+built pristine: kernel.elf 62ec2c88abdbea78…  pp 26382 lines  63 CONFIG_ defines
+built spark: kernel.elf 4963bd59236ad41b…  pp 26443 lines  63 CONFIG_ defines
+built ours: kernel.elf 33510f3f0102ec79…  pp 26518 lines  63 CONFIG_ defines
+built ours_amd: kernel.elf 4963bd59236ad41b…  pp 26493 lines  63 CONFIG_ defines
+config: #define CONFIG_MAX_NUM_NODES  1;#define CONFIG_VERIFICATION_BUILD  1;
+pristine -> spark: kernel C (normalised)  DIFFERENT (kernel_all_pp.norm.c: 71 lines) DIFFERENT (symbols.txt: 25 lines) · kernel.elf DIFFERENT · raw text differ (comments/blank lines only, if the code is identical) · gen_config.h same
+   spark-engine's patches change the X64_verified kernel: symbols  Arch_decodeIRQControlInvocation decodeX86FrameInvocation decodeX86ModeMapPage enable_x64_mode fastpath_call fastpath_reply_recv ioapic_init ioapic_map_pin_to_vector ioapic_mask makeUserPDELargePage makeUserPTE nx_check 
+spark -> ours: kernel C (normalised)  DIFFERENT (kernel_all_pp.norm.c: 6 lines) DIFFERENT (symbols.txt: 2 lines) · kernel.elf DIFFERENT · raw text differ (comments/blank lines only, if the code is identical) · gen_config.h differ (8 lines: new options, listed as disabled)
+   only the known residue (symbols: boot_sys ; X64_ALLOW_SYMS=boot_sys):
+   | -    ;
+   | +    if (mods_end_paddr < boot_state.ki_p_reg.end) {
+   | +        ((void)(0))
+   | +                                                       ;
+   | +        mods_end_paddr = boot_state.ki_p_reg.end;
+   | +    }
+spark -> ours_amd: kernel C (normalised) identical · kernel.elf same · raw text differ (comments/blank lines only, if the code is identical) · gen_config.h differ (4 lines: new options, listed as disabled)
+pristine -> ours: kernel C (normalised)  DIFFERENT (kernel_all_pp.norm.c: 77 lines) DIFFERENT (symbols.txt: 27 lines) · kernel.elf DIFFERENT · raw text differ (comments/blank lines only, if the code is identical) · gen_config.h differ (8 lines: new options, listed as disabled)
+pristine -> ours_amd: kernel C (normalised)  DIFFERENT (kernel_all_pp.norm.c: 71 lines) DIFFERENT (symbols.txt: 25 lines) · kernel.elf DIFFERENT · raw text differ (comments/blank lines only, if the code is identical) · gen_config.h differ (4 lines: new options, listed as disabled)
+RESULT: the uno-vmm kernel patches leave the X64_verified kernel identical (AMD-Vi line byte for byte; VT-x line except the known boot_sys residue of vtx/0002)

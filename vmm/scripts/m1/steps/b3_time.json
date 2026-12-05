@@ -1,0 +1,14 @@
+[
+ {"name": "kernel has SVM", "expect": "svm: rev"},
+ {"name": "manager starts", "expect": "MGR\\|INFO: uno VM manager starting", "timeout": 60},
+ {"name": "virtio-mem VMM image built in", "expect": "MGR\\|RESULT inventory: [^\\n]*mem_vmm_image=[1-9]\\d*", "timeout": 600},
+ {"name": "manager serves uno-ctl", "expect": "MGR\\|INFO: serving uno-ctl on channel", "timeout": 600},
+ {"name": "HELLO: SET_MEM_MAX", "expect": "CTL\\|TEST b3: HELLO announces SET_MEM_MAX: PASS", "timeout": 60},
+ {"name": "guest up and resizes", "expect": "CTL\\|TEST b3 timings: the guest is up and resizes: PASS", "timeout": 2400},
+ {"name": "+1 GiB", "expect": "CTL\\|RESULT b3 time \\+1 GiB: up \\d+ ms \\(OK\\), down \\d+ ms \\(OK\\)", "timeout": 3600},
+ {"name": "+4 GiB", "expect": "CTL\\|RESULT b3 time \\+4 GiB: up \\d+ ms \\(OK\\), down \\d+ ms \\(OK\\)", "timeout": 3600},
+ {"name": "+16 GiB", "expect": "CTL\\|RESULT b3 time \\+16 GiB: up \\d+ ms \\(OK\\), down \\d+ ms \\(OK\\)", "timeout": 7200},
+ {"name": "timings checked", "expect": "CTL\\|TEST b3 timings: \\+1, \\+4, \\+16 GiB and back, each over with MEM_DONE OK: PASS", "timeout": 60},
+ {"name": "pool whole", "expect": "CTL\\|TEST b3 timings: the VM destroyed, the pool whole again: PASS", "timeout": 600},
+ {"name": "B3 result", "expect": "CTL\\|RESULT b3: PASS", "timeout": 60}
+]

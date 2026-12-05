@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/shared.rs b/manager/uno-ctl/src/shared.rs
+index 4fc51c4..d43583c 100644
+--- a/manager/uno-ctl/src/shared.rs
++++ b/manager/uno-ctl/src/shared.rs
+@@ -147,7 +147,7 @@ pub mod raw {
+ 
+     impl RspWindow for RawRspWindow {
+         fn store(&self, word: usize, value: u64) {
+-            if word >= RSP_WORDS {
++            if word > RSP_WORDS {
+                 return;
+             }
+             // SAFETY: `base` is non-null, aligned and valid for `RSP_WORDS` words (contract of

@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-manager"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark cell manager (docs/S1D_E2E.md §3, docs/NET_PHASE2.md §4): the deploy registry, artifact staging and the per-invocation cell pump, fed by fixed-format messages from the broker PD. seL4 capability operations are in engine.c; this is the orchestration."
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+# Hardware batch 1: no gateway - manager_main runs src/bench.rs (engine.c built with SPARK_B1=1).
+hwbench = []
+
+[dependencies]
+spark-proto = { path = "../../crates/spark-proto" }
+spark-bmsg = { path = "../../crates/spark-bmsg", features = ["relay"] }
+# Signed artifact manifests: ed25519 verification only (ed25519-dalek, no default features), the
+# trusted public keys baked in at build time (docs/ARTIFACT_SIGNING.md).
+spark-manifest = { path = "../../crates/spark-manifest" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+dlmalloc = { version = "0.2.14", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+# The node's wall clock: the RTC at boot, the rule for following the gateway, the time page (GAPS D5).
+uno-clock = { path = "../../crates/uno-clock" }
+# Roughtime (GAPS D5, docs/NODE_CLOCK.md): requests built and answers verified here, never in the fetch PD.
+uno-roughtime = { path = "../../crates/uno-roughtime" }
+# The apps' timers (GAPS D4, docs/TIMERS_NODE.md): the rules spark-serve keeps on the VPS.
+uno-timers = { path = "../../crates/uno-timers" }
+uno-machine-rules = { path = "../../crates/uno-machine-rules" }
+# Clean exit IP's guard (GAPS S4): the gateway's rules for Uno's shared exit address.
+spark-exit-guard = { path = "../../crates/spark-exit-guard" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+# A cell's JSON read without building it (src/cellmsg.rs `json`): the parser's visitor traits.
+serde = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[workspace]

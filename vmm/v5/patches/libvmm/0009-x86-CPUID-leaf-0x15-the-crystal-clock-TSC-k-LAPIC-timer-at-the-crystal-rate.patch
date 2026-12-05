@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 23 Oct 2026 21:50:00 +0000
+Subject: [PATCH] x86: CPUID leaf 0x15, the core crystal clock = TSC / k and
+ the LAPIC timer at the crystal rate (uno-vmm U1 / dev-stand)
+
+vctx->ecx = guest.tsc_hz truncated a TSC above 4.29 GHz: on the dev machine after the 23.10 move (4.49 GHz
+under QEMU TCG) Linux read 196 MHz, calibrated its timers 23x too fast and never reached the console.
+The crystal is reported as TSC / k with EBX/EAX = k / 1 (guest_time_crystal_div(): k = 1 below 4.29 GHz,
+nothing changes there).
+
+The guest is GenuineIntel, so Linux takes its LAPIC period from the crystal (lapic_timer_period =
+crystal_khz * 1000 / HZ): with the crystal at TSC / k the LAPIC timer must count at the crystal rate too
+(divide configuration times k, apic.c), or the period comes out k times short (a 2 kHz tick at 4.49 GHz).
+Snapshots: k follows the guest's tsc_hz, which the snapshot carries, so a restore on a faster host keeps
+the same crystal.
+
+History: the leaf 0x15 half was v5/0009 (dev-stand, 23.10), the LAPIC half u1/patches/libvmm/0003 (U1,
+23.10, rebased onto 0009 at the 24.10 merge); joined into the common stack 29.10 so that every tree built
+from v5/patches (D1, the manager's cells, x1/x2, b3, v13) gets both halves.
+---
+ include/libvmm/arch/x86_64/guest_time.h |  5 +++++
+ src/arch/x86_64/apic.c                  | 13 ++++++++++---
+ src/arch/x86_64/cpuid.c                 | 15 +++++++++++----
+ src/arch/x86_64/guest_time.c            |  9 +++++++++
+ 4 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/guest_time.h b/include/libvmm/arch/x86_64/guest_time.h
+index 0000000..0000000 100644
+--- a/include/libvmm/arch/x86_64/guest_time.h
++++ b/include/libvmm/arch/x86_64/guest_time.h
+@@ -23,6 +23,11 @@ bool initialise_guest_time(microkit_channel timer_ch);
+ /* Returns the host CPU's TSC frequency as measured or detected. */
+ uint64_t guest_time_tsc_hz(void);
+ 
++/* uno-vmm U1: the guest's "core crystal clock" is the TSC divided by this (1 below 4.29 GHz: TSC = crystal as
++ * before). CPUID leaf 0x15 reports crystal = TSC / k with EBX/EAX = k / 1 (ECX is 32 bits), and the local
++ * APIC timer counts at the crystal rate: Linux (GenuineIntel) sets its LAPIC period from the crystal. */
++unsigned guest_time_crystal_div(void);
++
+ /* Returns what TSC value the guest should see right now, i.e. "the guest's time". */
+ uint64_t guest_time_tsc_now(void);
+ 
+diff --git a/src/arch/x86_64/apic.c b/src/arch/x86_64/apic.c
+index 0000000..0000000 100644
+--- a/src/arch/x86_64/apic.c
++++ b/src/arch/x86_64/apic.c
+@@ -421,9 +421,16 @@ static enum lapic_timer_mode lapic_parse_timer_reg(void)
+     return -1;
+ }
+ 
++/* The LAPIC timer counts the core crystal clock (TSC / guest_time_crystal_div(), uno-vmm U1) through the
++ * divide configuration: Linux programs it from CPUID leaf 0x15's crystal frequency. */
++static uint64_t lapic_ticks_per_count(void)
++{
++    return (uint64_t)lapic_dcr_to_divider() * guest_time_crystal_div();
++}
++
+ static uint64_t lapic_time_now_scaled(void)
+ {
+-    return guest_time_tsc_now() / lapic_dcr_to_divider();
++    return guest_time_tsc_now() / lapic_ticks_per_count();
+ }
+ 
+ static uint32_t lapic_read_curr_count_reg(void)
+@@ -463,7 +470,7 @@ static void handle_lapic_timer_nftn(size_t vcpu_id)
+     uint32_t init_count = lapic_read_reg(REG_LAPIC_INIT_CNT);
+     if (lapic_parse_timer_reg() == LAPIC_TIMER_PERIODIC && init_count > 0) {
+         lapic_state.native_scaled_apic_ticks_when_timer_starts = lapic_time_now_scaled();
+-        uint64_t delay_ticks = (uint64_t)init_count * (uint64_t)lapic_dcr_to_divider();
++        uint64_t delay_ticks = (uint64_t)init_count * lapic_ticks_per_count();
+         LOG_APIC("restarting periodic timeout for 0x%lx ticks\n", delay_ticks);
+ 
+         lapic_state.timeout_handle = guest_time_request_timeout(delay_ticks, &handle_lapic_timer_nftn, 0);
+@@ -488,7 +495,7 @@ static void lapic_write_init_count_reg(uint32_t data)
+         (void)timer_reg;
+         LOG_APIC("LAPIC timer started, mode 0x%x, irq masked %d\n", (timer_reg >> 17) % 0x3, !!(timer_reg & BIT(16)));
+ 
+-        uint64_t delay_ticks = (uint64_t)data * (uint64_t)lapic_dcr_to_divider();
++        uint64_t delay_ticks = (uint64_t)data * lapic_ticks_per_count();
+         LOG_APIC("setting timeout for 0x%x ticks\n", data);
+ 
+         if (lapic_state.timeout_handle_valid) {
+diff --git a/src/arch/x86_64/cpuid.c b/src/arch/x86_64/cpuid.c
+index 0000000..0000000 100644
+--- a/src/arch/x86_64/cpuid.c
++++ b/src/arch/x86_64/cpuid.c
+@@ -13,6 +13,7 @@
+ #include <libvmm/arch/x86_64/vmcs.h>
+ #include <libvmm/arch/x86_64/vcpu.h>
+ #include <libvmm/arch/x86_64/svm.h>
++#include <libvmm/arch/x86_64/guest_time.h>
+ 
+ /* Documents referenced:
+  * 1. Intel® 64 and IA-32 Architectures Software Developer’s Manual
+@@ -202,12 +203,18 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
+     /* For leaf 0x15 and 0x16, we have to specify code it rather than passing through the host values.
+      * As QEMU doesn't expose these leafs, which make Linux touches the PIT to measure the TSC frequency.
+      * Which we have not emulated. On real silicon this isn't an issue. */
+-    case 0x15: /* "Time Stamp Counter and Nominal Core Crystal Clock" */
+-        vctx->eax = 1; /* Making ratio between Crystal and TSC 1-to-1 */
+-        vctx->ebx = 1;
+-        vctx->ecx = guest.tsc_hz;
++    case 0x15: { /* "Time Stamp Counter and Nominal Core Crystal Clock" */
++        /* ECX is 32 bits: a TSC above 4.29 GHz (the dev machine after 23.10: 4.49 GHz under TCG) would wrap
++         * to ~196 MHz and Linux would run its timers 23x too fast (hang before the console). The crystal is
++         * reported as TSC / k with TSC = crystal * EBX / EAX, and the LAPIC timer counts at that rate (apic.c)
++         * since Linux sets its LAPIC period from the crystal (uno-vmm U1). */
++        uint64_t k = guest_time_crystal_div();
++        vctx->eax = 1;
++        vctx->ebx = k;
++        vctx->ecx = guest.tsc_hz / k;
+         vctx->edx = 0;
+         break;
++    }
+ 
+     case 0x16: /* "Processor Frequency Information Leaf" */
+         /* CPU base, max and bus frequency in MHz */
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index 0000000..0000000 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -111,6 +111,15 @@ uint64_t guest_time_tsc_hz(void)
+     return guest.tsc_hz;
+ }
+ 
++unsigned guest_time_crystal_div(void)
++{
++    unsigned k = 1;
++    while ((guest.tsc_hz / k) > 0xffffffffull) {
++        k++;
++    }
++    return k;
++}
++
+ uint64_t guest_time_tsc_now(void)
+ {
+     guest_time_user_error_check();

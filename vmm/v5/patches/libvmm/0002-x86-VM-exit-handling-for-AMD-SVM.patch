@@ -1,0 +1,550 @@
+From 6d55cd973659451ec52bba4ce673c9317eae02dd Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 14:27:44 -0300
+Subject: [PATCH 2/5] x86: VM exit handling for AMD SVM
+
+svm_fault.c handles SVM exits and translates them into what the device
+models already understand: IOIO -> VMX I/O qualification (next RIP from
+EXITINFO2), NPF -> EPT-violation qualification with the instruction
+decoded from guest memory (no decode assists in QEMU TCG), CPUID,
+RDMSR/WRMSR, XSETBV (#GP on refusal), VINTR, HLT, CR8 (local APIC TPR),
+DR0-DR3 (private copies; the kernel forces these intercepts), reflected
+#DB/#AC, #UD for VMMCALL. Instruction lengths from NRIP when the CPU
+saves it, otherwise from the instruction bytes. fault.c exports its MMIO
+and port I/O dispatch for SVM and builds its VMX dispatcher only without
+CONFIG_X86_SVM. Exit and injection counters for the VMM's statistics.
+---
+ include/libvmm/arch/x86_64/fault.h |   9 +-
+ src/arch/x86_64/fault.c            |  19 +-
+ src/arch/x86_64/svm_fault.c        | 435 +++++++++++++++++++++++++++++
+ vmm.mk                             |   4 +-
+ 4 files changed, 464 insertions(+), 3 deletions(-)
+ create mode 100644 src/arch/x86_64/svm_fault.c
+
+diff --git a/include/libvmm/arch/x86_64/fault.h b/include/libvmm/arch/x86_64/fault.h
+index ca8326d..2d4c21b 100644
+--- a/include/libvmm/arch/x86_64/fault.h
++++ b/include/libvmm/arch/x86_64/fault.h
+@@ -33,4 +33,11 @@ bool fault_register_ept_exception_handler(uintptr_t base, size_t size, ept_excep
+ typedef bool (*pio_exception_callback_t)(size_t vcpu_id, uint16_t port_offset, size_t qualification,
+                                          seL4_VCPUContext *vctx, void *cookie);
+ bool fault_register_pio_exception_handler(uint16_t base, uint16_t size, pio_exception_callback_t callback,
+-                                          void *cookie);
+\ No newline at end of file
++                                          void *cookie);
++
++#if defined(CONFIG_X86_SVM)
++/* For the AMD SVM exit handler: dispatch a guest-physical (MMIO) or port I/O access to the
++ * registered device models. `qualification` is in the VMX format (EPT violation, I/O exit). */
++bool fault_handle_ept_access(seL4_VCPUContext *vctx, seL4_Word qualification, decoded_instruction_ret_t decoded_ins);
++bool fault_handle_pio_access(seL4_VCPUContext *vctx, seL4_Word qualification);
++#endif
+\ No newline at end of file
+diff --git a/src/arch/x86_64/fault.c b/src/arch/x86_64/fault.c
+index 71e07b3..22357a2 100644
+--- a/src/arch/x86_64/fault.c
++++ b/src/arch/x86_64/fault.c
+@@ -46,6 +46,7 @@
+ #define EPT_VIOLATION_READ_BIT BIT(0)
+ #define EPT_VIOLATION_WRITE_BIT BIT(1)
+ 
++#if !defined(CONFIG_X86_SVM)
+ /* Exit reasons.
+  * From [1]
+  */
+@@ -200,6 +201,8 @@ static bool fault_is_trap_like(int exit_reason)
+     }
+ }
+ 
++#endif /* !CONFIG_X86_SVM */
++
+ bool ept_fault_is_read(seL4_Word qualification)
+ {
+     return !!(qualification & EPT_VIOLATION_READ_BIT);
+@@ -376,6 +379,19 @@ static bool handle_pio_fault(seL4_VCPUContext *vctx, seL4_Word qualification)
+     return true;
+ }
+ 
++#if defined(CONFIG_X86_SVM)
++/* The AMD SVM exit handler (svm_fault.c) translates its exits into the VMX qualification
++ * formats these handlers and the device models expect. */
++bool fault_handle_ept_access(seL4_VCPUContext *vctx, seL4_Word qualification, decoded_instruction_ret_t decoded_ins)
++{
++    return handle_ept_fault(vctx, qualification, decoded_ins);
++}
++
++bool fault_handle_pio_access(seL4_VCPUContext *vctx, seL4_Word qualification)
++{
++    return handle_pio_fault(vctx, qualification);
++}
++#else /* !CONFIG_X86_SVM */
+ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+ {
+     bool success = false;
+@@ -547,4 +563,5 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+     }
+ 
+     return success;
+-}
+\ No newline at end of file
++}
++#endif /* !CONFIG_X86_SVM */
+diff --git a/src/arch/x86_64/svm_fault.c b/src/arch/x86_64/svm_fault.c
+new file mode 100644
+index 0000000..2fb1a79
+--- /dev/null
++++ b/src/arch/x86_64/svm_fault.c
+@@ -0,0 +1,435 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * VM exit handling for the AMD SVM backend (CONFIG_X86_SVM); the VMX one is fault_handle() in
++ * fault.c. Exits are translated into what libvmm's device models already understand:
++ *  - IOIO: EXITINFO1 -> VMX I/O exit qualification; next RIP from EXITINFO2 ([1] 15.10.2);
++ *  - NPF: GPA from EXITINFO2, access from EXITINFO1 -> VMX EPT-violation qualification. Without
++ *    decode assists (QEMU TCG has none) the instruction is decoded from guest memory, exactly as
++ *    the VMX path does for EPT violations;
++ *  - CPUID, RDMSR/WRMSR, XSETBV: the shared emulation; a refused MSR/XSETBV injects #GP(0);
++ *  - VINTR (interrupt window), HLT (the VCPU sleeps until an interrupt is injected);
++ *  - CR8 and DR0-DR3 accesses (intercepted: CR8 is the local APIC TPR, DR0-3 are not switched by
++ *    VMRUN so the kernel forces their intercept), the mandatory #DB/#AC/#MC intercepts.
++ * Instruction lengths come from NRIP when the CPU saves it (Zen 4 does, QEMU TCG does not),
++ * otherwise from the instruction bytes.
++ *
++ * [1] AMD64 Architecture Programmer's Manual, Volume 2, rev. 3.42: 15.7 (EXITINFO), 15.9
++ *     (instruction intercepts), 15.10 (IOIO), 15.11 (MSR), 15.12 (exceptions), 15.25.6 (NPF).
++ */
++
++#include <microkit.h>
++
++#if defined(CONFIG_X86_SVM)
++
++#include <stdbool.h>
++#include <string.h>
++#include <sddf/util/util.h>
++#include <libvmm/guest.h>
++#include <libvmm/util/util.h>
++#include <libvmm/arch/x86_64/apic.h>
++#include <libvmm/arch/x86_64/cpuid.h>
++#include <libvmm/arch/x86_64/fault.h>
++#include <libvmm/arch/x86_64/fpu.h>
++#include <libvmm/arch/x86_64/guest_time.h>
++#include <libvmm/arch/x86_64/instruction.h>
++#include <libvmm/arch/x86_64/msr.h>
++#include <libvmm/arch/x86_64/svm.h>
++#include <libvmm/arch/x86_64/vcpu.h>
++#include <libvmm/arch/x86_64/vmcs.h>
++
++/* VMX formats the device models expect (fault.c, ioports.c) */
++#define VMX_EPT_QUAL_READ  BIT(0)
++#define VMX_EPT_QUAL_WRITE BIT(1)
++#define VMX_PIO_QUAL_IN    BIT(3)
++#define VMX_PIO_QUAL_STR   BIT(4)
++#define VMX_PIO_QUAL_REP   BIT(5)
++
++#define VECTOR_UD 6
++#define VECTOR_DB 1
++#define VECTOR_GP 13
++#define VECTOR_AC 17
++
++/* Exit counters by EXITCODE (the low codes; NPF, INVALID and the rest share the last slots) */
++#define SVM_STAT_SLOTS 0x100
++static uint64_t svm_exit_count[SVM_STAT_SLOTS + 3];
++static uint64_t svm_exit_total;
++
++static size_t svm_stat_slot(uint64_t code)
++{
++    if (code < SVM_STAT_SLOTS) {
++        return code;
++    } else if (code == SEL4_SVM_EXIT_NPF) {
++        return SVM_STAT_SLOTS;
++    } else if (code == SEL4_SVM_EXIT_INVALID) {
++        return SVM_STAT_SLOTS + 1;
++    }
++    return SVM_STAT_SLOTS + 2;
++}
++
++char *fault_to_string(int exit_reason)
++{
++    uint64_t code = (uint64_t)(int64_t)exit_reason;
++    switch (code) {
++    case SEL4_SVM_EXIT_READ_CR(8): return "CR8 read";
++    case SEL4_SVM_EXIT_WRITE_CR(8): return "CR8 write";
++    case 0x20 ... 0x2f: return "DR read";
++    case 0x30 ... 0x3f: return "DR write";
++    case SEL4_SVM_EXIT_EXCP(0) ... SEL4_SVM_EXIT_EXCP(31): return "exception";
++    case SEL4_SVM_EXIT_INTR: return "INTR";
++    case SEL4_SVM_EXIT_NMI: return "NMI";
++    case SEL4_SVM_EXIT_INIT: return "INIT";
++    case SEL4_SVM_EXIT_VINTR: return "VINTR (interrupt window)";
++    case SEL4_SVM_EXIT_RDTSC: return "RDTSC";
++    case SEL4_SVM_EXIT_CPUID: return "CPUID";
++    case SEL4_SVM_EXIT_HLT: return "HLT";
++    case SEL4_SVM_EXIT_IOIO: return "IOIO";
++    case SEL4_SVM_EXIT_MSR: return "MSR";
++    case SEL4_SVM_EXIT_SHUTDOWN: return "SHUTDOWN (triple fault)";
++    case SEL4_SVM_EXIT_VMMCALL: return "VMMCALL";
++    case SEL4_SVM_EXIT_XSETBV: return "XSETBV";
++    case SEL4_SVM_EXIT_NPF: return "NPF (nested page fault)";
++    case SEL4_SVM_EXIT_INVALID: return "VMEXIT_INVALID (VMRUN refused the VMCB state)";
++    default: return "other";
++    }
++}
++
++extern uint64_t svm_injected[256];
++
++void svm_exit_stats_print(void)
++{
++    LOG_VMM("VM exits: %lu total; injected:", svm_exit_total);
++    for (int v = 0; v < 256; v++) {
++        if (svm_injected[v]) {
++            printf(" 0x%02x:%lu", v, svm_injected[v]);
++        }
++    }
++    printf("\n");
++    for (size_t i = 0; i < SVM_STAT_SLOTS + 3; i++) {
++        if (svm_exit_count[i]) {
++            uint64_t code = i < SVM_STAT_SLOTS ? i : (i == SVM_STAT_SLOTS ? SEL4_SVM_EXIT_NPF : SEL4_SVM_EXIT_INVALID);
++            LOG_VMM("  0x%03lx %-28s %lu\n", i < SVM_STAT_SLOTS + 2 ? code : 0xfff,
++                    i < SVM_STAT_SLOTS + 2 ? fault_to_string(code) : "other", svm_exit_count[i]);
++        }
++    }
++}
++
++static uint64_t svm_ioio_to_vmx_qualification(uint64_t info1)
++{
++    uint64_t q = 0;
++    if (info1 & SEL4_SVM_IOIO_SZ16) {
++        q |= 1;
++    } else if (info1 & SEL4_SVM_IOIO_SZ32) {
++        q |= 3;
++    }
++    if (info1 & SEL4_SVM_IOIO_IN) {
++        q |= VMX_PIO_QUAL_IN;
++    }
++    if (info1 & SEL4_SVM_IOIO_STR) {
++        q |= VMX_PIO_QUAL_STR;
++    }
++    if (info1 & SEL4_SVM_IOIO_REP) {
++        q |= VMX_PIO_QUAL_REP;
++    }
++    q |= (uint64_t)SEL4_SVM_IOIO_PORT(info1) << 16;
++    return q;
++}
++
++/* Raise an exception in the guest on the next entry. Called before any interrupt is injected
++ * for this exit (guest_time_maintenance() runs later), so EVENTINJ can only hold an event the
++ * kernel re-queued because the exit interrupted its delivery; then the instruction did not run
++ * and cannot have faulted, so that combination is a VMM bug. */
++static bool svm_inject_exception(uint8_t vector, bool has_error, uint32_t error)
++{
++    uint64_t pending = vcpu_exit_get_irq_raw();
++    if (pending & SEL4_SVM_EVENT_VALID) {
++        LOG_VMM_ERR("exception %u while event 0x%lx is pending\n", vector, pending);
++        return false;
++    }
++    uint64_t ev = vector | SEL4_SVM_EVENT_TYPE_EXCP | SEL4_SVM_EVENT_VALID;
++    if (has_error) {
++        ev |= SEL4_SVM_EVENT_EV | ((uint64_t)error << 32);
++    }
++    vcpu_exit_inject_irq(ev);
++    return true;
++}
++
++/* Index of a general-purpose register in seL4_VCPUContext (RSP is not in it). */
++static int gpr_index(int reg)
++{
++    static const int8_t idx[16] = { RAX_IDX, RCX_IDX, RDX_IDX, RBX_IDX, -1, RBP_IDX, RSI_IDX, RDI_IDX,
++                                    R8_IDX, R9_IDX, R10_IDX, R11_IDX, R12_IDX, R13_IDX, R14_IDX, R15_IDX };
++    return idx[reg & 0xf];
++}
++
++static uint64_t gpr_read(seL4_VCPUContext *vctx, int reg)
++{
++    int i = gpr_index(reg);
++    return i < 0 ? svm_guest_rsp() : ((uint64_t *)vctx)[i];
++}
++
++static void gpr_write(seL4_VCPUContext *vctx, int reg, uint64_t value)
++{
++    int i = gpr_index(reg);
++    if (i < 0) {
++        svm_guest_set_rsp(value);
++    } else {
++        ((uint64_t *)vctx)[i] = value;
++    }
++}
++
++/* Decode "MOV CRn/DRn <-> r64" (0F 20..23 /r, register form) at the exit RIP. */
++struct mov_cr_dr {
++    int len;
++    int gpr;
++    int ctl; /* CR or DR number */
++    bool to_ctl;
++};
++
++static bool decode_mov_cr_dr(uint8_t opcode_from, uint8_t opcode_to, struct mov_cr_dr *m)
++{
++    uint8_t buf[X86_MAX_INSTRUCTION_LENGTH];
++    int n = svm_fetch_insn(buf, sizeof(buf));
++    int i = 0;
++    uint8_t rex = 0;
++    while (i < n) {
++        uint8_t b = buf[i];
++        if ((b & 0xf0) == 0x40) {
++            rex = b;
++        } else if (b == 0x66 || b == 0x67 || b == 0xf2 || b == 0xf3 || b == 0x2e || b == 0x3e || b == 0x26 ||
++                   b == 0x36 || b == 0x64 || b == 0x65) {
++            rex = 0; /* REX only counts right before the opcode */
++        } else {
++            break;
++        }
++        i++;
++    }
++    if (i + 3 > n || buf[i] != 0x0f || (buf[i + 1] != opcode_from && buf[i + 1] != opcode_to)) {
++        return false;
++    }
++    uint8_t modrm = buf[i + 2];
++    /* MOV to/from control and debug registers always use the register form; mod is ignored */
++    m->to_ctl = buf[i + 1] == opcode_to;
++    m->ctl = ((modrm >> 3) & 7) | ((rex & 0x4) ? 8 : 0);
++    m->gpr = (modrm & 7) | ((rex & 0x1) ? 8 : 0);
++    m->len = i + 3;
++    return true;
++}
++
++/* CR8 is the task-priority register of the virtual local APIC ([1] 15.21.1). */
++static bool svm_handle_cr8(seL4_VCPUContext *vctx, int *len)
++{
++    struct mov_cr_dr m;
++    if (!decode_mov_cr_dr(0x20, 0x22, &m) || m.ctl != 8) {
++        LOG_VMM_ERR("CR8 intercept: could not decode the instruction\n");
++        return false;
++    }
++    if (m.to_ctl) {
++        uint64_t cr8 = gpr_read(vctx, m.gpr);
++        if (cr8 & ~0xfull) {
++            *len = 0;
++            return svm_inject_exception(VECTOR_GP, true, 0);
++        }
++        if (!lapic_write_fault_handle(REG_LAPIC_TPR, (cr8 & 0xf) << 4)) {
++            return false;
++        }
++    } else {
++        uint32_t tpr;
++        if (!lapic_read_fault_handle(REG_LAPIC_TPR, &tpr)) {
++            return false;
++        }
++        gpr_write(vctx, m.gpr, (tpr >> 4) & 0xf);
++    }
++    *len = m.len;
++    return true;
++}
++
++/* DR0..DR3 are not switched between guest and host by VMRUN, so the kernel makes every guest
++ * access trap. The guest gets private copies; hardware breakpoints of the guest do not fire. */
++static uint64_t guest_dr[4];
++
++static bool svm_handle_dr(seL4_VCPUContext *vctx, int *len)
++{
++    struct mov_cr_dr m;
++    if (!decode_mov_cr_dr(0x21, 0x23, &m) || m.ctl > 3) {
++        LOG_VMM_ERR("DR intercept: could not decode the instruction\n");
++        return false;
++    }
++    if (m.to_ctl) {
++        guest_dr[m.ctl] = gpr_read(vctx, m.gpr);
++    } else {
++        gpr_write(vctx, m.gpr, guest_dr[m.ctl]);
++    }
++    *len = m.len;
++    return true;
++}
++
++static bool svm_handle_npf(seL4_VCPUContext *vctx, uint64_t info1, int *len)
++{
++    if (svm_exit_intinfo() & SEL4_SVM_EVENT_VALID) {
++        /* The CPU was delivering an event (its IDT, stack or GDT is not in RAM): there is no
++         * instruction to emulate. */
++        LOG_VMM_ERR("NPF at GPA 0x%lx while delivering event 0x%lx\n", vcpu_exit_get_gpa(), svm_exit_intinfo());
++        return false;
++    }
++    if (info1 & SEL4_SVM_NPF_GPT) {
++        LOG_VMM_ERR("NPF while walking the guest page tables (GPA 0x%lx)\n", vcpu_exit_get_gpa());
++        return false;
++    }
++    if (info1 & SEL4_SVM_NPF_FETCH) {
++        LOG_VMM_ERR("guest executes from GPA 0x%lx, which is not RAM\n", vcpu_exit_get_gpa());
++        return false;
++    }
++    decoded_instruction_ret_t decoded = decode_instruction(GUEST_BOOT_VCPU_ID, vcpu_exit_get_rip());
++    if (decoded.type == INSTRUCTION_DECODE_FAIL) {
++        return false;
++    }
++    uint64_t qualification = (info1 & SEL4_SVM_NPF_WRITE) ? VMX_EPT_QUAL_WRITE : VMX_EPT_QUAL_READ;
++    if (!fault_handle_ept_access(vctx, qualification, decoded)) {
++        return false;
++    }
++    *len = decoded.len;
++    return true;
++}
++
++static bool svm_handle_hlt(int *len, bool *halt)
++{
++    static const uint8_t op[] = { 0xf4 };
++    *len = svm_exit_insn_len(op, sizeof(op));
++    if (!*len) {
++        return false;
++    }
++    /* HLT completes here: an interrupt shadow (the usual "sti; hlt") ends with it. If an
++     * interrupt is already deliverable, take it instead of sleeping. */
++    svm_exit_clear_shadow();
++    if (vcpu_exit_get_rflags() & BIT(9)) {
++        lapic_maintenance();
++    }
++    *halt = true;
++    return true;
++}
++
++bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
++{
++    vcpu_cache_exit_state(msginfo);
++
++    uint64_t code = vcpu_exit_get_reason();
++    uint64_t info1 = vcpu_exit_get_qualification();
++    seL4_VCPUContext *vctx = vcpu_exit_get_context();
++    bool success = false;
++    bool inject_gp = false;
++    bool halt = false;
++    int len = 0;
++
++    svm_exit_total++;
++    svm_exit_count[svm_stat_slot(code)]++;
++
++    switch (code) {
++    case SEL4_SVM_EXIT_CPUID: {
++        static const uint8_t op[] = { 0x0f, 0xa2 };
++        len = svm_exit_insn_len(op, sizeof(op));
++        success = len && emulate_cpuid(vctx);
++        break;
++    }
++    case SEL4_SVM_EXIT_MSR: {
++        /* [1] 15.11: EXITINFO1 = 0 for RDMSR, 1 for WRMSR */
++        static const uint8_t rd[] = { 0x0f, 0x32 }, wr[] = { 0x0f, 0x30 };
++        bool write = info1 & 1;
++        len = svm_exit_insn_len(write ? wr : rd, 2);
++        if (!len) {
++            break;
++        }
++        success = write ? emulate_wrmsr(vctx) : emulate_rdmsr(vctx);
++        inject_gp = !success;
++        break;
++    }
++    case SEL4_SVM_EXIT_XSETBV: {
++        static const uint8_t op[] = { 0x0f, 0x01, 0xd1 };
++        len = svm_exit_insn_len(op, sizeof(op));
++        if (!len) {
++            break;
++        }
++        success = emulate_xsetbv(vctx);
++        inject_gp = !success;
++        break;
++    }
++    case SEL4_SVM_EXIT_IOIO:
++        /* [1] 15.10.2: EXITINFO2 holds the RIP of the next instruction */
++        success = fault_handle_pio_access(vctx, svm_ioio_to_vmx_qualification(info1));
++        len = svm_exit_info2() - vcpu_exit_get_rip();
++        break;
++    case SEL4_SVM_EXIT_NPF:
++        success = svm_handle_npf(vctx, info1, &len);
++        break;
++    case SEL4_SVM_EXIT_VINTR:
++        /* Interrupt window: inject the highest-priority eligible interrupt (closes the window) */
++        lapic_maintenance();
++        success = true;
++        break;
++    case SEL4_SVM_EXIT_HLT:
++        success = svm_handle_hlt(&len, &halt);
++        break;
++    case SEL4_SVM_EXIT_READ_CR(8):
++    case SEL4_SVM_EXIT_WRITE_CR(8):
++        success = svm_handle_cr8(vctx, &len);
++        break;
++    case 0x20 ... 0x23: /* MOV from DR0..DR3 */
++    case 0x30 ... 0x33: /* MOV to DR0..DR3 */
++        success = svm_handle_dr(vctx, &len);
++        break;
++    case SEL4_SVM_EXIT_EXCP(VECTOR_DB):
++        /* Forced intercept (#DB loops, CVE-2015-8104): reflect it to the guest */
++        success = svm_inject_exception(VECTOR_DB, false, 0);
++        break;
++    case SEL4_SVM_EXIT_EXCP(VECTOR_AC):
++        /* Forced intercept (#AC loops, CVE-2015-5307): reflect it, error code 0 */
++        success = svm_inject_exception(VECTOR_AC, true, 0);
++        break;
++    case SEL4_SVM_EXIT_VMMCALL:
++        /* No hypercall interface: behave like a CPU without one */
++        success = svm_inject_exception(VECTOR_UD, false, 0);
++        break;
++    case SEL4_SVM_EXIT_SHUTDOWN:
++        LOG_VMM_ERR("guest shut down (triple fault)\n");
++        break;
++    case SEL4_SVM_EXIT_INVALID:
++        LOG_VMM_ERR("VMRUN refused the guest state (VMEXIT_INVALID)\n");
++        break;
++    default:
++        LOG_VMM_ERR("unhandled SVM exit 0x%lx (%s)\n", code, fault_to_string(code));
++        break;
++    }
++
++    if (!success && inject_gp) {
++        /* RDMSR/WRMSR of an unknown MSR, bad XSETBV: #GP(0), RIP unchanged. Before
++         * guest_time_maintenance(), which may inject an interrupt: that one then waits in the
++         * IRR (with an interrupt window) instead of being overwritten. */
++        len = 0;
++        success = svm_inject_exception(VECTOR_GP, true, 0);
++    }
++
++    /* Timeouts that became due while the guest ran or while we handled the exit */
++    guest_time_maintenance();
++
++    if (success) {
++        vcpu_exit_prepare_resume(len);
++        if (halt) {
++            svm_vcpu_halt();
++        }
++        return true;
++    }
++
++    LOG_VMM_ERR("failed handling SVM exit 0x%lx (%s), exitinfo1 0x%lx exitinfo2 0x%lx\n", code, fault_to_string(code),
++                info1, vcpu_exit_get_gpa());
++    vcpu_print_regs(vcpu_id);
++    vcpu_print_instruction(vcpu_id);
++    svm_exit_stats_print();
++    LOG_VMM_ERR("VCPU will not be resumed.\n");
++    return false;
++}
++
++#endif /* CONFIG_X86_SVM */
+diff --git a/vmm.mk b/vmm.mk
+index f72a45b..aeead43 100644
+--- a/vmm.mk
++++ b/vmm.mk
+@@ -45,7 +45,9 @@ X86_64_FILES = src/arch/x86_64/fault.c \
+ 			   src/arch/x86_64/cr_access.c \
+ 			   src/arch/x86_64/uefi.c \
+ 			   src/arch/x86_64/mtrr.c \
+-			   src/arch/x86_64/machine_check.c
++			   src/arch/x86_64/machine_check.c \
++			   src/arch/x86_64/svm.c \
++			   src/arch/x86_64/svm_fault.c
+ 
+ # VIRTIO MMIO and PCI depends on sddf
+ ifeq ($(strip $(SDDF)),)
+-- 
+2.50.0
+

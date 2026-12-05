@@ -1,0 +1,15 @@
+Mutant of kernel-patches/vtx/0013 (scripts/vtx/dl-mutants.sh): no-dl-mr-clear
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7c95727..1c9d0df 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1479,7 +1479,7 @@ static void vtx_deadline_exit(vcpu_t *vcpu, uint64_t now)
+     setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_FAULT_INSTRUCTION_LEN_MR, 0);
+     setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_FAULT_GUEST_PHYSICAL_MR, deadline);
+     /* One exit per deadline: a VMM that enters again without writing a new one gets none */
+-    setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_CALL_VMX_DEADLINE_MR, 0);
++    /* MUTANT: the deadline register is not zeroed */
+     setThreadState(NODE_STATE(ksCurThread), ThreadState_Running);
+ }
+ 

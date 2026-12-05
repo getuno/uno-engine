@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 21:50:00 +0000
+Subject: [PATCH] x86: the XSAVES VM-execution control is optional (Broadwell)
+
+vcpu_set_up_vm_exec_controls() required secondary control bit 20 (enable
+XSAVES/XRSTORS), which exists only from Skylake on. On Broadwell the VCPU
+set-up failed before the first VM entry. The control is still requested;
+it is no longer part of the required baseline.
+---
+ src/arch/x86_64/vcpu.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/arch/x86_64/vcpu.c b/src/arch/x86_64/vcpu.c
+index 0a84a66..f73a5e4 100644
+--- a/src/arch/x86_64/vcpu.c
++++ b/src/arch/x86_64/vcpu.c
+@@ -60,11 +60,16 @@ static bool vcpu_set_up_vm_exec_controls(uint64_t primary, uint64_t secondary)
+         return false;
+     }
+ 
++    /* uno-vmm X1: "enable XSAVES/XRSTORS" is requested but not required. CPUs before Skylake
++     * (Broadwell: the uno test server) have neither the instructions nor the control; there
++     * XSAVES is #UD in the guest as on the bare CPU, and CPUID.(0xD,1) passed through from the
++     * host does not advertise it (and it is masked unless seL4 is built with XSAVES). */
++    uint64_t secondary_required = secondary & ~(uint64_t)VMCS_SPC_ENABLE_XSAVES;
+     uint64_t read_back_spc = microkit_vcpu_x86_read_vmcs(GUEST_BOOT_VCPU_ID, VMX_CONTROL_SECONDARY_PROCESSOR_CONTROLS);
+-    if (!check_baseline_bits(secondary, read_back_spc)) {
++    if (!check_baseline_bits(secondary_required, read_back_spc)) {
+         LOG_VMM_ERR("required Secondary Processor-Based VM-Execution Controls features not supported.\n");
+-        LOG_VMM_ERR("Baseline: 0x%lx, bits sticked: 0x%lx\n", secondary, read_back_spc);
+-        print_missing_baseline_bits(secondary, read_back_spc);
++        LOG_VMM_ERR("Baseline: 0x%lx, bits sticked: 0x%lx\n", secondary_required, read_back_spc);
++        print_missing_baseline_bits(secondary_required, read_back_spc);
+         return false;
+     }
+ 
+-- 
+2.43.0
+

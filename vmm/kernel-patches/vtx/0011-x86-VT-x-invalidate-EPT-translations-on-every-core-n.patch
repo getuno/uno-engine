@@ -1,0 +1,267 @@
+From 14c85a79d715872b30bd0d7afeff0eb617f2733a Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 07:00:00 +0000
+Subject: [PATCH] x86/VT-x: invalidate EPT translations on every core, not only
+ the calling one (SMP)
+
+INVEPT acts on the logical processor that executes it. invept() ran it on
+the core of the caller only, so on a multi-core host the translations of
+the guest cached on other cores survived Page_Unmap, deleting a mapped
+frame, deleting an EPT root and clearing dirty flags: a VCPU of the same
+guest running on another core at that moment, or one that ran there before
+and will again (guest-physical mappings are tagged with the EPTP and survive
+VM exits), could go on reading and writing the frame after it had been
+retyped and given to someone else.
+
+Now invept() also:
+ - asks every other core to execute an all-context INVEPT before its next
+   VM entry (a per-core request, taken with an atomic exchange right before
+   VMLAUNCH/VMRESUME);
+ - makes every other core that may be in guest mode at that moment exit
+   before it returns: a blocking remote call (IpiRemoteCall_VMXInvept),
+   taken in VMX non-root operation as an external interrupt (external-
+   interrupt exiting is always on); its next VM entry then carries the
+   invalidation. Cores that are not running a guest are not interrupted.
+"May be in guest mode" is a per-core flag set before the request is taken
+at VM entry and cleared when the exit (or a failed entry) is handled;
+store-then-load on both sides with sequentially consistent atomics, so
+either the entering core sees the request or invept() sees the flag. A
+processor without all-context INVEPT (none known) would get the
+single-context INVEPT of that EPT run on every other core at once instead.
+
+The local single-context INVEPT is unchanged. Built only with
+ENABLE_SMP_SUPPORT: a single-core VMX kernel is unchanged apart from code
+layout.
+
+The all-context invalidation on the other cores is coarse: it also drops
+the cached translations of other guests on those cores at their next entry
+(a cost on unmaps, not on the lazy-page path, which only maps). A per-EPT
+record of the cores that ran it would avoid that; to be measured on
+hardware first.
+
+Checked with the G1 benchmark's SMP self-check (g1/bench.c, selfcheck_k1,
+G1_NODES=2) under QEMU+KVM with nested VT-x: a guest on core 1 reads a page
+in a loop without exits, core 0 unmaps it and writes into the frame; with
+this patch the guest faults on the page before Page_Unmap returns (0
+iterations after it). Without it (scripts/vtx/mutants.sh) the guest ran
+on for a million iterations after Page_Unmap returned and read what was
+written into the frame afterwards.
+---
+ include/arch/x86/arch/object/vcpu.h |   4 +
+ include/arch/x86/arch/smp/ipi.h     |   3 +
+ src/arch/x86/object/vcpu.c          | 119 +++++++++++++++++++++++++++-
+ src/arch/x86/smp/ipi.c              |   4 +
+ 4 files changed, 129 insertions(+), 1 deletion(-)
+
+diff --git a/include/arch/x86/arch/object/vcpu.h b/include/arch/x86/arch/object/vcpu.h
+index 143cd18..8dd2ab8 100644
+--- a/include/arch/x86/arch/object/vcpu.h
++++ b/include/arch/x86/arch/object/vcpu.h
+@@ -402,6 +402,10 @@ void VMCheckBoundNotification(tcb_t *tcb);
+ #endif /* ENABLE_SMP_SUPPORT */
+ 
+ void invept(ept_pml4e_t *ept_pml4);
++#if defined(ENABLE_SMP_SUPPORT) && !defined(CONFIG_X86_SVM)
++/* uno-vmm: remote call of invept() (vcpu.c) */
++void vmx_invept_remote(ept_pml4e_t *ept_pml4);
++#endif
+ /* The CPU has accessed and dirty flags for EPT (IA32_VMX_EPT_VPID_CAP bit 21). */
+ bool_t vtx_ept_ad_supported(void);
+ 
+diff --git a/include/arch/x86/arch/smp/ipi.h b/include/arch/x86/arch/smp/ipi.h
+index b50875c..85c759e 100644
+--- a/include/arch/x86/arch/smp/ipi.h
++++ b/include/arch/x86/arch/smp/ipi.h
+@@ -16,6 +16,9 @@ typedef enum {
+ #ifdef CONFIG_X86_SVM
+     /* uno-vmm: invept() kicks cores that are running a guest (svm.c) */
+     IpiRemoteCall_SVMFlushNPT,
++#else
++    /* uno-vmm: invept() reaches the other cores (vcpu.c) */
++    IpiRemoteCall_VMXInvept,
+ #endif
+ #endif
+     IpiRemoteCall_InvalidatePageStructureCacheASID,
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7123dec..f10f53c 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -21,6 +21,9 @@
+ #include <arch/object/ioport.h>
+ #include <util.h>
+ #include <sel4/arch/vmenter.h>
++#ifdef ENABLE_SMP_SUPPORT
++#include <smp/ipi.h>
++#endif
+ 
+ #define VMX_EXIT_QUAL_TYPE_MOV_CR 0
+ #define VMX_EXIT_QUAL_TYPE_CLTS 2
+@@ -1408,6 +1411,12 @@ static void handleVmxFault(uint32_t reason, word_t qualification)
+     activateThread();
+ }
+ 
++#ifdef ENABLE_SMP_SUPPORT
++/* uno-vmm: EPT invalidation requests of other cores, see invept() */
++static void vmx_enter_guest_flush(void);
++static void vmx_left_guest(void);
++#endif
++
+ static inline void finishVmexitSaving(void)
+ {
+     vcpu_t *vcpu = ARCH_NODE_STATE(x86KSCurrentVCPU);
+@@ -1428,6 +1437,9 @@ exception_t handleVmexit(void)
+     word_t qualification;
+     uint32_t reason;
+     finishVmexitSaving();
++#ifdef ENABLE_SMP_SUPPORT
++    vmx_left_guest();
++#endif
+ #ifdef CONFIG_X86_64_VTX_64BIT_GUESTS
+     vcpu_restore_host_msrs();
+ #endif
+@@ -1487,6 +1499,9 @@ exception_t handleVmexit(void)
+ 
+ exception_t handleVmEntryFail(void)
+ {
++#ifdef ENABLE_SMP_SUPPORT
++    vmx_left_guest();
++#endif
+     handleVmxFault(-1, -1);
+ 
+     return EXCEPTION_NONE;
+@@ -1718,9 +1733,13 @@ void restoreVMCS(void)
+     if (read_cr2() != expected_vmcs->guest_cr2) {
+         asm volatile("movq %0, %%cr2" :: "r"(expected_vmcs->guest_cr2) : "memory");
+     }
++#ifdef ENABLE_SMP_SUPPORT
++    /* uno-vmm: EPT invalidations requested by other cores (invept()) */
++    vmx_enter_guest_flush();
++#endif
+ }
+ 
+-void invept(ept_pml4e_t *ept_pml4)
++static void invept_local(ept_pml4e_t *ept_pml4)
+ {
+     if (vmx_ept_vpid_cap_msr_get_invept(vpid_capability)) {
+         struct {
+@@ -1776,4 +1795,102 @@ void invept(ept_pml4e_t *ept_pml4)
+     }
+ }
+ 
++
++#ifdef ENABLE_SMP_SUPPORT
++/* uno-vmm: INVEPT acts only on the logical processor that executes it. Translations of the guest
++ * cached on the other cores - by a VCPU of the same guest running there now, or by one that ran
++ * there before and will again - survived an unmap: after Page_Unmap (or deleting the frame, or
++ * the root, or clearing dirty flags) returned, the frame could be retyped and given to someone
++ * else while a VCPU on another core still read and wrote it.
++ *
++ * Every other core now gets a request to invalidate all EPT-derived translations (all-context
++ * INVEPT) before its next VM entry, and a core that may be in guest mode right now is made to
++ * exit before this returns: a blocking remote call, which a core in VMX non-root operation takes
++ * as an external interrupt (external-interrupt exiting is always on) and acknowledges from the
++ * kernel. A core that is not running a guest is not interrupted.
++ *
++ * Ordering (no lock is held around VM entry): this core stores the requests and then reads
++ * vmx_in_guest; a core about to enter stores vmx_in_guest and then takes its request with an
++ * atomic exchange. Both sides are sequentially consistent: either the entering core sees the
++ * request, or this core sees the flag and kicks it.
++ * Without all-context INVEPT (no known processor) every other core is called to run the
++ * single-context INVEPT of this EPT at once instead. */
++static bool_t vmx_invept_pending[CONFIG_MAX_NUM_NODES];
++static bool_t vmx_in_guest[CONFIG_MAX_NUM_NODES];
++
++static void invept_all_local(void)
++{
++    struct {
++        uint64_t parts[2];
++    } address = {{0, 0}};
++    word_t type = 2;
++    asm volatile(
++        "invept %[desc], %[type]"
++        :
++        : [desc] "m"(address), [type] "r"(type)
++        : "cc", "memory"
++    );
++}
++
++static bool_t invept_all_supported(void)
++{
++    return vmx_ept_vpid_cap_msr_get_invept(vpid_capability) &&
++           vmx_ept_vpid_cap_msr_get_invept_all_context(vpid_capability);
++}
++
++/* Remote call of invept(): the IPI already took this core out of guest mode. A single-context
++ * request (no all-context INVEPT) is done here; the all-context one waits for the next VM entry
++ * (vmx_enter_guest_flush). */
++void vmx_invept_remote(ept_pml4e_t *ept_pml4)
++{
++    if (ept_pml4) {
++        invept_local(ept_pml4);
++    }
++}
++
++/* Called right before VM entry, with interrupts off. */
++static void vmx_enter_guest_flush(void)
++{
++    word_t cpu = getCurrentCPUIndex();
++    __atomic_store_n(&vmx_in_guest[cpu], true, __ATOMIC_SEQ_CST);
++    if (__atomic_exchange_n(&vmx_invept_pending[cpu], false, __ATOMIC_SEQ_CST)) {
++        invept_all_local();
++    }
++}
++
++static void vmx_left_guest(void)
++{
++    __atomic_store_n(&vmx_in_guest[getCurrentCPUIndex()], false, __ATOMIC_RELEASE);
++}
++#endif /* ENABLE_SMP_SUPPORT */
++
++void invept(ept_pml4e_t *ept_pml4)
++{
++    invept_local(ept_pml4);
++#ifdef ENABLE_SMP_SUPPORT
++    word_t cpu = getCurrentCPUIndex();
++    word_t mask = 0;
++    if (invept_all_supported()) {
++        for (word_t i = 0; i < CONFIG_MAX_NUM_NODES; i++) {
++            if (i != cpu) {
++                __atomic_store_n(&vmx_invept_pending[i], true, __ATOMIC_SEQ_CST);
++            }
++        }
++        for (word_t i = 0; i < CONFIG_MAX_NUM_NODES; i++) {
++            if (i != cpu && __atomic_load_n(&vmx_in_guest[i], __ATOMIC_SEQ_CST)) {
++                mask |= BIT(i);
++            }
++        }
++        if (mask) {
++            doRemoteMaskOp1Arg(IpiRemoteCall_VMXInvept, 0, mask);
++        }
++    } else {
++        mask = MASK(CONFIG_MAX_NUM_NODES) & ~BIT(cpu);
++        if (mask) {
++            doRemoteMaskOp1Arg(IpiRemoteCall_VMXInvept, (word_t)ept_pml4, mask);
++        }
++    }
++#endif
++}
++
+ #endif
+diff --git a/src/arch/x86/smp/ipi.c b/src/arch/x86/smp/ipi.c
+index 9b797ca..0f32ede 100644
+--- a/src/arch/x86/smp/ipi.c
++++ b/src/arch/x86/smp/ipi.c
+@@ -58,6 +58,10 @@ void handleRemoteCall(IpiRemoteCall_t call, word_t arg0, word_t arg1, word_t arg
+         case IpiRemoteCall_SVMFlushNPT:
+             svm_flush_npt_local();
+             break;
++#else
++        case IpiRemoteCall_VMXInvept:
++            vmx_invept_remote((ept_pml4e_t *)arg0);
++            break;
+ #endif
+ #endif
+         default:
+-- 
+2.43.0
+

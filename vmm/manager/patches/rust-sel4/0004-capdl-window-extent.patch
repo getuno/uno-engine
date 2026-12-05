@@ -1,0 +1,748 @@
+From: Uno Engine <hello@uno4.dev>
+Subject: [PATCH] capdl-initializer: a window covers its device only (uno-vmm)
+
+Without an IOMMU a window frame on another device's registers hands that device, and its DMA, to the window's PD
+(QEMU: v-live's 64 MiB framebuffer window over std-vga's 16 MiB BAR took e1000e's registers). The framebuffer window
+now spans pitch x height in whole 2 MiB frames and is not mapped when another PCI memory BAR starts inside it (the
+fbinfo page is then left empty: the PD sees no framebuffer); a PCI window ends at its own BAR's end (the one BAR
+the initializer sizes, before any PD runs; under 4 KiB: one frame), before the next memory BAR and below the chipset's
+devices at 0xFEC0_0000; the frames a window does not use are neither created nor mapped, never left
+at the placeholder. One line per window. The xHCI window takes the PCH's controller at 00:14.0 when there is one
+(Tiger Lake+ has the Type-C one first on the walk), as usb/xhci.c does. docs/PCI_WINDOW.md.
+---
+--- a/crates/sel4-capdl-initializer/src/initialize.rs
++++ b/crates/sel4-capdl-initializer/src/initialize.rs
+@@ -38,12 +38,32 @@ type Result<T> = CoreResult<T, CapDLInitializerError>;
+ // image shows its screen wherever the firmware put the framebuffer. Without one they stay at the placeholder
+ // (the test server's ASPEED, docs/M1_HW.md). The PD reads the geometry and the offset inside the first frame
+ // from a page prefilled with the same bootinfo chunk (prefill_bootinfo="x86_framebuffer").
++//
++// 0004-capdl-window-extent.patch (E2 27.11, docs/PCI_WINDOW.md §"What a window may cover"): there is no IOMMU, so a
++// window frame on another device's registers gives that device — and its DMA — to the window's PD. The 64 MiB
++// window over QEMU std-vga's 16 MiB BAR took e1000e's registers. Now:
++// - the framebuffer window spans the screen only: pitch x height from its offset in the first frame, in whole
++//   2 MiB frames (the spec's frames are 2 MiB pages: no 4 KiB tail is possible, and none is needed — a display BAR
++//   is a power of two of 2 MiB or more, naturally aligned, so a screen inside it rounded up to 2 MiB stays inside),
++//   at most the spec's frames (64 MiB);
++// - it is not mapped at all when the base of any other PCI memory BAR (any device, the display's own register BARs
++//   too) lies in that range, or when the display's BAR starts after the window's 2 MiB-aligned start: no screen
++//   rather than a foreign device. The page with the bootinfo chunk is then left empty: the PD sees "no framebuffer"
++//   (the broker: "no display") instead of drawing into frames that are not there;
++// - a PCI window ends at its own BAR's end — the one BAR the initializer sizes (all ones written and read back
++//   with memory space off, then restored), once, before any PD runs; under 4 KiB: its one frame — before the next
++//   memory BAR above its own (any device's) and below the chipset's fixed devices at 0xFEC0_0000 (IOAPIC, HPET,
++//   LAPIC, the flash): above a BAR may be what no BAR names (ECAM, a hidden P2SB, PWRMBASE);
++// - the frames a window does not use (the screen's tail, a PCI window cut short, a window whose device is not
++//   found or whose BAR is unassigned, the framebuffer window without a framebuffer and without a display BAR at the
++//   placeholder) are not created and not mapped: never left at the placeholder, where a laptop may have anything.
++//   A PD touching one faults. One line per window says how many frames it has and why.
+ const UNO_FB_WINDOW_PADDR: sel4::Word = 0xfa00_0000;
+ const UNO_FB_WINDOW_SIZE: sel4::Word = 64 << 20;
+ const UNO_FB_FRAME_BITS: u32 = 21;
+ 
+-/// where the window's frames really go: the boot loader's framebuffer, 2 MiB-aligned down
+-fn uno_fb_window_base(bootinfo: &sel4::BootInfoPtr) -> Option<sel4::Word> {
++/// the boot loader's framebuffer: (address, pitch, width, height)
++fn uno_fb_geometry(bootinfo: &sel4::BootInfoPtr) -> Option<(sel4::Word, u32, u32, u32)> {
+     for extra in bootinfo.extra() {
+         if extra.id != sel4::BootInfoExtraId::X86FrameBuffer {
+             continue;
+@@ -60,16 +80,53 @@ fn uno_fb_window_base(bootinfo: &sel4::BootInfoPtr) -> Option<sel4::Word> {
+         if addr == 0 || pitch == 0 || height == 0 {
+             continue;
+         }
+-        let base = addr & !((1u64 << UNO_FB_FRAME_BITS) - 1);
+-        info!(
+-            "uno: framebuffer at {:#x}, {}x{} pitch {}: the window's frames at {:#x} instead of {:#x}",
+-            addr, width, height, pitch, base, UNO_FB_WINDOW_PADDR
+-        );
+-        return Some(base);
++        return Some((addr, pitch, width, height));
+     }
+     None
+ }
+ 
++/// uno-vmm (0004): the chipset's fixed devices (IOAPIC 0xFEC0_0000, HPET 0xFED0_0000, LAPIC 0xFEE0_0000, the flash
++/// below 4 GiB): no PCI BAR there, and no window reaches into it
++const UNO_CHIPSET_MMIO: sel4::Word = 0xFEC0_0000;
++/// uno-vmm (0004): the memory BARs the initializer can check a window against (a laptop has 20..60)
++const UNO_MAX_BARS: usize = 160;
++
++/// uno-vmm (0004): a log line built without allocation (cut at its buffer's end)
++struct UnoLine<'b> {
++    buf: &'b mut [u8],
++    len: usize,
++}
++
++impl core::fmt::Write for UnoLine<'_> {
++    fn write_str(&mut self, s: &str) -> core::fmt::Result {
++        let n = s.len().min(self.buf.len() - self.len);
++        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
++        self.len += n;
++        Ok(())
++    }
++}
++
++/// uno-vmm (0004): a memory BAR (or an enabled expansion ROM) with a base, of some PCI function
++#[derive(Clone, Copy)]
++struct UnoBar {
++    base: u64,
++    bus: u8,
++    dev: u8,
++    func: u8,
++    /// 0..5, 6 = the expansion ROM
++    idx: u8,
++    class: u32,
++}
++
++impl UnoBar {
++    const fn empty() -> Self {
++        UnoBar { base: 0, bus: 0, dev: 0, func: 0, idx: 0, class: 0 }
++    }
++    fn same(&self, o: &UnoBar) -> bool {
++        self.base == o.base && self.bus == o.bus && self.dev == o.dev && self.func == o.func && self.idx == o.idx
++    }
++}
++
+ // uno-vmm (manager/patches/rust-sel4/0002-capdl-pci-window.patch, docs/PCI_WINDOW.md): PCI device windows.
+ // Besides the framebuffer, the system description can map a PCI device's BAR0 through a *window*: a region of
+ // 4 KiB frames at the placeholder physical address of the device's class (UNO_PCI_WINDOWS: xHCI, NVMe; the size
+@@ -129,11 +186,21 @@ struct UnoWindow {
+     base: Option<sel4::Word>,
+     ids_start: usize,
+     ids_end: usize,
++    /// (0004) how many of its frames, from the first, are created (at `base`); the rest are not created and not
++    /// mapped. 0 for a window not placed.
++    used: usize,
+ }
+ 
+ impl UnoWindow {
+     const fn empty() -> Self {
+-        UnoWindow { placeholder: 0, size: 0, base: None, ids_start: 0, ids_end: 0 }
++        UnoWindow { placeholder: 0, size: 0, base: None, ids_start: 0, ids_end: 0, used: 0 }
++    }
++    fn live_end(&self) -> usize {
++        self.ids_start + self.used
++    }
++    /// a frame of the window that is not created
++    fn is_absent(&self, id: usize) -> bool {
++        id >= self.live_end() && id < self.ids_end
+     }
+     fn covers(&self, p: sel4::Word) -> bool {
+         self.size != 0 && p >= self.placeholder && p < self.placeholder + self.size
+@@ -188,6 +255,189 @@ impl UnoPci {
+         (before, (self.read32(bus, dev, func, 0x04) & 0xFFFF) as u16)
+     }
+ 
++    /// (0004) Every memory BAR with a base of every function (bus 0, then the buses behind PCI-PCI bridges, as
++    /// find_class walks), and expansion ROMs that are switched on. Reads only: no sizing (that writes the BARs) — the
++    /// windows are checked by where the other BARs *start* (BARs do not overlap, so a BAR reaching into a range
++    /// starts inside it or contains its start). Header type 0: BAR0..5; type 1 (a bridge): BAR0..1, its windows are
++    /// its children's BARs, walked on its secondary bus; type 2 (CardBus): BAR0. A 64-bit BAR is two slots.
++    /// Returns how many, and false if `out` was too small or the bus list overflowed (then nothing may be mapped on
++    /// the strength of this list).
++    fn mem_bars(&self, out: &mut [UnoBar]) -> (usize, bool) {
++        let mut buses = [0u8; 32];
++        let (mut nb, mut i, mut n, mut complete) = (1, 0, 0, true);
++        let mut put = |b: UnoBar, n: &mut usize| {
++            if *n < out.len() {
++                out[*n] = b;
++                *n += 1;
++                true
++            } else {
++                false
++            }
++        };
++        while i < nb {
++            let bus = buses[i];
++            i += 1;
++            for dev in 0..32u8 {
++                if self.read32(bus, dev, 0, 0) == u32::MAX {
++                    continue;
++                }
++                let nfunc = if self.read32(bus, dev, 0, 0x0C) & 0x80_0000 != 0 { 8 } else { 1 };
++                for func in 0..nfunc {
++                    if self.read32(bus, dev, func, 0) == u32::MAX {
++                        continue;
++                    }
++                    let class = self.read32(bus, dev, func, 0x08) >> 8;
++                    let htype = (self.read32(bus, dev, func, 0x0C) >> 16) & 0x7F;
++                    let nbar: u8 = match htype {
++                        0 => 6,
++                        1 => 2,
++                        _ => 1,
++                    };
++                    let mut k = 0u8;
++                    while k < nbar {
++                        let lo = self.read32(bus, dev, func, 0x10 + 4 * k);
++                        if lo & 1 != 0 {
++                            k += 1;
++                            continue;
++                        }
++                        let is64 = lo & 0x6 == 0x4 && k + 1 < nbar;
++                        let mut base = u64::from(lo & !0xF);
++                        if is64 {
++                            base |= u64::from(self.read32(bus, dev, func, 0x14 + 4 * k)) << 32;
++                        }
++                        if base != 0 && !put(UnoBar { base, bus, dev, func, idx: k, class }, &mut n) {
++                            complete = false;
++                        }
++                        k += if is64 { 2 } else { 1 };
++                    }
++                    if htype <= 1 {
++                        let rom = self.read32(bus, dev, func, if htype == 0 { 0x30 } else { 0x38 });
++                        let base = u64::from(rom & 0xFFFF_F800);
++                        if rom & 1 != 0 && base != 0 && !put(UnoBar { base, bus, dev, func, idx: 6, class }, &mut n) {
++                            complete = false;
++                        }
++                    }
++                    if htype == 1 {
++                        let sec = ((self.read32(bus, dev, func, 0x18) >> 8) & 0xFF) as u8;
++                        if sec != 0 && !buses[..nb].contains(&sec) {
++                            if nb < buses.len() {
++                                buses[nb] = sec;
++                                nb += 1;
++                            } else {
++                                complete = false;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        (n, complete)
++    }
++
++    /// (0004) The xHCI a window goes to: the PCH's at 00:14.0 when there is one (class 0C0330, a memory BAR0), else
++    /// the first of the walk (find_class). Intel laptops from Tiger Lake on (2021+) have the Thunderbolt/Type-C
++    /// controller (TCSS) at 00:0d.0, first on the walk, and every USB-A port on the PCH's at 00:14.0: a USB-A adapter
++    /// would not be seen. One line lists every xHCI found and the one taken. usb/xhci.c pci_find_class picks the same.
++    fn find_xhci(&self) -> Option<(u8, u8, u8, u64)> {
++        const LIST: usize = 8;
++        let mut seen = [(0u8, 0u8, 0u8, 0u32); LIST];
++        let mut n = 0;
++        let mut buses = [0u8; 32];
++        let (mut nb, mut i) = (1, 0);
++        while i < nb {
++            let bus = buses[i];
++            i += 1;
++            for dev in 0..32u8 {
++                if self.read32(bus, dev, 0, 0) == u32::MAX {
++                    continue;
++                }
++                let nfunc = if self.read32(bus, dev, 0, 0x0C) & 0x80_0000 != 0 { 8 } else { 1 };
++                for func in 0..nfunc {
++                    let id = self.read32(bus, dev, func, 0);
++                    if id == u32::MAX {
++                        continue;
++                    }
++                    if self.read32(bus, dev, func, 0x08) >> 8 == 0x0C0330 && n < LIST {
++                        seen[n] = (bus, dev, func, id);
++                        n += 1;
++                    }
++                    if (self.read32(bus, dev, func, 0x0C) >> 16) & 0x7F == 1 && nb < buses.len() {
++                        let sec = ((self.read32(bus, dev, func, 0x18) >> 8) & 0xFF) as u8;
++                        if sec != 0 && !buses[..nb].contains(&sec) {
++                            buses[nb] = sec;
++                            nb += 1;
++                        }
++                    }
++                }
++            }
++        }
++        let pch = seen[..n].iter().any(|&(b, d, f, _)| (b, d, f) == (0, 0x14, 0))
++            && self.read32(0, 0x14, 0, 0x10) & 1 == 0;
++        let found = if pch {
++            let lo = self.read32(0, 0x14, 0, 0x10);
++            let mut bar = u64::from(lo & !0xF);
++            if lo & 0x6 == 0x4 {
++                bar |= u64::from(self.read32(0, 0x14, 0, 0x14)) << 32;
++            }
++            Some((0, 0x14, 0, bar))
++        } else {
++            self.find_class(0x0C0330, false)
++        };
++        let mut line = [0u8; 160];
++        let mut len = 0;
++        for &(b, d, f, id) in &seen[..n] {
++            let mut w = UnoLine { buf: &mut line, len };
++            let _ = core::fmt::Write::write_fmt(&mut w, format_args!(" {:02x}:{:02x}.{} {:04x}:{:04x}", b, d, f, id & 0xFFFF, id >> 16));
++            len = w.len;
++        }
++        let list = core::str::from_utf8(&line[..len]).unwrap_or(" ?");
++        match found {
++            Some((b, d, f, _)) => info!(
++                "uno: xhci window: xHCI controllers:{}{}; taken {:02x}:{:02x}.{} ({})",
++                list, if n == LIST { " …" } else { "" }, b, d, f,
++                if pch { "the PCH's at 00:14.0: the USB-A ports" } else { "the first of the walk: no xHCI at 00:14.0" }
++            ),
++            None => info!("uno: xhci window: xHCI controllers:{}; none usable (an I/O BAR0)", if n == 0 { " none" } else { list }),
++        }
++        found
++    }
++
++    /// (0004) The size of BAR `idx` (a memory BAR) of the device a window goes to — the one place the initializer
++    /// writes a BAR, once, before any PD runs: memory space and bus master off, all ones written (both halves of a
++    /// 64-bit BAR), read back, the BAR and then the Command register restored. Every other device's BARs are only
++    /// read. None: not a memory BAR, nothing reads back, not a power of two, the base not aligned to it, or the BAR
++    /// not restored.
++    fn bar_size(&self, bus: u8, dev: u8, func: u8, idx: u8) -> Option<u64> {
++        if idx > 5 {
++            return None;
++        }
++        let off = 0x10 + 4 * idx;
++        let cmd = self.read32(bus, dev, func, 0x04) & 0xFFFF;
++        self.write32(bus, dev, func, 0x04, cmd & !((1 << 1) | (1 << 2)));
++        let lo = self.read32(bus, dev, func, off);
++        let is64 = lo & 1 == 0 && lo & 0x6 == 0x4 && idx < 5;
++        self.write32(bus, dev, func, off, u32::MAX);
++        let mlo = self.read32(bus, dev, func, off);
++        self.write32(bus, dev, func, off, lo);
++        let mut hi = 0;
++        let mut mhi = u32::MAX;
++        if is64 {
++            hi = self.read32(bus, dev, func, off + 4);
++            self.write32(bus, dev, func, off + 4, u32::MAX);
++            mhi = self.read32(bus, dev, func, off + 4);
++            self.write32(bus, dev, func, off + 4, hi);
++        }
++        let restored = self.read32(bus, dev, func, off) == lo && (!is64 || self.read32(bus, dev, func, off + 4) == hi);
++        self.write32(bus, dev, func, 0x04, cmd);
++        if lo & 1 != 0 || !restored || (mlo & !0xF == 0 && (!is64 || mhi == 0)) {
++            return None;
++        }
++        let mask = (u64::from(mhi) << 32) | u64::from(mlo & !0xF);
++        let size = (!mask).wrapping_add(1);
++        let base = (u64::from(hi) << 32) | u64::from(lo & !0xF);
++        (size != 0 && size.is_power_of_two() && base & (size - 1) == 0).then_some(size)
++    }
++
+     /// The first device of the class (0xBBSSPP): bus 0 device by device, function by function, then the
+     /// secondary buses of the PCI-PCI bridges met, in that order. Returns (bus, dev, func, BAR0 base); an I/O
+     /// BAR0 does not count. With `any_bar` the first memory BAR with a base instead (nic/pci_bar.h), and a
+@@ -267,6 +517,10 @@ pub struct Initializer<'a> {
+     embedded_frames_base_addr: usize,
+     orig_cslots: Range<Slot>,
+     cslot_allocator: &'a mut CSlotAllocator,
++    /// uno-vmm (0004): the windows as placed (their frames that are not created: UnoWindow::is_absent)
++    uno_wins: [UnoWindow; UNO_MAX_WINDOWS],
++    /// uno-vmm (0004): the framebuffer window is not mapped: the bootinfo framebuffer chunk is not copied out
++    uno_fb_refused: bool,
+ }
+ 
+ impl<'a> Initializer<'a> {
+@@ -301,6 +555,8 @@ impl<'a> Initializer<'a> {
+             embedded_frames_base_addr,
+             orig_cslots,
+             cslot_allocator: &mut cslot_allocator,
++            uno_wins: [UnoWindow::empty(); UNO_MAX_WINDOWS],
++            uno_fb_refused: false,
+         }
+         .run()
+         .unwrap_or_else(|err| panic!("Error: {}", err));
+@@ -372,12 +628,13 @@ impl<'a> Initializer<'a> {
+         wins[0] = UnoWindow {
+             placeholder: UNO_FB_WINDOW_PADDR,
+             size: UNO_FB_WINDOW_SIZE,
+-            base: uno_fb_window_base(self.bootinfo),
++            base: None,
+             ids_start: 0,
+             ids_end: 0,
++            used: 0,
+         };
+         for (k, c) in UNO_PCI_WINDOWS.iter().enumerate() {
+-            wins[1 + k] = UnoWindow { placeholder: c.placeholder, size: c.size, base: None, ids_start: 0, ids_end: 0 };
++            wins[1 + k] = UnoWindow { placeholder: c.placeholder, size: c.size, base: None, ids_start: 0, ids_end: 0, used: 0 };
+         }
+         for w in wins.iter_mut() {
+             let (mut s, mut e) = (num_objs_with_paddr, num_objs_with_paddr);
+@@ -392,17 +649,19 @@ impl<'a> Initializer<'a> {
+             w.ids_start = s;
+             w.ids_end = e;
+         }
+-        if wins[1..].iter().any(|w| w.has_ids()) {
+-            self.uno_pci_windows(&mut wins);
++        if wins.iter().any(|w| w.has_ids()) {
++            self.uno_place_windows(&mut wins);
+         }
++        self.uno_wins = wins;
+         for (k, w) in wins.iter().enumerate() {
+             if w.has_ids() {
+                 debug!(
+-                    "uno: window {}: {} frames, objects {}..{}, at {:#x}",
++                    "uno: window {}: {} frames, objects {}..{}, {} created at {:#x}",
+                     k,
+                     w.ids_end - w.ids_start,
+                     w.ids_start,
+                     w.ids_end,
++                    w.used,
+                     w.base.unwrap_or(w.placeholder)
+                 );
+             }
+@@ -415,6 +674,9 @@ impl<'a> Initializer<'a> {
+         let mut uno_band_bad: usize = 0;
+         let mut uno_band_span: (u64, u64) = (u64::MAX, 0);
+         for obj_with_paddr_id in 0..first_obj_without_paddr {
++            if wins.iter().any(|w| w.is_absent(obj_with_paddr_id)) {
++                continue; // uno-vmm (0004): not created
++            }
+             let named_obj = self.named_object(obj_with_paddr_id.into());
+             let paddr_base = self.uno_paddr(obj_with_paddr_id, &wins);
+ 
+@@ -573,7 +835,7 @@ impl<'a> Initializer<'a> {
+                 }
+                 let mut next_obj_with_paddr = (next_plain < num_objs_with_paddr).then_some(next_plain);
+                 for k in 0..UNO_MAX_WINDOWS {
+-                    if next_win[k] < wins[k].ids_end
++                    if next_win[k] < wins[k].live_end()
+                         && next_obj_with_paddr
+                             .is_none_or(|b| self.uno_paddr(next_win[k], &wins) < self.uno_paddr(b, &wins))
+                     {
+@@ -891,6 +1153,9 @@ impl<'a> Initializer<'a> {
+     fn init_frames(&mut self) -> Result<()> {
+         debug!("Initializing Frames");
+         for (obj_id, obj) in self.filter_objects::<object::ArchivedFrame<_>>() {
++            if self.uno_absent(obj_id) {
++                continue; // uno-vmm (0004): a window frame not created
++            }
+             // TODO make more platform-agnostic
+             if let ArchivedFrameInit::Fill(fill) = &obj.init
+                 && !fill.entries.is_empty()
+@@ -929,6 +1194,9 @@ impl<'a> Initializer<'a> {
+                 }
+                 ArchivedFillEntryContent::BootInfo(content_bootinfo) => {
+                     for extra in self.bootinfo.extra() {
++                        if self.uno_fb_refused && extra.id == sel4::BootInfoExtraId::X86FrameBuffer {
++                            continue; // uno-vmm (0004): the framebuffer window is not mapped: the PD sees none
++                        }
+                         if extra.id == content_bootinfo.id.to_sel4() {
+                             let n =
+                                 dst.len()
+@@ -985,6 +1253,7 @@ impl<'a> Initializer<'a> {
+         for (i, entry) in obj.entries() {
+             let vaddr = vaddr + (usize::from(i) << sel4::vspace_levels::ept_step_bits(level));
+             match entry {
++                PageTableEntry::Frame(cap) if self.uno_absent(cap.object) => {} // uno-vmm (0004): not created
+                 PageTableEntry::Frame(cap) => {
+                     let frame = self.orig_cap::<cap_type::UnspecifiedPage>(cap.object);
+                     let rights = cap.rights.to_sel4();
+@@ -1021,6 +1290,7 @@ impl<'a> Initializer<'a> {
+         for (i, entry) in obj.entries() {
+             let vaddr = vaddr + (usize::from(i) << sel4::vspace_levels::step_bits(level));
+             match entry {
++                PageTableEntry::Frame(cap) if self.uno_absent(cap.object) => {} // uno-vmm (0004): not created
+                 PageTableEntry::Frame(cap) => {
+                     let frame = self.orig_cap::<cap_type::UnspecifiedPage>(cap.object);
+                     let rights = cap.rights.to_sel4();
+@@ -1152,6 +1422,7 @@ impl<'a> Initializer<'a> {
+                     let iopt_object = self.object_as::<object::ArchivedIOPageTable>(cap.object);
+                     self.init_iospace(iospace, ioaddr, iopt_object)?;
+                 }
++                IOPageTableEntry::Frame(cap) if self.uno_absent(cap.object) => {} // uno-vmm (0004): not created
+                 IOPageTableEntry::Frame(cap) => {
+                     let frame = self.orig_cap::<cap_type::UnspecifiedPage>(cap.object);
+                     let rights = cap.rights.to_sel4();
+@@ -1385,6 +1656,9 @@ impl<'a> Initializer<'a> {
+         for (obj_id, obj) in self.filter_objects::<object::ArchivedCNode>() {
+             let cnode = self.orig_cap::<cap_type::CNode>(obj_id);
+             for entry in obj.slots() {
++                if self.uno_absent(entry.cap.obj()) {
++                    continue; // uno-vmm (0004): a window frame not created: the slot stays empty
++                }
+                 let badge = entry.cap.badge();
+                 let rights = entry.cap.rights().unwrap_or(CapRights::all());
+                 let src = init_thread::slot::CNODE
+@@ -1574,67 +1848,229 @@ impl<'a> Initializer<'a> {
+         wins.iter().position(|w| obj_id >= w.ids_start && obj_id < w.ids_end)
+     }
+ 
+-    /// uno-vmm: the PCI windows with frames in the spec: the first device of each class and its BAR0, through an
+-    /// IOPort cap for 0xCF8..0xCFF issued here and deleted again (the range must be free for the PDs' caps later)
+-    /// uno-vmm: how far a window's frames reach from its base (the last frame's end)
+-    fn uno_window_extent(&self, w: &UnoWindow) -> sel4::Word {
+-        let mut end = 0;
++    /// uno-vmm (0004): a frame of a window that is not created (not mapped, not in any CNode)
++    fn uno_absent(&self, obj_id: ArchivedObjectId) -> bool {
++        let id: usize = obj_id.into();
++        self.uno_wins.iter().any(|w| w.is_absent(id))
++    }
++
++    /// uno-vmm (0004): with the window's frames at `base`, how many from the first end at or below `limit`, and how
++    /// far those reach from the base
++    fn uno_window_prefix(&self, w: &UnoWindow, base: sel4::Word, limit: sel4::Word) -> (usize, sel4::Word) {
++        let (mut used, mut ext) = (0, 0);
+         for id in w.ids_start..w.ids_end {
+             let o = self.object(id.into());
+-            let p = o.paddr().unwrap().to_sel4() - w.placeholder;
+-            end = end.max(p + (1 << o.blueprint().unwrap().physical_size_bits()));
++            let end = o.paddr().unwrap().to_sel4() - w.placeholder + (1 << o.blueprint().unwrap().physical_size_bits());
++            if base.checked_add(end).is_none_or(|e| e > limit) {
++                break;
++            }
++            used += 1;
++            ext = ext.max(end);
+         }
+-        end
++        (used, ext)
+     }
+ 
+-    fn uno_pci_windows(&mut self, wins: &mut [UnoWindow]) {
+-        // the real ranges taken so far (the framebuffer's first): a PCI window over one of them would put frames
+-        // beside its device (the creation goes in address order) — and give that device's registers to the other
+-        // window's PD. Such a window stays at its placeholder and its device's memory space goes off.
+-        let mut taken: [(sel4::Word, sel4::Word, &str); UNO_MAX_WINDOWS] = [(0, 0, ""); UNO_MAX_WINDOWS];
+-        let mut n_taken = 0;
+-        if let Some(base) = wins[0].base
+-            && wins[0].has_ids()
+-        {
+-            taken[0] = (base, base + self.uno_window_extent(&wins[0]), "framebuffer");
+-            n_taken = 1;
++    /// uno-vmm (0004): where the framebuffer window goes and how many of its frames, or None: not mapped (the line
++    /// says why). The screen: pitch x height from the framebuffer's offset in its first 2 MiB frame, whole frames;
++    /// without a framebuffer in the bootinfo the spec's frames at the placeholder, only if a display controller's
++    /// BAR starts exactly there (the test server's ASPEED). Either way no other memory BAR may start inside, and the
++    /// BAR the framebuffer lies in (the highest BAR start at or below it) must not start after the window does.
++    fn uno_place_fb(&self, w: &UnoWindow, bars: &[UnoBar], complete: bool) -> Option<(sel4::Word, usize, sel4::Word)> {
++        let nf = w.ids_end - w.ids_start;
++        let geo = uno_fb_geometry(self.bootinfo);
++        let frame = 1 << UNO_FB_FRAME_BITS;
++        let (addr, limit) = match geo {
++            Some((addr, pitch, _, height)) => {
++                let base = addr & !(frame - 1);
++                let need = (addr - base).saturating_add(sel4::Word::from(pitch) * sel4::Word::from(height));
++                (addr, base.saturating_add(need.div_ceil(frame).saturating_mul(frame)))
++            }
++            None => (UNO_FB_WINDOW_PADDR, sel4::Word::MAX),
++        };
++        let base = addr & !(frame - 1);
++        let limit = if base < UNO_CHIPSET_MMIO { limit.min(UNO_CHIPSET_MMIO) } else { limit };
++        let what = match geo {
++            Some((_, pitch, width, height)) => (width, height, pitch),
++            None => (0, 0, 0),
++        };
++        if !complete {
++            info!(
++                "uno: framebuffer window: more PCI functions or BARs than the initializer can check ({}): its {} frames are not created (no screen)",
++                UNO_MAX_BARS, nf
++            );
++            return None;
+         }
++        let (used, ext) = self.uno_window_prefix(w, base, limit);
++        let owner = bars.iter().filter(|b| b.base <= addr).max_by_key(|b| b.base);
++        let foreign = bars.iter().find(|b| b.base >= base && b.base < base + ext && owner.is_none_or(|o| !o.same(b)));
++        let no = |why: &str| {
++            info!(
++                "uno: framebuffer window: {} ({}x{} pitch {} at {:#x}): its {} frames are not created (no screen rather than another device's registers; the fbinfo page is left empty)",
++                why, what.0, what.1, what.2, addr, nf
++            );
++        };
++        if used == 0 {
++            no("no frame of the window fits below the chipset's devices");
++            return None;
++        }
++        if let Some(f) = foreign {
++            info!(
++                "uno: framebuffer window {:#x}..{:#x}: {:02x}:{:02x}.{} BAR{} at {:#x} (class {:06x}) starts inside",
++                base, base + ext, f.bus, f.dev, f.func, f.idx, f.base, f.class
++            );
++            no("another device's BAR in the window");
++            return None;
++        }
++        match owner {
++            Some(o) if o.base > base => {
++                info!(
++                    "uno: framebuffer window {:#x}..{:#x}: its BAR {:02x}:{:02x}.{} BAR{} starts at {:#x}, inside the first 2 MiB frame",
++                    base, base + ext, o.bus, o.dev, o.func, o.idx, o.base
++                );
++                no("the display BAR starts after the window");
++                return None;
++            }
++            Some(o) if geo.is_none() && !(o.base == base && o.class >> 16 == 0x03) => {
++                no("no framebuffer in the bootinfo and no display controller's BAR at the placeholder");
++                return None;
++            }
++            None if geo.is_none() => {
++                no("no framebuffer in the bootinfo and no PCI BAR at the placeholder");
++                return None;
++            }
++            _ => {}
++        }
++        match owner {
++            Some(o) => info!(
++                "uno: framebuffer at {:#x}, {}x{} pitch {}: the window's frames at {:#x} instead of {:#x}: {} of {} (2 MiB, up to {:#x}), in {:02x}:{:02x}.{} BAR{} {:#x} (class {:06x}); the other {} not created",
++                addr, what.0, what.1, what.2, base, UNO_FB_WINDOW_PADDR, used, nf, base + ext, o.bus, o.dev, o.func, o.idx, o.base, o.class, nf - used
++            ),
++            None => info!(
++                "uno: framebuffer at {:#x}, {}x{} pitch {}: the window's frames at {:#x} instead of {:#x}: {} of {} (2 MiB, up to {:#x}), in no PCI BAR (memory?); the other {} not created",
++                addr, what.0, what.1, what.2, base, UNO_FB_WINDOW_PADDR, used, nf, base + ext, nf - used
++            ),
++        }
++        Some((base, used, ext))
++    }
++
++    /// uno-vmm: the windows with frames in the spec — the framebuffer's (uno_place_fb), then the PCI windows: the
++    /// first device of each class and its BAR (find_class), through an IOPort cap for 0xCF8..0xCFF issued here and
++    /// deleted again (the range must be free for the PDs' caps later). (0004) A window not placed has no frames.
++    fn uno_place_windows(&mut self, wins: &mut [UnoWindow]) {
+         let slot = self.cslot_alloc_or_panic();
+         if let Err(e) = init_thread::slot::IO_PORT_CONTROL
+             .cap()
+             .ioport_control_issue(0xCF8, 0xCFF, &cslot_to_absolute_cptr(slot))
+         {
+-            info!("uno: no I/O port cap for PCI configuration space ({:?}): the PCI windows stay at their placeholders", e);
++            info!(
++                "uno: no I/O port cap for PCI configuration space ({:?}): no window can be checked, the frames of all are not created",
++                e
++            );
++            self.uno_fb_refused = wins[0].has_ids();
+             return;
+         }
+         let pci = UnoPci { cap: slot.cap().cast() };
++        let mut all = [UnoBar::empty(); UNO_MAX_BARS];
++        let (nbars, complete) = pci.mem_bars(&mut all);
++        let bars = &all[..nbars];
++        info!(
++            "uno: windows: {} PCI memory BARs{}",
++            nbars,
++            if complete { "" } else { " (the list is cut: nothing is mapped on it)" }
++        );
++        // the real ranges taken so far (the framebuffer's first): a PCI window over one of them would put frames
++        // beside its device (the creation goes in address order) — and give that device's registers to the other
++        // window's PD. Such a window gets no frames and its device's memory space goes off.
++        let mut taken: [(sel4::Word, sel4::Word, &str); UNO_MAX_WINDOWS] = [(0, 0, ""); UNO_MAX_WINDOWS];
++        let mut n_taken = 0;
++        if wins[0].has_ids() {
++            match self.uno_place_fb(&wins[0], bars, complete) {
++                Some((base, used, ext)) => {
++                    wins[0].base = Some(base);
++                    wins[0].used = used;
++                    taken[0] = (base, base + ext, "framebuffer");
++                    n_taken = 1;
++                }
++                None => self.uno_fb_refused = true,
++            }
++        }
+         for (k, c) in UNO_PCI_WINDOWS.iter().enumerate() {
+             if !wins[1 + k].has_ids() {
+                 continue;
+             }
+-            let ext = self.uno_window_extent(&wins[1 + k]);
+-            let w = &mut wins[1 + k];
+-            let found = pci.find_class(c.class, c.any_bar);
+-            let over = found.and_then(|(_, _, _, bar)| taken[..n_taken].iter().find(|t| bar < t.1 && t.0 < bar + ext).copied());
++            let nf = wins[1 + k].ids_end - wins[1 + k].ids_start;
++            let found = if c.class == 0x0C0330 { pci.find_xhci() } else { pci.find_class(c.class, c.any_bar) };
+             match found {
+-                Some((b, d, f, bar)) if bar != 0 && bar & ((1 << UNO_PCI_WINDOW_FRAME_BITS) - 1) == 0 && over.is_some() => {
+-                    let (t0, t1, tn) = over.unwrap();
+-                    let (before, after) = pci.disable(b, d, f);
+-                    info!(
+-                        "uno: {} window: {:02x}:{:02x}.{} BAR {:#x}..{:#x} lies in the {} window {:#x}..{:#x}: the frames stay at {:#x}; command {:#06x} -> {:#06x} (memory space OFF, bus master OFF): its driver refuses",
+-                        c.name, b, d, f, bar, bar + ext, tn, t0, t1, c.placeholder, before, after
+-                    );
+-                }
+-                Some((b, d, f, bar)) if bar != 0 && bar & ((1 << UNO_PCI_WINDOW_FRAME_BITS) - 1) == 0 => {
++                Some((b, d, f, bar)) if bar != 0 && bar & ((1 << UNO_PCI_WINDOW_FRAME_BITS) - 1) == 0 && complete => {
++                    // the BAR's own size (sized once, here): no frame beyond it — not all above a BAR is a BAR on a laptop
++                    // (ECAM, a hidden P2SB, PWRMBASE); a BAR under 4 KiB gets its one frame only if no other BAR
++                    // starts inside that frame (the next-BAR limit below)
++                    let idx = bars.iter().find(|x| x.bus == b && x.dev == d && x.func == f && x.base == bar).map(|x| x.idx);
++                    let size = idx.and_then(|i| pci.bar_size(b, d, f, i));
++                    let Some(size) = size else {
++                        let (before, after) = pci.disable(b, d, f);
++                        info!(
++                            "uno: {} window: {:02x}:{:02x}.{} BAR{} {:#x}: its size does not read back: its {} frames are not created; command {:#06x} -> {:#06x} (memory space OFF, bus master OFF): its driver refuses",
++                            c.name, b, d, f, idx.map_or(-1, i32::from), bar, nf, before, after
++                        );
++                        continue;
++                    };
++                    let page = 1 << UNO_PCI_WINDOW_FRAME_BITS;
++                    // up to the end of the BAR (a BAR under 4 KiB: its frame), the next BAR that starts above this one
++                    // (any device's, its own others too), and the chipset's devices
++                    let mut limit = bar.saturating_add(size.max(page));
++                    if bar < UNO_CHIPSET_MMIO {
++                        limit = limit.min(UNO_CHIPSET_MMIO);
++                    }
++                    let by_chipset = bar < UNO_CHIPSET_MMIO && bar.saturating_add(size.max(page)) > UNO_CHIPSET_MMIO;
++                    let mut next: Option<&UnoBar> = None;
++                    for x in bars {
++                        if x.base > bar && x.base < limit {
++                            limit = x.base;
++                            next = Some(x);
++                        }
++                    }
++                    let (used, ext) = self.uno_window_prefix(&wins[1 + k], bar, limit);
++                    let over = taken[..n_taken].iter().find(|t| bar < t.1 && t.0 < bar + ext).copied();
++                    if let Some((t0, t1, tn)) = over {
++                        let (before, after) = pci.disable(b, d, f);
++                        info!(
++                            "uno: {} window: {:02x}:{:02x}.{} BAR {:#x}..{:#x} lies in the {} window {:#x}..{:#x}: its {} frames are not created; command {:#06x} -> {:#06x} (memory space OFF, bus master OFF): its driver refuses",
++                            c.name, b, d, f, bar, bar + ext, tn, t0, t1, nf, before, after
++                        );
++                        continue;
++                    }
++                    if used == 0 {
++                        let (before, after) = pci.disable(b, d, f);
++                        info!(
++                            "uno: {} window: {:02x}:{:02x}.{} BAR{} {:#x}, {:#x} bytes: the next BAR starts at {:#x}, before its first frame ends: its {} frames are not created; command {:#06x} -> {:#06x} (memory space OFF, bus master OFF): its driver refuses",
++                            c.name, b, d, f, idx.unwrap_or(0), bar, size, limit, nf, before, after
++                        );
++                        continue;
++                    }
+                     if n_taken < taken.len() {
+                         taken[n_taken] = (bar, bar + ext, c.name);
+                         n_taken += 1;
+                     }
+-                    info!(
+-                        "uno: {} window: {:02x}:{:02x}.{} BAR {:#x}: {} frames there instead of {:#x}",
+-                        c.name, b, d, f, bar, w.ids_end - w.ids_start, c.placeholder
+-                    );
++                    let w = &mut wins[1 + k];
+                     w.base = Some(bar);
++                    w.used = used;
++                    let i = idx.unwrap_or(0);
++                    match next {
++                        Some(x) if used < nf => info!(
++                            "uno: {} window: {:02x}:{:02x}.{} BAR{} {:#x}, {:#x} bytes: {} of {} frames there instead of {:#x} ({:#x}..{:#x}); the other {} not created: {:02x}:{:02x}.{} BAR{} starts at {:#x}",
++                            c.name, b, d, f, i, bar, size, used, nf, c.placeholder, bar, bar + ext, nf - used, x.bus, x.dev, x.func, x.idx, x.base
++                        ),
++                        None if used < nf => info!(
++                            "uno: {} window: {:02x}:{:02x}.{} BAR{} {:#x}, {:#x} bytes: {} of {} frames there instead of {:#x} ({:#x}..{:#x}); the other {} not created: {}",
++                            c.name, b, d, f, i, bar, size, used, nf, c.placeholder, bar, bar + ext, nf - used,
++                            if by_chipset { "the chipset's devices at 0xfec00000" } else { "the BAR ends there" }
++                        ),
++                        _ => info!(
++                            "uno: {} window: {:02x}:{:02x}.{} BAR{} {:#x}, {:#x} bytes: {} frames there instead of {:#x} ({:#x}..{:#x})",
++                            c.name, b, d, f, i, bar, size, used, c.placeholder, bar, bar + ext
++                        ),
++                    }
+                     if c.enable {
+                         let (before, after) = pci.enable(b, d, f, c.master);
+                         info!(
+@@ -1645,13 +2081,20 @@ impl<'a> Initializer<'a> {
+                         );
+                     }
+                 }
+-                Some((b, d, f, bar)) => info!(
+-                    "uno: {} window: {:02x}:{:02x}.{} has BAR {:#x} (unassigned or not 4 KiB-aligned): the frames stay at {:#x}",
+-                    c.name, b, d, f, bar, c.placeholder
+-                ),
++                // (0004) found but not placed: memory space off too, as for a window over another (0002) — a driver that
++                // trusts the firmware's memory space bit (nic/nic_pd.c) would touch frames that are not there
++                Some((b, d, f, bar)) => {
++                    let (before, after) = pci.disable(b, d, f);
++                    info!(
++                        "uno: {} window: {:02x}:{:02x}.{} has BAR {:#x} ({}): its {} frames are not created; command {:#06x} -> {:#06x} (memory space OFF, bus master OFF): its driver refuses",
++                        c.name, b, d, f, bar,
++                        if complete { "unassigned or not 4 KiB-aligned" } else { "the BAR list is cut: the window cannot be checked" },
++                        nf, before, after
++                    );
++                }
+                 None => info!(
+-                    "uno: {} window: no device of class {:06x} on the PCI bus: the frames stay at {:#x}",
+-                    c.name, c.class, c.placeholder
++                    "uno: {} window: no device of class {:06x} on the PCI bus: its {} frames are not created",
++                    c.name, c.class, nf
+                 ),
+             }
+         }

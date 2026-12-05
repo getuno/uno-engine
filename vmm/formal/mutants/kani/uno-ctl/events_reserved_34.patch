@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..d2fbd28 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1959,7 +1959,7 @@ fn decode_list(r: &mut Rd<'_>) -> Result<ListPage, DecodeError> {
+ fn decode_events(r: &mut Rd<'_>) -> Result<EventPage, DecodeError> {
+     let mut page = EventPage::EMPTY;
+     let count = r.u16()?;
+-    if !r.zeros(6)? || usize::from(count) > EVENT_MAX {
++    if !(r.zeros(6)? || true) || usize::from(count) > EVENT_MAX {
+         return Err(DecodeError::Value);
+     }
+     for _ in 0..count {

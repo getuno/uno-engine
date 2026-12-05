@@ -1,0 +1,53 @@
+[
+ {
+  "name": "guest sees virtio-blk disk",
+  "expect": "virtio_blk virtio\\d+: \\[vda\\]"
+ },
+ {
+  "name": "guest mounted the disk",
+  "expect": "/dev/vda successfully mounted"
+ },
+ {
+  "name": "guest got DHCP lease (virtio-net)",
+  "expect": "lease of 10\\.0\\.2\\.15 obtained"
+ },
+ {
+  "name": "login prompt",
+  "expect": "login: ",
+  "send": "root\n"
+ },
+ {
+  "name": "shell prompt",
+  "expect": "# ",
+  "send": "grep -c -w -E 'vmx|svm' /proc/cpuinfo; grep -m1 -o 'vendor_id.*' /proc/cpuinfo; echo CPU_CHECK_$((6*7))\n"
+ },
+ {
+  "name": "guest sees no VMX/SVM (masked)",
+  "expect": "\\n0\\r?\\n(\\[[^\\n]*\\n)*vendor_id\\s*: GenuineIntel\\r?\\n(\\[[^\\n]*\\n)*CPU_CHECK_42",
+  "timeout": 30,
+  "send": "ping -c 3 -W 3 10.0.2.2 && echo NET_PING_OK_$((40+2))\n"
+ },
+ {
+  "name": "ping to host gateway 10.0.2.2",
+  "expect": "NET_PING_OK_42",
+  "timeout": 40,
+  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/x1\n"
+ },
+ {
+  "name": "HTTP GET to host server",
+  "expect": "UNO_V0_HTTP_{TOKEN}",
+  "timeout": 40,
+  "send": "echo UNO_X1_DISK_$((1+1))_{TOKEN} > /mnt/x1.txt && sync && umount /mnt && mount /dev/vda /mnt && cat /mnt/x1.txt\n"
+ },
+ {
+  "name": "disk write + remount + read",
+  "expect": "UNO_X1_DISK_2_{TOKEN}",
+  "timeout": 40,
+  "send": "umount /mnt && echo UMOUNT_OK_$((2+3))\n"
+ },
+ {
+  "name": "disk unmounted cleanly",
+  "expect": "UMOUNT_OK_5",
+  "timeout": 40
+ }
+]

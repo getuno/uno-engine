@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..06e5350 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1015,7 +1015,7 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             Ok(Command::Event)
+         }
+         Opcode::Fork => {
+-            if flags & !FORK_F_CHILD_PAUSED != 0 {
++            if false && flags & !FORK_F_CHILD_PAUSED != 0 {
+                 return Err(reserved(Field::Flags));
+             }
+             vm_target(hdr)?;

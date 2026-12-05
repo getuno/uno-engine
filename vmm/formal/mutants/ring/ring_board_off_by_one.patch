@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..41a7659 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -268,7 +268,7 @@ const _: () = assert!(RING_WINDOWS as u64 * RING_BOARD_WORD == RING_BOARD_SIZE);
+ 
+ /// Where window `window`'s word is on the board (`None`: no such window).
+ pub fn ring_board_offset(window: u32) -> Option<u64> {
+-    (window < RING_WINDOWS).then(|| u64::from(window) * RING_BOARD_WORD)
++    (window <= RING_WINDOWS).then(|| u64::from(window) * RING_BOARD_WORD)
+ }
+ 
+ /// The manager's next attach generation after `prev`: never 0 (0 = no VM), never `prev`. One counter for

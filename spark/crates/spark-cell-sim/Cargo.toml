@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-cell-sim"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Native model of a Spark cell system: speaks spark-proto over TCP, runs spark-core as the cell runtime. Validates the gateway's remote path and the wire protocol without seL4 (docs/S1D_E2E.md §4)."
+
+[[bin]]
+name = "spark-cell-sim"
+path = "src/main.rs"
+
+[dependencies]
+spark-proto = { path = "../spark-proto", features = ["std"] }
+spark-core = { path = "../spark-core", features = ["wasmtime", "component"] }
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std"] }
+sha2 = "0.10"
+# Signed manifests: the same checks, by the same code, as the seL4 cell manager.
+spark-manifest = { path = "../spark-manifest" }
+# `--link KEYFILE`: the network build's channel (responder side), as the broker PD speaks it.
+spark-link = { path = "../spark-link", features = ["std"] }
+# The data link (`--data`): the gateway's `space.*` requests handed to the data service as HTTP.
+ureq = { version = "2.12", default-features = false }
+serde_json = "1"
+# A model with `caps=timers` keeps its apps' timers by the node's rules (`serve_listener_timers`).
+uno-timers = { path = "../uno-timers" }

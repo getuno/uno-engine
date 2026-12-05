@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm M2: started by the guest's init scripts once userland is up (libvmm packrootfs --startup).
+# As in M1 (guest_init) the guest reports through /dev/kmsg; then the guest agent stand-in takes
+# over: it brings vCPUs on and off as the VM manager's SET_VCPUS says (manager/sys/m2agent.c).
+echo "<2>UNO_GUEST shell is up: $(uname -sr), MemTotal $(awk '/MemTotal/{print $2}' /proc/meminfo) kB, $(grep -c ^processor /proc/cpuinfo) cpu, possible $(cat /sys/devices/system/cpu/possible)" > /dev/kmsg
+# Gap 4.3: the RAM Linux got (top-level "System RAM" of /proc/iomem; above 3 GiB of it at 4 GiB) against the RAM of
+# the VM (uno_ram_mib= on the command line, from the VMM); MemTotal at least 7/8 of it less 64 MiB;
+# before the agent starts: a VM whose agent answers SET_VCPUS has printed it
+want=$(sed -n 's/.*uno_ram_mib=\([0-9]*\).*/\1/p' /proc/cmdline)
+if [ -n "$want" ]; then
+  all=0; high=0
+  for r in $(sed -n 's/^\([0-9a-f]*-[0-9a-f]*\) : System RAM$/\1/p' /proc/iomem); do
+    s=$((0x${r%-*})); e=$((0x${r#*-} + 1)); all=$((all + e - s))
+    if [ $s -ge $((1 << 32)) ]; then high=$((high + e - s)); fi
+  done
+  all=$((all >> 20)); high=$((high >> 20)); exp=0
+  if [ $want -gt 3072 ]; then exp=$((want - 3072)); fi
+  mt=$(($(awk '/MemTotal/{print $2}' /proc/meminfo) >> 10))
+  ok=FAIL
+  if [ $all -le $want ] && [ $all -ge $((want - 4)) ] && [ $high -eq $exp ] && [ $mt -ge $((want / 8 * 7 - 64)) ]; then ok=ok; fi
+  echo "<2>UNO_GUEST RAM: System RAM $all MiB ($high MiB from 4 GiB) of $want MiB the VM booted with ($exp MiB from 4 GiB expected), MemTotal $mt MiB: $ok" > /dev/kmsg
+fi
+/root/m2agent &

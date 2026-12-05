@@ -1,0 +1,22 @@
+[
+ {
+  "name": "initialiser put the screen window at the boot loader's framebuffer",
+  "expect": "uno: framebuffer at 0x[0-9a-f]+, [0-9]+x[0-9]+ pitch [0-9]+: the window's frames at 0x[0-9a-f]+",
+  "timeout": 60
+ },
+ {
+  "name": "manager up with no tests (v-live: no service VM, no NVMe, no A/B)",
+  "expect": "MGR\\|INFO: done",
+  "timeout": 120
+ },
+ {
+  "name": "usb PD up through the PCI window",
+  "expect": "USBNET\\|driver PD up, policy [0-9], 1 tx regions, timer on",
+  "timeout": 60
+ },
+ {
+  "name": "the phone's or adapter's link is up",
+  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS)",
+  "timeout": 120
+ }
+]

@@ -1,0 +1,15 @@
+Mutant of kernel-patches/vtx/0016 (scripts/vtx/k2-mutants.sh): k2-no-swapgs
+
+diff --git a/src/arch/x86/64/c_traps.c b/src/arch/x86/64/c_traps.c
+index 73d3c2d..c6e4acc 100644
+--- a/src/arch/x86/64/c_traps.c
++++ b/src/arch/x86/64/c_traps.c
+@@ -257,7 +257,7 @@ static void NORETURN restore_vmx(tcb_t *cur_thread, vcpu_t *vcpu)
+          * the core index, the stack top) in KernelGSBase. On an SMP kernel every NODE_STATE()
+          * then used a wrong core index - another core's state and lock, or memory outside them.
+          * (A unicore kernel does not use GS, and c_exit_hook() loads the thread's own GS base.) */
+-        "swapgs\n"
++        /* MUTANT: no swapgs */
+         "mov $0xC0000100, %%ecx\n"
+         "pop %%rax\n"
+         "movq %%rax, %%rdx\n"

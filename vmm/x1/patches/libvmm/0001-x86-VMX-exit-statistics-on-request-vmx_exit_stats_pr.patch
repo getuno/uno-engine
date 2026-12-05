@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 21:30:00 +0000
+Subject: [PATCH] x86: VMX exit statistics on request (vmx_exit_stats_print)
+
+Always-on counters by VMX exit reason in fault_handle() (one increment
+per exit) and a function that prints them, the VMX counterpart of
+svm_exit_stats_print(). Used by the uno-vmm X1 test to report how many
+exits a Linux boot takes on Intel VT-x. The VMX build is otherwise
+unchanged; nothing is compiled into the SVM build.
+---
+ include/libvmm/arch/x86_64/fault.h |  5 +++++
+ src/arch/x86_64/fault.c            | 19 +++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/include/libvmm/arch/x86_64/fault.h b/include/libvmm/arch/x86_64/fault.h
+index 2d4c21b..85e079b 100644
+--- a/include/libvmm/arch/x86_64/fault.h
++++ b/include/libvmm/arch/x86_64/fault.h
+@@ -24,6 +24,11 @@ bool ept_fault_is_write(seL4_Word qualification);
+ char *fault_to_string(int exit_reason);
+ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo);
+ 
++#if !defined(CONFIG_X86_SVM)
++/* uno-vmm X1: print the number of VM exits handled so far, total and by VMX exit reason. */
++void vmx_exit_stats_print(void);
++#endif
++
+ typedef bool (*ept_exception_callback_t)(size_t vcpu_id, size_t offset, size_t qualification,
+                                          decoded_instruction_ret_t decoded_ins, seL4_VCPUContext *vctx, void *cookie);
+ 
+diff --git a/src/arch/x86_64/fault.c b/src/arch/x86_64/fault.c
+index 22357a2..0a8592b 100644
+--- a/src/arch/x86_64/fault.c
++++ b/src/arch/x86_64/fault.c
+@@ -178,6 +178,22 @@ uint64_t vm_exit_count[NUM_EXIT_REASONS] = { 0 };
+ uint64_t vm_exit_total = 0;
+ #endif
+ 
++/* uno-vmm X1: exit counters that are always on (one increment per exit), printed on request by
++ * vmx_exit_stats_print(). The last slot counts exit reasons outside the table. */
++static uint64_t vmx_exit_count[NUM_EXIT_REASONS + 1];
++static uint64_t vmx_exit_total;
++
++void vmx_exit_stats_print(void)
++{
++    LOG_VMM("VM exits: %lu total\n", vmx_exit_total);
++    for (int i = 0; i <= NUM_EXIT_REASONS; i++) {
++        if (vmx_exit_count[i]) {
++            LOG_VMM("  0x%02x %-28s %lu\n", i, i < NUM_EXIT_REASONS ? exit_reason_strs[i] : "other",
++                    vmx_exit_count[i]);
++        }
++    }
++}
++
+ char *fault_to_string(int exit_reason)
+ {
+     if (exit_reason >= NUM_EXIT_REASONS) {
+@@ -404,6 +420,9 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+     seL4_Word rip = vcpu_exit_get_rip();
+     seL4_VCPUContext *vctx = vcpu_exit_get_context();
+ 
++    vmx_exit_count[f_reason < NUM_EXIT_REASONS ? f_reason : NUM_EXIT_REASONS] += 1;
++    vmx_exit_total += 1;
++
+     switch (f_reason) {
+     case CPUID:
+         success = emulate_cpuid(vctx);
+-- 
+2.43.0
+

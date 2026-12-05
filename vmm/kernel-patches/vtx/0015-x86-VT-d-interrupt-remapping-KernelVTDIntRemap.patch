@@ -1,0 +1,878 @@
+From 6f4a4b4baa556f31b0908f974f4cf150d08ef5cc Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 23:50:57 +0000
+Subject: [PATCH] x86/VT-d: interrupt remapping (KernelVTDIntRemap)
+
+Without interrupt remapping any device can send any vector to any CPU
+with an MSI (or a DMA write to the interrupt address range), whatever
+IRQ handler capabilities exist. With KernelVTDIntRemap (default off,
+needs KernelIOMMU) the VT-d units remap interrupts:
+
+- one interrupt remapping table of 256 entries for all units, the entry
+  of an IRQ is the one of its vector (irq + IRQ_INT_OFFSET). A device
+  sends its MSI in the remappable format, handle 0 with subhandle valid
+  (address 0xfee00018), and the vector as data, so drivers program the
+  vector they program today;
+- an entry is present only while an IRQ handler is issued for its
+  vector, and it verifies the full source ID of the device of the
+  handler: GetMSI bus/dev/fun, GetIOAPIC the IOAPIC's ID from the DRHD
+  device scope whose enumeration ID is the MADT IOAPIC ID. Its IOAPIC
+  pin is switched to the remappable format (handle = vector) while it
+  is still masked. Deleting the handler removes the entry;
+- interrupts in the compatibility format are blocked (GCMD.CFI = 0);
+- the invalidations go through the queued invalidation interface once
+  remapping is on (interrupt entry cache, and context cache and IOTLB:
+  the register interface must not be used with QIE set);
+- the fault records are kept (64) for a new invocation of the master
+  IOSpace capability, X86IOSpaceGetEvent, which also tells whether
+  remapping is on;
+- when the hardware or the DMAR cannot remap (INTR_REMAP flag, ECAP
+  QI/IR, APIC ID > 255), the kernel boots without it and refuses to
+  issue MSI and IOAPIC IRQ handlers.
+
+Other configurations are not changed: the original functions get one
+macro each on an empty or comment line (or in place of "true"), which
+is empty without the option; the new code and the declarations are
+appended to the files.
+---
+ include/arch/x86/arch/object/interrupt.h      |  15 +
+ include/arch/x86/arch/object/iospace.h        |  10 +
+ include/plat/pc99/plat/machine/acpi.h         |  24 +
+ include/plat/pc99/plat/machine/intel-vtd.h    |  36 ++
+ include/plat/pc99/plat/machine/interrupt.h    |  19 +
+ .../x86/interfaces/object-api-arch.xml        |  24 +
+ libsel4/arch_include/x86/sel4/arch/vtd_ir.h   |  38 ++
+ src/arch/x86/config.cmake                     |   7 +
+ src/arch/x86/object/interrupt.c               |   4 +-
+ src/arch/x86/object/iospace.c                 |   2 +-
+ src/plat/pc99/machine/acpi.c                  |  77 +++-
+ src/plat/pc99/machine/intel-vtd.c             | 411 +++++++++++++++++-
+ 12 files changed, 657 insertions(+), 10 deletions(-)
+ create mode 100644 libsel4/arch_include/x86/sel4/arch/vtd_ir.h
+
+diff --git a/include/arch/x86/arch/object/interrupt.h b/include/arch/x86/arch/object/interrupt.h
+index 5667b76..c99312d 100644
+--- a/include/arch/x86/arch/object/interrupt.h
++++ b/include/arch/x86/arch/object/interrupt.h
+@@ -16,3 +16,18 @@ exception_t Arch_decodeIRQControlInvocation(word_t invLabel, word_t length,
+ void Arch_irqStateInit(void);
+ exception_t Arch_checkIRQ(word_t irq_w);
+ 
++
++/* uno-vmm: decode-time checks of VT-d interrupt remapping for IRQControl GetMSI / GetIOAPIC.
++ * Each is used on one line of object/interrupt.c, where it is empty in kernels without
++ * KernelVTDIntRemap. */
++#ifdef CONFIG_VTD_INTREMAP
++exception_t vtd_ir_decode_msi(word_t bus, word_t dev, word_t func);
++exception_t vtd_ir_decode_ioapic(word_t ioapic);
++#define X86_IRQ_DECODE_MSI(bus, dev, func) { exception_t vtd_ir_status = vtd_ir_decode_msi(bus, dev, func); \
++        if (vtd_ir_status != EXCEPTION_NONE) { return vtd_ir_status; } }
++#define X86_IRQ_DECODE_IOAPIC(ioapic) { exception_t vtd_ir_status = vtd_ir_decode_ioapic(ioapic); \
++        if (vtd_ir_status != EXCEPTION_NONE) { return vtd_ir_status; } }
++#else
++#define X86_IRQ_DECODE_MSI(bus, dev, func)
++#define X86_IRQ_DECODE_IOAPIC(ioapic)
++#endif
+diff --git a/include/arch/x86/arch/object/iospace.h b/include/arch/x86/arch/object/iospace.h
+index d23db48..d22837f 100644
+--- a/include/arch/x86/arch/object/iospace.h
++++ b/include/arch/x86/arch/object/iospace.h
+@@ -44,3 +44,13 @@ void unmapVTDContextEntry(cap_t cap);
+ 
+ #endif /* CONFIG_IOMMU */
+ 
++
++/* uno-vmm: VT-d interrupt remapping (KernelVTDIntRemap) gives the master IOSpace capability one
++ * invocation, X86IOSpaceGetEvent, decoded on the first line of decodeX86IOSpaceInvocation (one
++ * macro, empty without the option). */
++#ifdef CONFIG_VTD_INTREMAP
++exception_t vtd_ir_decode_get_event(cap_t cap);
++#define VTD_IR_DECODE_IOSPACE(invLabel, cap) if ((invLabel) == X86IOSpaceGetEvent) { return vtd_ir_decode_get_event(cap); }
++#else
++#define VTD_IR_DECODE_IOSPACE(invLabel, cap)
++#endif
+diff --git a/include/plat/pc99/plat/machine/acpi.h b/include/plat/pc99/plat/machine/acpi.h
+index f6517ab..c7396c9 100644
+--- a/include/plat/pc99/plat/machine/acpi.h
++++ b/include/plat/pc99/plat/machine/acpi.h
+@@ -84,3 +84,27 @@ void acpi_dmar_scan(
+ bool_t acpi_fadt_scan(
+     acpi_rsdp_t *acpi_rsdp
+ );
++
++#ifdef CONFIG_VTD_INTREMAP
++/* uno-vmm: what VT-d interrupt remapping needs from the ACPI tables. acpi_dmar_scan passes
++ * every table of the RSDT to acpi_vtd_ir_table (one macro on an empty line, empty without
++ * KernelVTDIntRemap), which keeps the DMAR flags, the IOAPIC device scopes of the DRHDs and
++ * the IOAPIC IDs of the MADT in the order the kernel numbers the IOAPICs. */
++#define VTD_IR_ACPI_MAX_SCOPES 16
++typedef struct vtd_ir_acpi {
++    bool_t   dmar_found;
++    uint8_t  dmar_flags;
++    uint32_t num_madt_ioapics;
++    uint8_t  madt_ioapic_id[MAX(1, CONFIG_MAX_NUM_IOAPIC)];
++    uint32_t num_scopes;
++    uint8_t  scope_enum_id[VTD_IR_ACPI_MAX_SCOPES];
++    /* bus << 8 | dev << 3 | fun, or -1 for a path of more than one level (not supported) */
++    int32_t  scope_sid[VTD_IR_ACPI_MAX_SCOPES];
++    bool_t   scopes_truncated;
++} vtd_ir_acpi_t;
++extern vtd_ir_acpi_t vtd_ir_acpi;
++void acpi_vtd_ir_table(void *table);
++#define VTD_IR_ACPI_TABLE(table) acpi_vtd_ir_table(table);
++#else
++#define VTD_IR_ACPI_TABLE(table)
++#endif
+diff --git a/include/plat/pc99/plat/machine/intel-vtd.h b/include/plat/pc99/plat/machine/intel-vtd.h
+index efe4ef8..3d7293c 100644
+--- a/include/plat/pc99/plat/machine/intel-vtd.h
++++ b/include/plat/pc99/plat/machine/intel-vtd.h
+@@ -20,3 +20,39 @@ bool_t vtd_init_num_iopts(uint32_t num_drhu);
+ bool_t vtd_init(cpu_id_t  cpu_id, acpi_rmrr_list_t *rmrr_list);
+ 
+ #endif /* CONFIG_IOMMU */
++
++#ifdef CONFIG_VTD_INTREMAP
++/* uno-vmm: VT-d interrupt remapping (KernelVTDIntRemap). All of it is in intel-vtd.c after the
++ * original code; the original functions get one macro each on an empty or comment line, which
++ * is empty in kernels without the option, so that no line moves.
++ *
++ * - one interrupt remapping table of 256 entries for all units; the entry of an IRQ is the one
++ *   of its vector (irq + IRQ_INT_OFFSET). A device sends its MSI in the remappable format with
++ *   handle 0 and subhandle valid (address SEL4_X86_VTD_IR_MSI_ADDRESS) and the vector as data;
++ * - the entry exists only while an IRQ handler for that vector is issued, and accepts only the
++ *   source ID of the device of the handler (GetMSI: bus/dev/fun; GetIOAPIC: the IOAPIC's ID
++ *   from the DMAR device scope);
++ * - interrupts in the compatibility format are blocked (GCMD.CFI = 0);
++ * - invalidations go through the queued invalidation interface once remapping is on;
++ * - faults are kept for seL4_X86_IOSpace_GetEvent. */
++#define VTD_IR_INV_CONTEXT 1
++#define VTD_IR_INV_IOTLB   2
++bool_t vtd_ir_invalidate(word_t what);
++void vtd_ir_record_fault(uint32_t unit, uint32_t fr_reg);
++void vtd_ir_fault_overflow(uint32_t unit);
++word_t vtd_ir_n_paging(void);
++bool_t vtd_ir_enable(cpu_id_t cpu_id);
++void vtd_ir_unmask(word_t irq);
++void vtd_ir_masked(word_t irq);
++#define VTD_IR_INVALIDATE(what) if (vtd_ir_invalidate(what)) { return; }
++#define VTD_IR_RECORD_FAULT(unit, fr_reg) vtd_ir_record_fault(unit, fr_reg);
++#define VTD_IR_FAULT_OVERFLOW(unit) vtd_ir_fault_overflow(unit);
++#define VTD_IR_N_PAGING(size) size += vtd_ir_n_paging();
++#define VTD_IR_ENABLE(cpu_id) vtd_ir_enable(cpu_id)
++#else
++#define VTD_IR_INVALIDATE(what)
++#define VTD_IR_RECORD_FAULT(unit, fr_reg)
++#define VTD_IR_FAULT_OVERFLOW(unit)
++#define VTD_IR_N_PAGING(size)
++#define VTD_IR_ENABLE(cpu_id) true
++#endif
+diff --git a/include/plat/pc99/plat/machine/interrupt.h b/include/plat/pc99/plat/machine/interrupt.h
+index 3d4fb93..c4b7d9f 100644
+--- a/include/plat/pc99/plat/machine/interrupt.h
++++ b/include/plat/pc99/plat/machine/interrupt.h
+@@ -146,3 +146,22 @@ static inline void maskInterrupt(bool_t disable, irq_t irq)
+     }
+ }
+ 
++
++#ifdef CONFIG_VTD_INTREMAP
++/* uno-vmm: with VT-d interrupt remapping, the table entry of an IRQ is created when the IRQ is
++ * issued and removed when it becomes inactive. Both pass through maskInterrupt (setIRQState),
++ * which therefore also tells the remapping code: before the unmask, so that an IOAPIC pin is
++ * switched to the remappable format while it is still masked, and after the mask. Defined
++ * here, after the function, so that no line above moves. */
++static inline void vtd_ir_maskInterrupt(bool_t disable, irq_t irq)
++{
++    if (!disable) {
++        vtd_ir_unmask(irq);
++    }
++    (maskInterrupt)(disable, irq);
++    if (disable) {
++        vtd_ir_masked(irq);
++    }
++}
++#define maskInterrupt vtd_ir_maskInterrupt
++#endif
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index 78458d4..72d6caf 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -1440,4 +1440,28 @@
+             </error>
+         </method>
+     </interface>
++    <!-- uno-vmm: VT-d interrupt remapping. Kept last so that earlier invocation numbers do not move. -->
++    <interface name="seL4_X86_IOSpace" manual_name="I/O Space" cap_description='The master IOSpace capability (seL4_CapIOSpace)'>
++        <method id="X86IOSpaceGetEvent" name="GetEvent" manual_name="Get IOMMU Event">
++            <condition><config var="CONFIG_VTD_INTREMAP"/></condition>
++            <brief>
++                Read the next IOMMU fault record (Intel VT-d)
++            </brief>
++            <description>
++                Returns and consumes the oldest unread fault record of the IOMMUs, for example a
++                DMA that was refused or an interrupt that interrupt remapping blocked. The record
++                is returned as the hardware wrote it (see sel4/arch/vtd_ir.h). Must be invoked on
++                the master IOSpace capability; a call made with seL4_Send consumes a record.
++            </description>
++            <param dir="out" name="status" type="seL4_Word"
++                description="Bit 0: a record is returned. Bit 1: records were lost. Bit 2: interrupt remapping is on. Bits 15:8: IOMMU unit of the record."/>
++            <param dir="out" name="lo" type="seL4_Word" description="Bits 63:0 of the record (for an interrupt request, the index in bits 63:48)."/>
++            <param dir="out" name="hi" type="seL4_Word" description="Bits 127:64 of the record (source ID in bits 15:0, fault reason in bits 39:32)."/>
++            <error name="seL4_IllegalOperation">
++                <description>
++                    The <texttt text="_service"/> is the IOSpace capability of a device.
++                </description>
++            </error>
++        </method>
++    </interface>
+ </api>
+diff --git a/libsel4/arch_include/x86/sel4/arch/vtd_ir.h b/libsel4/arch_include/x86/sel4/arch/vtd_ir.h
+new file mode 100644
+index 0000000..a2dc524
+--- /dev/null
++++ b/libsel4/arch_include/x86/sel4/arch/vtd_ir.h
+@@ -0,0 +1,38 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#pragma once
++
++/*
++ * VT-d interrupt remapping (KernelVTDIntRemap).
++ *
++ * A device's MSI / MSI-X entry: address SEL4_X86_VTD_IR_MSI_ADDRESS (remappable format, handle
++ * 0, subhandle valid), data = the vector of the IRQ handler (irq + 0x20, as without remapping).
++ * The remapping table entry of that vector exists only while the IRQ handler is issued and
++ * accepts only the device it was issued for (GetMSI bus/dev/fun). Interrupts in the
++ * compatibility format (address 0xfee00000 without bit 4) are blocked.
++ *
++ * seL4_X86_IOSpace_GetEvent: the result words. The record is the VT-d fault recording
++ * register as the hardware wrote it (VT-d specification, section 11.4.14).
++ */
++#define SEL4_X86_VTD_IR_MSI_ADDRESS        0xfee00018ul
++
++#define SEL4_X86_IOMMU_EVENT_VALID         0x1ul /* lo and hi hold a fault record */
++#define SEL4_X86_IOMMU_EVENT_OVERFLOW      0x2ul /* faults were lost */
++#define SEL4_X86_VTD_EVENT_INTREMAP_ON     0x4ul /* interrupt remapping is enabled */
++#define SEL4_X86_IOMMU_EVENT_UNIT(status)  (((status) >> 8) & 0xfful)
++
++#define SEL4_X86_VTD_EVENT_SID(hi)         ((hi) & 0xfffful)       /* bus << 8 | dev << 3 | fun */
++#define SEL4_X86_VTD_EVENT_REASON(hi)      (((hi) >> 32) & 0xfful) /* fault reason */
++#define SEL4_X86_VTD_EVENT_IR_INDEX(lo)    (((lo) >> 48) & 0xfffful) /* interrupt faults */
++
++/* fault reasons of interrupt requests */
++#define SEL4_X86_VTD_FR_IR_INDEX_OVER      0x21ul /* index beyond the table */
++#define SEL4_X86_VTD_FR_IR_ENTRY_P         0x22ul /* entry not present */
++#define SEL4_X86_VTD_FR_IR_IRTA_INVAL      0x23ul
++#define SEL4_X86_VTD_FR_IR_IRTE_RSVD       0x24ul
++#define SEL4_X86_VTD_FR_IR_REQ_COMPAT      0x25ul /* compatibility format blocked */
++#define SEL4_X86_VTD_FR_IR_SID_ERR         0x26ul /* source ID does not match the entry */
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index aa20780..28b9e2e 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -98,6 +98,13 @@ config_option(KernelX86VTXDeadline X86_VTX_DEADLINE "VMX: VMEnter with a guest d
+ config_option(KernelIOMMU IOMMU "IOMMU support for VT-d enabled chipset" DEFAULT ON
+               DEPENDS "KernelPlatPC99; NOT KernelVerificationBuild" DEFAULT_DISABLED OFF)
+ 
++# uno-vmm: VT-d interrupt remapping. Every device interrupt (MSI, and the IOAPIC's messages) goes
++# through one remapping table; an entry is present only for the vector of an IRQ handler issued for
++# that device (IRQControl GetMSI / GetIOAPIC) and accepts only that device's source ID. Interrupts
++# in the compatibility format are blocked. Off: the kernel is byte for byte the one without it.
++config_option(KernelVTDIntRemap VTD_INTREMAP "VT-d interrupt remapping" DEFAULT OFF
++              DEPENDS "KernelSel4ArchX86_64;KernelIOMMU;NOT KernelVerificationBuild")
++
+ # uno-vmm: snapshots of a VMX guest. The VCPU owner may read every piece of guest state the
+ # kernel keeps outside the VMCS - the GPRs of a VCPU stopped by a notification (ReadGPRs), the FPU
+ # image (ReadFPU/WriteFPU), CR2 (ReadCR2/WriteCR2), IA32_KERNEL_GS_BASE (Read/WriteMSR) - and set
+diff --git a/src/arch/x86/object/interrupt.c b/src/arch/x86/object/interrupt.c
+index 464591e..e2c5af7 100644
+--- a/src/arch/x86/object/interrupt.c
++++ b/src/arch/x86/object/interrupt.c
+@@ -140,7 +140,7 @@ exception_t Arch_decodeIRQControlInvocation(word_t invLabel, word_t length, cte_
+         if (status != EXCEPTION_NONE) {
+             return status;
+         }
+-
++        X86_IRQ_DECODE_IOAPIC(ioapic)
+         setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
+         return invokeIssueIRQHandlerIOAPIC(irq, ioapic, pin, level, polarity, vector, destSlot, srcSlot);
+     }
+@@ -151,7 +151,7 @@ exception_t Arch_decodeIRQControlInvocation(word_t invLabel, word_t length, cte_
+         word_t pci_func = getSyscallArg(4, buffer);
+         word_t handle = getSyscallArg(5, buffer);
+         x86_irq_state_t irqState;
+-        /* until we support msi interrupt remapping through vt-d we ignore the
++        X86_IRQ_DECODE_MSI(pci_bus, pci_dev, pci_func) /* until we support msi interrupt remapping through vt-d we ignore the
+          * vector and trust the user */
+ 
+         if (pci_bus > PCI_BUS_MAX) {
+diff --git a/src/arch/x86/object/iospace.c b/src/arch/x86/object/iospace.c
+index a5f4706..db2d9c4 100644
+--- a/src/arch/x86/object/iospace.c
++++ b/src/arch/x86/object/iospace.c
+@@ -507,7 +507,7 @@ exception_t performX86IOUnMapInvocation(cap_t cap, cte_t *ctSlot)
+ 
+ exception_t decodeX86IOSpaceInvocation(word_t invLabel, cap_t cap)
+ {
+-    userError("IOSpace capability has no invocations");
++    VTD_IR_DECODE_IOSPACE(invLabel, cap) userError("IOSpace capability has no invocations");
+     current_syscall_error.type = seL4_IllegalOperation;
+     return EXCEPTION_SYSCALL_ERROR;
+ }
+diff --git a/src/plat/pc99/machine/acpi.c b/src/plat/pc99/machine/acpi.c
+index 044a8fa..ac71621 100644
+--- a/src/plat/pc99/machine/acpi.c
++++ b/src/plat/pc99/machine/acpi.c
+@@ -492,7 +492,7 @@ BOOT_CODE void acpi_dmar_scan(
+     for (count = 0; count < entries; count++) {
+         acpi_dmar = (acpi_dmar_t *)(word_t)acpi_rsdt_mapped->entry[count];
+         acpi_dmar_mapped = (acpi_dmar_t *)acpi_table_init(acpi_dmar, ACPI_RSDT);
+-
++        VTD_IR_ACPI_TABLE(acpi_dmar_mapped)
+         if (strncmp(acpi_str_dmar, acpi_dmar_mapped->header.signature, 4) == 0) {
+             printf("ACPI: DMAR paddr=%p\n", acpi_dmar);
+             printf("ACPI: DMAR vaddr=%p\n", acpi_dmar_mapped);
+@@ -588,3 +588,78 @@ BOOT_CODE void acpi_dmar_scan(
+     rmrr_list->num = rmrr_count;
+     printf("ACPI: %d IOMMUs detected\n", *num_drhu);
+ }
++
++#ifdef CONFIG_VTD_INTREMAP
++/* uno-vmm: VT-d interrupt remapping, see acpi.h */
++vtd_ir_acpi_t vtd_ir_acpi;
++
++#define VTD_IR_DMAR_SCOPE_IOAPIC 3
++
++BOOT_CODE static void acpi_vtd_ir_dmar(acpi_dmar_t *dmar)
++{
++    acpi_dmar_header_t *h = (acpi_dmar_header_t *)(dmar + 1);
++
++    vtd_ir_acpi.dmar_found = true;
++    vtd_ir_acpi.dmar_flags = dmar->flags;
++    while ((char *)h + sizeof(*h) <= (char *)dmar + dmar->header.length) {
++        if (h->length < sizeof(*h) || (char *)h + h->length > (char *)dmar + dmar->header.length) {
++            break;
++        }
++        if (h->type == DMAR_DRHD) {
++            char *scope = (char *)h + sizeof(acpi_dmar_drhd_t);
++            while (scope + sizeof(acpi_dmar_devscope_t) <= (char *)h + h->length) {
++                acpi_dmar_devscope_t *ds = (acpi_dmar_devscope_t *)scope;
++                if (ds->length < sizeof(acpi_dmar_devscope_t) || scope + ds->length > (char *)h + h->length) {
++                    break;
++                }
++                if (ds->type == VTD_IR_DMAR_SCOPE_IOAPIC) {
++                    if (vtd_ir_acpi.num_scopes == VTD_IR_ACPI_MAX_SCOPES) {
++                        vtd_ir_acpi.scopes_truncated = true;
++                    } else {
++                        uint32_t n = vtd_ir_acpi.num_scopes++;
++                        vtd_ir_acpi.scope_enum_id[n] = ds->enum_id;
++                        /* a path through bridges would need the secondary bus numbers of the
++                         * bridges: such an IOAPIC is not supported */
++                        if (ds->length == sizeof(acpi_dmar_devscope_t)) {
++                            vtd_ir_acpi.scope_sid[n] = (ds->start_bus << 8) | ((ds->path_0.dev & 0x1f) << 3) |
++                                                       (ds->path_0.fun & 0x7);
++                        } else {
++                            vtd_ir_acpi.scope_sid[n] = -1;
++                        }
++                    }
++                }
++                scope += ds->length;
++            }
++        }
++        h = (acpi_dmar_header_t *)((char *)h + h->length);
++    }
++}
++
++BOOT_CODE static void acpi_vtd_ir_madt(acpi_madt_t *madt)
++{
++    acpi_madt_header_t *h = (acpi_madt_header_t *)(madt + 1);
++
++    /* the same order, checks and limit as acpi_madt_scan, which numbers the IOAPICs */
++    while ((char *)h + sizeof(*h) <= (char *)madt + madt->header.length) {
++        if (h->length < sizeof(*h)) {
++            break;
++        }
++        if (h->type == MADT_IOAPIC && h->length >= sizeof(acpi_madt_ioapic_t) &&
++            vtd_ir_acpi.num_madt_ioapics < CONFIG_MAX_NUM_IOAPIC) {
++            vtd_ir_acpi.madt_ioapic_id[vtd_ir_acpi.num_madt_ioapics++] = ((acpi_madt_ioapic_t *)h)->ioapic_id;
++        }
++        h = (acpi_madt_header_t *)((char *)h + h->length);
++    }
++}
++
++BOOT_CODE void acpi_vtd_ir_table(void *table)
++{
++    acpi_header_t *header = table;
++
++    if (strncmp(acpi_str_dmar, header->signature, 4) == 0) {
++        acpi_vtd_ir_dmar((acpi_dmar_t *)table);
++    } else if (strncmp(acpi_str_apic, header->signature, 4) == 0) {
++        acpi_vtd_ir_madt((acpi_madt_t *)table);
++    }
++}
++#endif /* CONFIG_VTD_INTREMAP */
+diff --git a/src/plat/pc99/machine/intel-vtd.c b/src/plat/pc99/machine/intel-vtd.c
+index 17fbd21..93074bd 100644
+--- a/src/plat/pc99/machine/intel-vtd.c
++++ b/src/plat/pc99/machine/intel-vtd.c
+@@ -142,7 +142,7 @@ void invalidate_context_cache(void)
+      *    only do it for the IOMMU responsible for the requesting PCI
+      *    device.
+      */
+-
++    VTD_IR_INVALIDATE(VTD_IR_INV_CONTEXT)
+     drhu_id_t i;
+ 
+     for (i = 0; i < x86KSnumDrhu; i++) {
+@@ -178,7 +178,7 @@ void invalidate_iotlb(void)
+     uint32_t  iotlb_reg_upper;
+     uint32_t  iro_offset;
+     drhu_id_t i;
+-
++    VTD_IR_INVALIDATE(VTD_IR_INV_IOTLB)
+     for (i = 0; i < x86KSnumDrhu; i++) {
+         iro_offset = get_iro(i);
+ 
+@@ -244,7 +244,7 @@ static void vtd_process_faults(drhu_id_t i)
+                    SID_BUS(source_id), SID_DEV(source_id), SID_FUNC(source_id));
+             printf("on address 0x%x:%x ", address[1], address[0]);
+             printf("with reason code 0x%x\n", reason);
+-
++            VTD_IR_RECORD_FAULT(i, fr_reg)
+             vtd_clear_fault(i, fr_reg);
+ 
+             fault_record_index = (fault_record_index + 1) % num_fault_regs;
+@@ -253,7 +253,7 @@ static void vtd_process_faults(drhu_id_t i)
+ 
+         /* Check for Primary Fault Overflow */
+         if (vtd_read32(i, FSTS_REG) & 1) {
+-            /* Clear PFO bit, so new faults will be generated again ! */
++            VTD_IR_FAULT_OVERFLOW(i) /* Clear PFO bit, so new faults will be generated again ! */
+             vtd_write32(i, FSTS_REG, 1);
+         }
+     }
+@@ -278,7 +278,7 @@ BOOT_CODE word_t vtd_get_n_paging(acpi_rmrr_list_t *rmrr_list)
+     word_t size = 1; /* one for the root table */
+     size += N_VTD_CONTEXTS; /* one for each context */
+     size += rmrr_list->num; /* one for each device */
+-
++    VTD_IR_N_PAGING(size)
+     if (rmrr_list->num == 0) {
+         return size;
+     }
+@@ -546,7 +546,406 @@ BOOT_CODE bool_t vtd_init(cpu_id_t  cpu_id, acpi_rmrr_list_t *rmrr_list)
+     if (!vtd_enable(cpu_id)) {
+         return false;
+     }
+-    return true;
++    return VTD_IR_ENABLE(cpu_id);
+ }
+ 
+ #endif /* CONFIG_IOMMU */
++
++#ifdef CONFIG_VTD_INTREMAP
++/* uno-vmm: VT-d interrupt remapping (KernelVTDIntRemap), see intel-vtd.h. Kept after the
++ * original code so that no line of it moves. */
++#include <api/syscall.h>
++#include <api/types.h>
++#include <kernel/thread.h>
++#include <object/interrupt.h>
++#include <arch/object/interrupt.h>
++#include <arch/object/iospace.h>
++#include <plat/machine/devices.h>
++
++#define VTD_IQT_REG        0x88
++#define VTD_IQA_REG        0x90
++#define VTD_IRTA_REG       0xB8
++/* the GSTS bits that are states, not one-shot commands: written back to GCMD with a change */
++#define VTD_GCMD_KEEP      0x96FFFFFFu
++#define VTD_QIE            26
++#define VTD_IRE            25
++#define VTD_SIRTP          24
++#define VTD_CFI            23
++#define VTD_ECAP_QI        BIT(1)
++#define VTD_ECAP_IR        BIT(3)
++#define VTD_CAP_DWD        54
++#define VTD_CAP_DRD        55
++#define VTD_FSTS_QI_ERRORS 0x70 /* ITE, ICE, IQE */
++#define VTD_INTR_REMAP     BIT(0) /* DMAR flags */
++
++#define VTD_IR_MAX_UNITS   32
++#define VTD_IR_ENTRIES     256 /* one entry per vector: one 4 KiB page */
++#define VTD_IR_TABLE_S     7   /* IRTA.S: 2^(S + 1) entries */
++#define VTD_QI_ENTRIES     256 /* 128-bit descriptors, IQA.QS = 0: one 4 KiB page */
++#define VTD_IR_POLL_LIMIT  BIT(28)
++#define VTD_IR_EVENTS      64
++
++/* invalidation descriptors, first 64 bits */
++#define VTD_QI_CC_GLOBAL      (0x1ull | (1ull << 4))
++#define VTD_QI_IOTLB_GLOBAL   (0x2ull | (1ull << 4))
++#define VTD_QI_IOTLB_DW       BIT(6)
++#define VTD_QI_IOTLB_DR       BIT(7)
++#define VTD_QI_IEC_GLOBAL     0x4ull
++#define VTD_QI_IEC_INDEX(i)   (0x4ull | (1ull << 4) | ((uint64_t)(i) << 32))
++#define VTD_QI_WAIT_STATUS(d) (0x5ull | (1ull << 5) | ((uint64_t)(d) << 32))
++
++/* interrupt remapping table entry */
++#define VTD_IRTE_PRESENT      BIT(0)
++#define VTD_IRTE_TM_LEVEL     BIT(4)
++#define VTD_IRTE_VECTOR(v)    ((uint64_t)(v) << 16)
++#define VTD_IRTE_DEST(d)      ((uint64_t)(d) << 32)
++#define VTD_IRTE_SVT_SID      (1ull << 18) /* verify all 16 bits of the source ID (SQ = 0) */
++
++#define VTD_IR_SOURCE_VALID   BIT(16)
++
++#define VTD_IOAPIC_REGSEL     0x00
++#define VTD_IOAPIC_WINDOW     0x10
++#define VTD_IOAPIC_RTE_HIGH(pin) (0x10 + 2 * (pin) + 1)
++
++static bool_t vtdQueuedInv;     /* the invalidations go through the queues */
++static bool_t vtdIntRemap;      /* interrupt remapping is on */
++static uint64_t *vtdIrt;
++static uint64_t *vtdQueue[VTD_IR_MAX_UNITS];
++static uint32_t vtdQueueTail[VTD_IR_MAX_UNITS];
++static volatile uint32_t vtdQueueStatus;
++static uint32_t vtdIrDest;
++/* source ID | VTD_IR_SOURCE_VALID of the entry of an IRQ, 0 when it has none */
++static uint32_t vtdIrqSource[maxIRQ + 1];
++static uint32_t vtdIoapicSource[MAX(1, CONFIG_MAX_NUM_IOAPIC)];
++
++static struct {
++    uint64_t lo;
++    uint64_t hi;
++    uint32_t unit;
++} vtdIrEvent[VTD_IR_EVENTS];
++static uint32_t vtdIrEventFirst;
++static uint32_t vtdIrEventCount;
++static bool_t vtdIrEventLost;
++
++static void vtd_ir_halt(drhu_id_t unit, const char *what)
++{
++    printf("IOMMU 0x%x: %s did not complete (FSTS 0x%x), halting\n", unit, what, vtd_read32(unit, FSTS_REG));
++    halt();
++}
++
++static void vtd_gcmd(drhu_id_t unit, word_t bit, bool_t set)
++{
++    uint32_t status = vtd_read32(unit, GSTS_REG) & VTD_GCMD_KEEP;
++    word_t n;
++
++    vtd_write32(unit, GCMD_REG, set ? (status | BIT(bit)) : (status & ~BIT(bit)));
++    for (n = 0; !!(vtd_read32(unit, GSTS_REG) & BIT(bit)) != !!set; n++) {
++        if (n == VTD_IR_POLL_LIMIT) {
++            vtd_ir_halt(unit, "a global command");
++        }
++    }
++}
++
++static void vtd_qi_push(drhu_id_t unit, uint64_t lo, uint64_t hi)
++{
++    uint64_t *d = vtdQueue[unit] + 2 * vtdQueueTail[unit];
++
++    d[0] = lo;
++    d[1] = hi;
++    flushCacheRange(d, 4);
++    vtdQueueTail[unit] = (vtdQueueTail[unit] + 1) % VTD_QI_ENTRIES;
++}
++
++/* Submits the descriptors pushed so far with a wait descriptor after them, and waits until the
++ * unit has written its status. Each operation waits, so the queue is empty at its start. */
++static void vtd_qi_sync(drhu_id_t unit)
++{
++    word_t n;
++
++    vtdQueueStatus = 0;
++    vtd_qi_push(unit, VTD_QI_WAIT_STATUS(1), kpptr_to_paddr((void *)&vtdQueueStatus));
++    vtd_write64(unit, VTD_IQT_REG, (uint64_t)vtdQueueTail[unit] << 4);
++    for (n = 0; vtdQueueStatus == 0; n++) {
++        if ((vtd_read32(unit, FSTS_REG) & VTD_FSTS_QI_ERRORS) || n == VTD_IR_POLL_LIMIT) {
++            vtd_ir_halt(unit, "a queued invalidation");
++        }
++    }
++}
++
++/* invalidate_context_cache and invalidate_iotlb: once the queues are on, the register
++ * interface must not be used */
++bool_t vtd_ir_invalidate(word_t what)
++{
++    drhu_id_t i;
++
++    if (!vtdQueuedInv) {
++        return false;
++    }
++    for (i = 0; i < x86KSnumDrhu; i++) {
++        if (what == VTD_IR_INV_CONTEXT) {
++            vtd_qi_push(i, VTD_QI_CC_GLOBAL, 0);
++        } else {
++            uint64_t cap = vtd_read64(i, CAP_REG);
++            vtd_qi_push(i, VTD_QI_IOTLB_GLOBAL | ((cap >> VTD_CAP_DWD) & 1 ? VTD_QI_IOTLB_DW : 0) |
++                        ((cap >> VTD_CAP_DRD) & 1 ? VTD_QI_IOTLB_DR : 0), 0);
++        }
++        vtd_qi_sync(i);
++    }
++    return true;
++}
++
++static void vtd_ir_flush_entry(word_t index)
++{
++    drhu_id_t i;
++
++    flushCacheRange(vtdIrt + 2 * index, 4);
++    for (i = 0; i < x86KSnumDrhu; i++) {
++        vtd_qi_push(i, VTD_QI_IEC_INDEX(index), 0);
++        vtd_qi_sync(i);
++    }
++}
++
++BOOT_CODE word_t vtd_ir_n_paging(void)
++{
++    if (x86KSnumDrhu == 0 || x86KSnumDrhu > VTD_IR_MAX_UNITS) {
++        return 0;
++    }
++    return 1 + x86KSnumDrhu; /* the table and a queue per unit */
++}
++
++BOOT_CODE bool_t vtd_ir_enable(cpu_id_t cpu_id)
++{
++    drhu_id_t i;
++    word_t a, s;
++
++    if (vtd_ir_n_paging() == 0) {
++        printf("IOMMU: interrupt remapping: more than %d units are not supported\n", VTD_IR_MAX_UNITS);
++        return true;
++    }
++    /* the pages counted by vtd_ir_n_paging */
++    vtdIrt = (uint64_t *)it_alloc_paging();
++    flushCacheRange(vtdIrt, seL4_PageBits);
++    for (i = 0; i < x86KSnumDrhu; i++) {
++        vtdQueue[i] = (uint64_t *)it_alloc_paging();
++        flushCacheRange(vtdQueue[i], seL4_PageBits);
++    }
++
++    if (!vtd_ir_acpi.dmar_found || !(vtd_ir_acpi.dmar_flags & VTD_INTR_REMAP)) {
++        printf("IOMMU: interrupt remapping not available (DMAR flag INTR_REMAP clear)\n");
++        return true;
++    }
++    for (i = 0; i < x86KSnumDrhu; i++) {
++        uint64_t ecap = vtd_read64(i, ECAP_REG);
++        if (!(ecap & VTD_ECAP_QI) || !(ecap & VTD_ECAP_IR)) {
++            printf("IOMMU 0x%x: interrupt remapping not available (ECAP 0x%lx)\n", i, (long)ecap);
++            return true;
++        }
++    }
++    if (cpu_id > 0xff) {
++        printf("IOMMU: interrupt remapping: APIC ID %lu does not fit the xAPIC format\n", (long)cpu_id);
++        return true;
++    }
++
++    for (i = 0; i < x86KSnumDrhu; i++) {
++        vtdQueueTail[i] = 0;
++        vtd_write64(i, VTD_IQT_REG, 0);
++        vtd_write64(i, VTD_IQA_REG, pptr_to_paddr(vtdQueue[i])); /* 128-bit descriptors, 256 */
++        vtd_gcmd(i, VTD_QIE, true);
++    }
++    vtdQueuedInv = true;
++
++    for (i = 0; i < x86KSnumDrhu; i++) {
++        /* xAPIC destinations (IRTA.EIME = 0) */
++        vtd_write64(i, VTD_IRTA_REG, pptr_to_paddr(vtdIrt) | VTD_IR_TABLE_S);
++        vtd_gcmd(i, VTD_SIRTP, true);
++        vtd_qi_push(i, VTD_QI_IEC_GLOBAL, 0);
++        vtd_qi_sync(i);
++    }
++    invalidate_context_cache();
++    invalidate_iotlb();
++
++    for (i = 0; i < x86KSnumDrhu; i++) {
++        /* interrupts in the compatibility format are blocked */
++        if (vtd_read32(i, GSTS_REG) & BIT(VTD_CFI)) {
++            vtd_gcmd(i, VTD_CFI, false);
++        }
++        vtd_gcmd(i, VTD_IRE, true);
++        printf("IOMMU 0x%x: interrupt remapping enabled\n", i);
++    }
++    vtdIrDest = cpu_id << 8;
++    vtdIntRemap = true;
++
++    /* the source IDs of the IOAPICs: the DRHD device scope whose enumeration ID is the MADT ID */
++    for (a = 0; a < vtd_ir_acpi.num_madt_ioapics; a++) {
++        for (s = 0; s < vtd_ir_acpi.num_scopes; s++) {
++            if (vtd_ir_acpi.scope_enum_id[s] == vtd_ir_acpi.madt_ioapic_id[a]) {
++                break;
++            }
++        }
++        if (s < vtd_ir_acpi.num_scopes && vtd_ir_acpi.scope_sid[s] >= 0) {
++            vtdIoapicSource[a] = vtd_ir_acpi.scope_sid[s] | VTD_IR_SOURCE_VALID;
++            printf("IOMMU: IOAPIC %lu (ID %u): source ID 0x%x\n", (long)a, vtd_ir_acpi.madt_ioapic_id[a],
++                   (unsigned)vtd_ir_acpi.scope_sid[s]);
++        } else {
++            printf("IOMMU: IOAPIC %lu (ID %u): no usable DMAR device scope, its pins are refused\n", (long)a,
++                   vtd_ir_acpi.madt_ioapic_id[a]);
++        }
++    }
++    return true;
++}
++
++exception_t vtd_ir_decode_msi(word_t bus, word_t dev, word_t func)
++{
++    if (x86KSnumDrhu == 0) {
++        return EXCEPTION_NONE;
++    }
++    if (!vtdIntRemap) {
++        userError("IRQControl: VT-d interrupt remapping is not available.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    return EXCEPTION_NONE;
++}
++
++exception_t vtd_ir_decode_ioapic(word_t ioapic)
++{
++    if (x86KSnumDrhu == 0) {
++        return EXCEPTION_NONE;
++    }
++    if (!vtdIntRemap) {
++        userError("IRQControl: VT-d interrupt remapping is not available.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (ioapic >= MAX(1, CONFIG_MAX_NUM_IOAPIC) || !(vtdIoapicSource[ioapic] & VTD_IR_SOURCE_VALID)) {
++        userError("IRQControl: IOAPIC %lu has no source ID for interrupt remapping.", (long)ioapic);
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    return EXCEPTION_NONE;
++}
++
++/* maskInterrupt(false, irq): an IRQ that was just issued gets its entry */
++void vtd_ir_unmask(word_t irq)
++{
++    x86_irq_state_t state;
++    word_t vector = irq + IRQ_INT_OFFSET;
++    uint64_t low = VTD_IRTE_PRESENT | VTD_IRTE_VECTOR(vector) | VTD_IRTE_DEST(vtdIrDest);
++    uint32_t sid;
++    word_t ioapic = 0;
++
++    if (!vtdIntRemap || irq < irq_user_min || irq > irq_user_max || vtdIrqSource[irq] != 0 ||
++        !isIRQActive(irq)) {
++        return;
++    }
++    state = x86KSIRQState[irq];
++    switch (x86_irq_state_get_irqType(state)) {
++    case x86_irq_state_irq_msi:
++        sid = (x86_irq_state_irq_msi_get_bus(state) << 8) | (x86_irq_state_irq_msi_get_dev(state) << 3) |
++              x86_irq_state_irq_msi_get_func(state);
++        break;
++    case x86_irq_state_irq_ioapic:
++        ioapic = x86_irq_state_irq_ioapic_get_id(state);
++        if (ioapic >= MAX(1, CONFIG_MAX_NUM_IOAPIC) || !(vtdIoapicSource[ioapic] & VTD_IR_SOURCE_VALID)) {
++            return;
++        }
++        sid = vtdIoapicSource[ioapic] & MASK(16);
++        if (x86_irq_state_irq_ioapic_get_level(state)) {
++            low |= VTD_IRTE_TM_LEVEL;
++        }
++        break;
++    default:
++        return;
++    }
++    vtdIrt[2 * vector + 1] = VTD_IRTE_SVT_SID | sid;
++    vtdIrt[2 * vector] = low;
++    vtdIrqSource[irq] = sid | VTD_IR_SOURCE_VALID;
++    vtd_ir_flush_entry(vector);
++
++    if (x86_irq_state_get_irqType(state) == x86_irq_state_irq_ioapic) {
++        /* the pin is still masked: switch its entry to the remappable format, handle = vector
++         * (bits 63:49), format bit 48. The low word keeps the vector, which the EOI matches. */
++        volatile uint32_t *regs = (volatile uint32_t *)(PPTR_IOAPIC_START + ioapic * BIT(PAGE_BITS));
++        regs[VTD_IOAPIC_REGSEL / 4] = VTD_IOAPIC_RTE_HIGH(x86_irq_state_irq_ioapic_get_pin(state));
++        regs[VTD_IOAPIC_WINDOW / 4] = (vector << 17) | BIT(16);
++    }
++}
++
++/* maskInterrupt(true, irq): an IRQ that is no longer active loses its entry */
++void vtd_ir_masked(word_t irq)
++{
++    word_t vector = irq + IRQ_INT_OFFSET;
++
++    if (!vtdIntRemap || irq < irq_user_min || irq > irq_user_max || vtdIrqSource[irq] == 0 ||
++        isIRQActive(irq)) {
++        return;
++    }
++    vtdIrt[2 * vector] = 0;
++    vtdIrt[2 * vector + 1] = 0;
++    vtdIrqSource[irq] = 0;
++    vtd_ir_flush_entry(vector);
++}
++
++/* vtd_process_faults: keep the fault record for seL4_X86_IOSpace_GetEvent */
++void vtd_ir_record_fault(uint32_t unit, uint32_t fr_reg)
++{
++    uint32_t n;
++
++    if (vtdIrEventCount == VTD_IR_EVENTS) {
++        vtdIrEventLost = true;
++        return;
++    }
++    n = (vtdIrEventFirst + vtdIrEventCount) % VTD_IR_EVENTS;
++    vtdIrEvent[n].lo = vtd_read32(unit, fr_reg) | ((uint64_t)vtd_read32(unit, fr_reg + 4) << 32);
++    vtdIrEvent[n].hi = vtd_read32(unit, fr_reg + 8) | ((uint64_t)vtd_read32(unit, fr_reg + 12) << 32);
++    vtdIrEvent[n].unit = unit;
++    vtdIrEventCount++;
++}
++
++void vtd_ir_fault_overflow(uint32_t unit)
++{
++    vtdIrEventLost = true;
++}
++
++/* X86IOSpaceGetEvent on the master IOSpace capability: the oldest unread fault record. Message:
++ * status (see sel4/arch/vtd_ir.h) and the two 64-bit halves of the record. */
++exception_t vtd_ir_decode_get_event(cap_t cap)
++{
++    tcb_t *thread = NODE_STATE(ksCurThread);
++    word_t status = 0;
++    uint64_t lo = 0;
++    uint64_t hi = 0;
++
++    /* the records are of all devices: only the master capability (domain 0) reads them */
++    if (cap_io_space_cap_get_capDomainID(cap) != 0) {
++        userError("X86IOSpaceGetEvent: Needs the master IOSpace capability.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    /* faults whose interrupt has not been taken yet */
++    vtd_handle_fault();
++
++    if (vtdIrEventCount != 0) {
++        lo = vtdIrEvent[vtdIrEventFirst].lo;
++        hi = vtdIrEvent[vtdIrEventFirst].hi;
++        status = 1 | (vtdIrEvent[vtdIrEventFirst].unit << 8);
++        vtdIrEventFirst = (vtdIrEventFirst + 1) % VTD_IR_EVENTS;
++        vtdIrEventCount--;
++    }
++    if (vtdIrEventLost) {
++        status |= 2;
++        vtdIrEventLost = false;
++    }
++    if (vtdIntRemap) {
++        status |= 4;
++    }
++
++    setRegister(thread, badgeRegister, 0);
++    setRegister(thread, msgRegisters[0], status);
++    setRegister(thread, msgRegisters[1], lo);
++    setRegister(thread, msgRegisters[2], hi);
++    setRegister(thread, msgInfoRegister, wordFromMessageInfo(seL4_MessageInfo_new(0, 0, 0, 3)));
++    setThreadState(thread, ThreadState_Running);
++    return EXCEPTION_NONE;
++}
++#endif /* CONFIG_VTD_INTREMAP */
+-- 
+2.43.0
+

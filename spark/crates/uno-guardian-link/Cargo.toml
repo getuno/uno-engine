@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-guardian-link"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "The guardian PD's end of the Spark data link (docs/DATA_LINK.md §5): the broker ↔ guardian ring protocol (session, Hello, GuardianReq → GuardianResp, Repl), the gateway's vouched space calls without a policy module (VouchPolicy: fail closed), no_std + alloc; tested on the host over rings in memory."
+
+[features]
+default = []
+# Host tests and hosts with threads: the core's std locks.
+std = ["uno-guardian-core/std"]
+# The policy module (src/wasm.rs): Wasmtime's no_std runtime over an AOT artifact, as Spark's cells.
+wasm = ["dep:wasmtime", "dep:spark-core"]
+
+[dependencies]
+uno-guardian-core = { path = "../uno-guardian-core" }
+uno-space = { path = "../uno-space" }
+spark-bmsg = { path = "../spark-bmsg", features = ["proto"] }
+spark-proto = { path = "../spark-proto" }
+uno-repl = { path = "../uno-repl" }
+uno-clock = { path = "../uno-clock" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+# The seal of the node's vouch tickets (VouchPolicy): HMAC-SHA256 under a key of this run of the PD.
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+# feature wasm: the runtime only (no compiler, no std) — the cells' Wasmtime; spark-core for its
+# PD-style engine settings (`wt::config`) and the x86 float-ABI check of an artifact (`x86abi`).
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime"], optional = true }
+spark-core = { path = "../spark-core", default-features = false, features = ["wasmtime"], optional = true }
+
+[dev-dependencies]
+uno-guardian-link = { path = ".", features = ["std", "wasm"] }
+uno-repl = { path = "../uno-repl", features = ["std"] }
+# tests/wasm: the module's keys and tickets, the std host's precompiler (the same engine settings),
+# an rx mapping for the artifact.
+uno-policy = { path = "../uno-policy", features = ["predicates"] }
+uno-policy-host = { path = "../uno-policy-host" }
+libc = "0.2"
+# tests/streamed_ckpt, tests/peak_memory: the guardian's store over the Storage PD in its native
+# harness (LinkSink), with the copy's ReplSink in between — the node's sink stack.
+uno-storage-pd = { path = "../uno-storage-pd", features = ["guardian", "std"] }
+uno-store-log = { path = "../uno-store-log", features = ["std"] }

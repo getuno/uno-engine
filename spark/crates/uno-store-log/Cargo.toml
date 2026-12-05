@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-store-log"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Foundation on-disk journal (M1_SPEC §13.4-13.6): segments, record framing, crc32c, group commit over FLUSH, tail mirror, checkpoints with view snapshots, recovery. no_std + alloc; a std file device behind the `std` feature."
+
+[features]
+default = []
+# FileBlockDevice (pwrite + fdatasync) and hardware crc32c detection on x86_64.
+std = []
+
+[dependencies]
+
+[[example]]
+name = "faultbench"
+required-features = ["std"]
+
+[[example]]
+name = "perf"
+required-features = ["std"]
+
+[[example]]
+name = "recovery"
+required-features = ["std"]
+
+[[example]]
+name = "catchup"
+required-features = ["std"]

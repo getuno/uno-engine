@@ -1,0 +1,30 @@
+# Caddy in front of spark-serve: TLS for *.spark.example.com and api.spark.example.com.
+# A wildcard certificate needs the DNS-01 challenge: Caddy built with your DNS provider's module
+# (e.g. `xcaddy build --with github.com/caddy-dns/cloudflare`) and its API token in the
+# environment of the caddy service (CF_API_TOKEN), never in this file.
+*.spark.example.com, spark.example.com {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+	# Large uploads are cut by spark-serve itself (413); keep Caddy's own limit above it.
+	request_body {
+		max_size 12MB
+	}
+	reverse_proxy 127.0.0.1:8787 {
+		# spark-serve routes by Host and answers https:// URLs when told the scheme.
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		transport http {
+			dial_timeout 2s
+			# A deploy answers when its build is done: up to 30 s in the queue + the build (JS ~10 s).
+			response_header_timeout 300s
+		}
+	}
+	log {
+		output file /var/log/caddy/spark-access.log {
+			roll_size 100MiB
+			roll_keep 5
+		}
+		# Never log the Authorization header (Caddy redacts it by default; keep it that way).
+	}
+}

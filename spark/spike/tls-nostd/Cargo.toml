@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-tls-spike"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Spike (09.11, docs/GAPS_SEL4_1109.md C2): TLS 1.3 with rustls in no_std on a seL4 PD — a pure-Rust crypto provider (RustCrypto), randomness from RDRAND, an in-memory client/server handshake as a self-test. Not production code."
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+rustls = { version = "=0.23.45", default-features = false }
+pki-types = { package = "rustls-pki-types", version = "1.15", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10.9", default-features = false }
+hmac = { version = "0.12.1", default-features = false }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["zeroize"] }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "alloc"] }
+rand_core = { version = "0.6.4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

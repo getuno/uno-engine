@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[package]
+name = "uno-guardian-cell"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+description = "Host S of the Foundation guardian (strategy/foundation/M1_SPEC.md §1): a Spark app on wasm32-wasip1 — Store over the gateway's KV with CAS, ops and /v1/run code in-process (uno-jsrun)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# The Wizer init export (src/warm.rs); `build.sh` builds with it and snapshots.
+wizer = []
+
+[dependencies]
+uno-spark = { path = "../../sdk/rust" }
+uno-guardian = { path = "../../crates/uno-guardian", default-features = false }
+# Ops and /v1/run code in this cell (CELL_SPIKE.md §3 A): the gateway denies fetch to its own
+# node, so a cell cannot reach the gateway's own /v1/run.
+uno-jsrun = { path = "../../crates/uno-jsrun" }
+serde_json = "1"
+
+[profile.release]
+# "s" for the rest, 3 for what runs per call (below): after Wizer 9.87 MB of the 10 MB deploy
+# limit (3 everywhere would be ~10.5 MB). seL4 cells, Free (10 ms CPU a call): /v1/run with one
+# query 6.8-7.1 ms, op <= 5.4, query <= 3.9 (strategy/foundation/CELL_SPIKE.md).
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+
+# opt-level "z" makes ed25519 verify ~35x slower (2.7 ms vs 83 µs native): crypto and the policy
+# engine at full speed, the rest small (CELL_SPIKE.md).
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+[profile.release.package.ed25519-dalek]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.cedar-policy-core]
+opt-level = 3
+
+[workspace]
+[profile.release.package.boa_engine]
+opt-level = 3
+[profile.release.package.biscuit-auth]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.uno-guardian]
+opt-level = 3
+# The split of uno-guardian (M1 WP1): the same code, still at full speed.
+[profile.release.package.uno-guardian-core]
+opt-level = 3
+[profile.release.package.uno-policy]
+opt-level = 3
+[profile.release.package.uno-space]
+opt-level = 3
+[profile.release.package.uno-jsrun]
+opt-level = 3
+[profile.release.package.cedar-policy]
+opt-level = 3
+[profile.release.package.boa_gc]
+opt-level = 3

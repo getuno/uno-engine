@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-FileCopyrightText: 2026 Uno -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Spark S0: one runtime PD that runs a WASM module with an in-PD interpreter. -->
+<system>
+    <memory_region name="heap" size="0x4000000" page_size="0x200000" />
+    <memory_region name="module" prefill_path="module.wasm" page_size="0x1000" />
+@UART_MR@
+@CODE_MR@
+@ARCH_MR@
+    <protection_domain name="runtime" priority="100" stack_size="0x800000">
+        <program_image path="runtime.elf" />
+        <map mr="heap" vaddr="0x40000000" perms="rw" setvar_vaddr="heap_base" setvar_size="heap_size" />
+        <map mr="module" vaddr="0x30000000" perms="r" setvar_vaddr="module_base" setvar_prefill_size="module_size" />
+@UART_MAP@
+@CODE_MAP@
+@ARCH_MAP@
+    </protection_domain>
+</system>

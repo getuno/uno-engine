@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..06b1d13 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1130,7 +1130,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+ }
+ 
+ fn parse_create(flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result<Command, Bad> {
+-    no_flags(flags)?;
+     vm_target(hdr)?;
+     if hdr.incarnation != 0 {
+         // The incarnation is assigned by the manager and returned in the response.

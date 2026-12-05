@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/image.rs b/manager/sel4/mgr/src/image.rs
+index 87d038f..9715d15 100644
+--- a/manager/sel4/mgr/src/image.rs
++++ b/manager/sel4/mgr/src/image.rs
+@@ -145,7 +145,7 @@ pub fn builtin(i: usize) -> Option<&'static [u8]> {
+ /// Length of the image between the two labels of a pair; `None` for the null pair (no such image)
+ /// or a broken one.
+ pub fn span(start: usize, end: usize) -> Option<usize> {
+-    if start == 0 || end <= start || end - start > isize::MAX as usize {
++    if end <= start || end - start > isize::MAX as usize {
+         return None;
+     }
+     Some(end - start)

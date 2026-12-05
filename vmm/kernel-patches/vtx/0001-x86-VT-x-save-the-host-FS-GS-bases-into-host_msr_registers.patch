@@ -1,0 +1,57 @@
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 22:10:00 +0000
+Subject: [PATCH] x86: VT-x: save the host FS/GS bases into host_msr_registers
+
+With KernelX86_64VTX64BitGuests, restore_vmx() saves the host's GS base,
+shadow GS base and FS base before it loads the guest's, and handle_vmexit
+restores them from vcpu->host_msr_registers[0..2]. The save pointed RSP at
+the START of host_msr_registers and pushed three words, so they landed in
+the 24 bytes in front of the array: the tail of vcpu->fpuState (reserved
+bytes of the XSAVE header of the guest's FPU image). host_msr_registers
+itself was never written.
+
+What was seen (uno-vmm G1 benchmark, g1/bench.c, nested KVM on a Xeon
+E5-2640 v4, 08.10.2026):
+ - SMP kernel (KernelMaxNumNodes=4): the first VMEnter never returns. CPU 0
+   sits in the kernel's page fault entry with a GS base of 0: after the VM
+   exit the kernel restored GS from the never-written array, and an SMP
+   kernel finds its per-CPU data (kernel stack) through GS. With this patch
+   the same benchmark runs to the end on 4 nodes.
+ - unicore kernel: no visible effect. The caller's FS/GS bases are intact
+   after VMEnter (the kernel reloads them on the way back to user level) and
+   a guest that uses the FPU while the VMM thread has non-zero FS/GS bases
+   still computes correctly (the benchmark's "selfcheck" record, with and
+   without this patch). The three stray words still overwrite reserved bytes
+   of the guest's XSAVE header on every VM entry, with the VMM thread's FS/GS
+   bases; no CPU fault from that was seen on this CPU.
+
+Applies on top of kernel-patches/svm (the VMX entry path is compiled only
+without KernelX86SVM). Not sent upstream.
+---
+ src/arch/x86/64/c_traps.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+--- a/src/arch/x86/64/c_traps.c
++++ b/src/arch/x86/64/c_traps.c
+@@ -139,7 +139,11 @@
+         "shl $0x20,%%rdx\n"
+         "or %%rdx, %%rax\n"
+         "mov %%rax, %%r13\n" // R13 has FS
+-        "movq %[host_msr], %%rsp\n" // host_gs
++        /* uno-vmm: [host_msr] is the END of host_msr_registers, so that the three pushes fill
++         * the array ([VCPU_FS], [VCPU_SHADOW_GS], [VCPU_GS]) that handle_vmexit pops from its
++         * start. It used to be the start of the array: the pushes went into the last 24 bytes
++         * of the guest FPU state in front of it and the host values were never saved. */
++        "movq %[host_msr], %%rsp\n" // end of host_msr_registers
+         "pushq %%r13\n"
+         "pushq %%r12\n"
+         "pushq %%r11\n"
+@@ -260,7 +264,7 @@
+ #ifdef CONFIG_X86_64_VTX_64BIT_GUESTS
+         [stack_size]"i"(BIT(CONFIG_KERNEL_STACK_BITS)),
+         [guest_msr]"r"(vcpu->guest_msr_registers),
+-        [host_msr]"r"(vcpu->host_msr_registers)
++        [host_msr]"r"(vcpu->host_msr_registers + n_vcpu_msr_register)
+ #else /* not CONFIG_X86_64_VTX_64BIT_GUESTS */
+         [stack_size]"i"(BIT(CONFIG_KERNEL_STACK_BITS))
+ #ifdef ENABLE_SMP_SUPPORT

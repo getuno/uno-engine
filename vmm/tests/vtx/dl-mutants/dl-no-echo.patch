@@ -1,0 +1,24 @@
+Mutant of kernel-patches/vtx/0013 (scripts/vtx/dl-mutants.sh): dl-no-echo
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7c95727..9ceb5d6 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1250,7 +1250,7 @@ void vcpu_sysvmenter_reply_to_user(tcb_t *tcb)
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_EIP_MR, vmread(VMX_GUEST_RIP));
+ #ifdef CONFIG_X86_VTX_DEADLINE
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_CONTROL_PPC_MR,
+-          vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS) | (vcpu->deadline_on ? SEL4_VMX_VMENTER_DEADLINE : 0));
++          vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS)); /* MUTANT: the flag is not echoed */
+ #else
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_CONTROL_PPC_MR, vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS));
+ #endif
+@@ -1416,7 +1416,7 @@ static void setMRs_vmexit(uint32_t reason, word_t qualification)
+ #ifdef CONFIG_X86_VTX_DEADLINE
+     setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_CALL_CONTROL_PPC_MR,
+           vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS)
+-          | (NODE_STATE(ksCurThread)->tcbArch.tcbVCPU->deadline_on ? SEL4_VMX_VMENTER_DEADLINE : 0));
++          ); /* MUTANT: the flag is not echoed */
+ #else
+     setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_CALL_CONTROL_PPC_MR,
+           vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS));

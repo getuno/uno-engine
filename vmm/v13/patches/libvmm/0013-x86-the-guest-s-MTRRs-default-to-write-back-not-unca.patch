@@ -1,0 +1,39 @@
+From ba0f34d1a1150f570be1f7e30b2b1a98ecb07dd9 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 24 Nov 2026 14:50:57 +0100
+Subject: [PATCH] x86: the guest's MTRRs default to write-back, not uncached
+ (uno-vmm)
+
+The emulated MTRRs were enabled with a default type of UC and no ranges. Linux in the guest maps
+memory outside its RAM that a driver hands to user space with remap_pfn_range (shared windows of
+the VMM's ordinary memory) WB only where the MTRRs say WB, else UC- (pat_x_mtrr_type). seL4's EPT
+entries do not ignore the guest's PAT, so on hardware those windows were uncached: uno-vmm's service
+VM filled a 146 MiB snapshot window in 2.1 s (Xeon E5-1650 v3); nested KVM, which ignores the
+guest's memory type, hid it. Default type WB (6); the guest's RAM was WB already (PAT), device MMIO
+stays UC through the guest's PAT.
+---
+ src/arch/x86_64/mtrr.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/arch/x86_64/mtrr.c b/src/arch/x86_64/mtrr.c
+index 690cec0..257a2c9 100644
+--- a/src/arch/x86_64/mtrr.c
++++ b/src/arch/x86_64/mtrr.c
+@@ -67,8 +67,12 @@ static struct mtrr_state mtrr_state;
+ bool initialise_mtrr(void)
+ {
+     /* See "IA32_MTRR_DEF_TYPE MSR"
+-     * Enable MTRRs */
+-    mtrr_state.mtrr_def_type = BIT(11);
++     * Enable MTRRs, default type write-back (6): the guest's memory is the VMM's ordinary memory, write-back in the
++     * EPT/NPT. EPT entries without "ignore PAT" (seL4) combine with the guest's PAT, and Linux gives a WB mapping of
++     * memory outside its RAM (remap_pfn_range of shared windows) UC- where the MTRRs do not say WB: with a default of
++     * UC every such window was uncached on hardware (uno-vmm: 146 MiB took 2.1 s to fill). Device MMIO is mapped UC
++     * through the guest's PAT (ioremap) whatever the MTRRs say. */
++    mtrr_state.mtrr_def_type = BIT(11) | 6;
+     return true;
+ }
+ 
+-- 
+2.43.0
+

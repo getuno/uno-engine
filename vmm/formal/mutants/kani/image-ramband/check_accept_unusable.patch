@@ -1,0 +1,13 @@
+diff --git a/image/ramband/src/lib.rs b/image/ramband/src/lib.rs
+--- a/image/ramband/src/lib.rs
++++ b/image/ramband/src/lib.rs
+@@ -42,9 +42,6 @@ pub fn check<T: Copy, I>(entries: I, lo: u64, hi: u64, usable: impl Fn(T) -> boo
+         let mut progressed = false;
+         for (s, e, t) in entries.clone() {
+             if s <= covered && covered < e {
+-                if !usable(t) {
+-                    return Err(NotRam::Held(covered, t));
+-                }
+                 covered = e;
+                 progressed = true;
+                 if covered >= hi {

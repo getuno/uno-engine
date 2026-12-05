@@ -1,0 +1,285 @@
+diff --git a/tool/microkit/src/capdl/builder.rs b/tool/microkit/src/capdl/builder.rs
+--- a/tool/microkit/src/capdl/builder.rs	2026-10-06 17:02:24
++++ b/tool/microkit/src/capdl/builder.rs	2026-10-06 17:24:42
+@@ -12,7 +12,7 @@
+ };
+ 
+ use sel4_capdl_initializer_types::{
+-    object, Cap, CapTableEntry, Fill, FillEntry, FillEntryContent, FillEntryContentBootInfo,
++    cap, object, Cap, CapTableEntry, Fill, FillEntry, FillEntryContent, FillEntryContentBootInfo,
+     NamedObject, Object, ObjectId, Rights, Spec, Word,
+ };
+ 
+@@ -1330,14 +1330,77 @@
+     // *********************************
+     for pd in system.protection_domains.values() {
+         for cap_map in pd.cap_maps.iter() {
+-            // TODO: Once we add more CapMap options, they might not all have
+-            // the pd_name. But for now, they do.
+-            let pd_src_shadow_cspace = &pd_shadow_cspaces[&cap_map.pd];
+-
++            let src = || &pd_shadow_cspaces[cap_map.pd.as_ref().unwrap()];
++            // Uno Spark cells: objects created for (and owned by) this PD, so that
++            // it can create and destroy other address spaces and threads at run time.
++            let fresh = |sc: &mut CapDLSpecContainer, name: &str, object: Object<FrameFill>| {
++                sc.add_root_object(CapDLNamedObject {
++                    name: Some(format!("{name}_{}_{}", pd.name, cap_map.slot)),
++                    object,
++                })
++            };
+             let cap_map_obj = match cap_map.cap_type {
+-                CapMapType::Tcb => capdl_util_make_tcb_cap(pd_src_shadow_cspace.tcb),
+-                CapMapType::Sc => capdl_util_make_sc_cap(pd_src_shadow_cspace.sched_context),
+-                CapMapType::VSpace => capdl_util_make_page_table_cap(pd_src_shadow_cspace.vspace),
++                CapMapType::Tcb => capdl_util_make_tcb_cap(src().tcb),
++                CapMapType::Sc => capdl_util_make_sc_cap(src().sched_context),
++                CapMapType::VSpace => capdl_util_make_page_table_cap(src().vspace),
++                CapMapType::Untyped { size_bits } => {
++                    let object = fresh(
++                        &mut spec_container,
++                        "untyped",
++                        Object::Untyped(object::Untyped {
++                            size_bits,
++                            paddr: None,
++                        }),
++                    );
++                    Cap::Untyped(cap::Untyped { object })
++                }
++                CapMapType::CNode { size_bits } => {
++                    let object = fresh(
++                        &mut spec_container,
++                        "cnode",
++                        Object::CNode(object::CNode {
++                            size_bits,
++                            slots: Vec::new(),
++                        }),
++                    );
++                    // Second level under the PD's root CNode: the guard soaks up the
++                    // bits between the root index and this CNode's index, so
++                    // cptr = slot << (word_bits - root_bits) | index.
++                    let guard_size = kernel_config.cap_address_bits
++                        - PD_ROOT_CAP_BITS as u64
++                        - size_bits as u64;
++                    // Index 0 holds a cap to the CNode itself (guard 0): a full-depth
++                    // lookup of `slot << (word_bits - root_bits)` ends there, which gives
++                    // the PD a name for this CNode as the root/destination of Retype and
++                    // CNode_* invocations (index = slot in this CNode, depth = size_bits).
++                    // Same idea as the self cap in microkit PR #436.
++                    if let Object::CNode(cn) = &mut spec_container
++                        .get_root_object_mut(object)
++                        .unwrap()
++                        .object
++                    {
++                        cn.slots.push(capdl_util_make_cte(0, capdl_util_make_cnode_cap(object, 0, 0)));
++                    }
++                    capdl_util_make_cnode_cap(object, 0, guard_size as u8)
++                }
++                CapMapType::AsidPool => {
++                    let high = spec_container.spec.asid_slots.len() as u64 + 1;
++                    let object = fresh(
++                        &mut spec_container,
++                        "asid_pool",
++                        Object::AsidPool(object::AsidPool { high: Word(high) }),
++                    );
++                    spec_container.spec.asid_slots.push(object);
++                    Cap::AsidPool(cap::AsidPool { object })
++                }
++                CapMapType::SchedControl => {
++                    let object = fresh(&mut spec_container, "sched_control", Object::SchedControl);
++                    Cap::SchedControl(cap::SchedControl { object })
++                }
++                CapMapType::AsidControl => {
++                    let object = fresh(&mut spec_container, "asid_control", Object::AsidControl);
++                    Cap::AsidControl(cap::AsidControl { object })
++                }
+             };
+ 
+             // Map this into the destination pd's cspace and the specified slot.
+@@ -1439,6 +1502,10 @@
+     }
+     for irq in spec_container.spec.irqs.iter_mut() {
+         irq.handler = obj_old_id_to_new_id[&irq.handler];
++    }
++    // Uno Spark cells: ASID pools handed to PDs are referenced from asid_slots too.
++    for pool in spec_container.spec.asid_slots.iter_mut() {
++        *pool = obj_old_id_to_new_id[pool];
+     }
+ 
+     // Only for aesthetic purposes:
+diff --git a/tool/microkit/src/capdl/initialiser.rs b/tool/microkit/src/capdl/initialiser.rs
+--- a/tool/microkit/src/capdl/initialiser.rs	2026-10-06 17:02:24
++++ b/tool/microkit/src/capdl/initialiser.rs	2026-10-06 17:23:15
+@@ -51,7 +51,12 @@
+             elf,
+             phys_base: None,
+             spec_metadata: None,
+-            log_level: LogLevel::Info,
++            // Uno Spark cells: MICROKIT_CAPDL_LOG=debug|trace for initialiser tracing (debug kernels).
++            log_level: match std::env::var("MICROKIT_CAPDL_LOG").as_deref() {
++                Ok("trace") => LogLevel::Trace,
++                Ok("debug") => LogLevel::Debug,
++                _ => LogLevel::Info,
++            },
+         }
+     }
+ 
+diff --git a/tool/microkit/src/capdl/spec.rs b/tool/microkit/src/capdl/spec.rs
+--- a/tool/microkit/src/capdl/spec.rs	2026-10-06 17:02:24
++++ b/tool/microkit/src/capdl/spec.rs	2026-10-06 17:00:35
+@@ -56,6 +56,7 @@
+             .unwrap(),
+         Object::SchedContext(sched_context) => sched_context.size_bits as u64,
+         Object::Reply => ObjectType::Reply.fixed_size_bits(sel4_config).unwrap(),
++        Object::Untyped(ut) => ut.size_bits as u64,
+         _ => 0,
+     }
+ }
+@@ -91,6 +92,8 @@
+         Object::Untyped(_) => "Untyped",
+         Object::Irq(_) => "IRQ",
+         Object::DomainSet => "DomainSet",
++        Object::SchedControl => "SchedControl",
++        Object::AsidControl => "AsidControl",
+     }
+ }
+ 
+diff --git a/tool/microkit/src/sdf/cspace.rs b/tool/microkit/src/sdf/cspace.rs
+--- a/tool/microkit/src/sdf/cspace.rs	2026-10-06 17:02:24
++++ b/tool/microkit/src/sdf/cspace.rs	2026-10-06 17:00:54
+@@ -17,12 +17,25 @@
+     Tcb,
+     Sc,
+     VSpace,
++    // Uno Spark cells: authority for a PD that creates other PDs at run time.
++    // A fresh untyped of 2^size_bits bytes, owned by this PD only.
++    Untyped { size_bits: u8 },
++    // A fresh empty CNode of 2^size_bits slots, addressable as a second level
++    // below the PD's root CNode (cptr = slot << (word_bits - root_bits) | index).
++    CNode { size_bits: u8 },
++    // A fresh ASID pool (one per element, assigned in document order).
++    AsidPool,
++    // The boot-time SchedControl cap of core 0 (configure budgets of new SCs).
++    SchedControl,
++    // The boot-time ASIDControl cap (make more ASID pools from own untyped).
++    AsidControl,
+ }
+ 
+ #[derive(Debug, PartialEq, Eq)]
+ pub struct CapMap {
+     pub cap_type: CapMapType,
+-    pub pd: Rc<str>,
++    /// Source PD for caps to existing PD objects (TCB, SC, VSpace).
++    pub pd: Option<Rc<str>>,
+     // The destination "slot" in the CSpace: note that this is "opaque" and
+     // can be shifted depending on the location in the CSpace to work as the CPtr,
+     // but here it is given as the index into the CNode.
+@@ -42,12 +55,45 @@
+         xml_sdf: &SystemDescriptionFile,
+         node: &dyn SdfNode,
+     ) -> Result<CapMap, String> {
+-        // At the moment the four cap maps we support all have the 'pd' element,
+-        // so we can include it here. When that stops being the case we will
+-        // have to rework this a bit.
+-        check_attributes(xml_sdf, node, &["slot", "pd"])?;
++        let needs_pd = matches!(cap_type, CapMapType::Tcb | CapMapType::Sc | CapMapType::VSpace);
++        let sized = matches!(
++            cap_type,
++            CapMapType::Untyped { .. } | CapMapType::CNode { .. }
++        );
++        let mut attrs = vec!["slot"];
++        if needs_pd {
++            attrs.push("pd");
++        }
++        if sized {
++            attrs.push("size_bits");
++        }
++        check_attributes(xml_sdf, node, &attrs)?;
+ 
+-        let pd = Rc::from(checked_lookup(xml_sdf, node, "pd")?);
++        let pd = if needs_pd {
++            Some(Rc::from(checked_lookup(xml_sdf, node, "pd")?))
++        } else {
++            None
++        };
++        let cap_type = match cap_type {
++            CapMapType::Untyped { .. } | CapMapType::CNode { .. } => {
++                let size_bits: u64 = sdf_parse_required_attribute(xml_sdf, node, "size_bits")?;
++                let max = if matches!(cap_type, CapMapType::CNode { .. }) { 20 } else { 47 };
++                if !(4..=max).contains(&size_bits) {
++                    return Err(value_error(
++                        xml_sdf,
++                        node,
++                        format!("size_bits must be between 4 and {max}"),
++                    ));
++                }
++                let size_bits = size_bits as u8;
++                if matches!(cap_type, CapMapType::CNode { .. }) {
++                    CapMapType::CNode { size_bits }
++                } else {
++                    CapMapType::Untyped { size_bits }
++                }
++            }
++            other => other,
++        };
+ 
+         let slot: u64 = sdf_parse_required_attribute(xml_sdf, node, "slot")?;
+ 
+@@ -91,6 +137,11 @@
+                 "cap_tcb" => CapMap::from_xml(CapMapType::Tcb, xml_sdf, &*child)?,
+                 "cap_sc" => CapMap::from_xml(CapMapType::Sc, xml_sdf, &*child)?,
+                 "cap_vspace" => CapMap::from_xml(CapMapType::VSpace, xml_sdf, &*child)?,
++                "cap_untyped" => CapMap::from_xml(CapMapType::Untyped { size_bits: 0 }, xml_sdf, &*child)?,
++                "cap_cnode" => CapMap::from_xml(CapMapType::CNode { size_bits: 0 }, xml_sdf, &*child)?,
++                "cap_asid_pool" => CapMap::from_xml(CapMapType::AsidPool, xml_sdf, &*child)?,
++                "cap_sched_control" => CapMap::from_xml(CapMapType::SchedControl, xml_sdf, &*child)?,
++                "cap_asid_control" => CapMap::from_xml(CapMapType::AsidControl, xml_sdf, &*child)?,
+                 child_name => {
+                     let location = loc_string(xml_sdf, child.range().start);
+                     if let Some(type_name) = child_name.strip_prefix("cap_") {
+diff --git a/tool/microkit/src/sdf.rs b/tool/microkit/src/sdf.rs
+--- a/tool/microkit/src/sdf.rs	2026-10-06 17:02:24
++++ b/tool/microkit/src/sdf.rs	2026-10-06 17:01:29
+@@ -310,13 +310,15 @@
+ 
+     for pd in pds.values() {
+         for cap_map in pd.cap_maps.iter() {
+-            if !pds.contains_key(&cap_map.pd) {
+-                return Err(format!(
+-                    "Error: unknown PD name '{}': {}",
+-                    cap_map.pd,
+-                    loc_string(&xml_sdf, cap_map.text_pos)
+-                ));
+-            };
++            if let Some(src_pd) = &cap_map.pd {
++                if !pds.contains_key(src_pd) {
++                    return Err(format!(
++                        "Error: unknown PD name '{}': {}",
++                        src_pd,
++                        loc_string(&xml_sdf, cap_map.text_pos)
++                    ));
++                };
++            }
+         }
+     }
+ 
+@@ -586,7 +588,7 @@
+                     lines.push_str(&format!(
+                         "\n  type {:?} from '{}' at '{}'",
+                         mapping.cap_type,
+-                        mapping.pd,
++                        mapping.pd.as_deref().unwrap_or("-"),
+                         loc_string(&xml_sdf, mapping.text_pos)
+                     ));
+                 }
+diff --git a/tool/microkit/src/viper.rs b/tool/microkit/src/viper.rs
+--- a/tool/microkit/src/viper.rs	2026-10-06 17:02:24
++++ b/tool/microkit/src/viper.rs	2026-10-06 17:00:35
+@@ -142,6 +142,8 @@
+             Cap::AsidPool(_)
+             | Cap::CNode(_)
+             | Cap::DomainSet(_)
++            | Cap::SchedControl(_)
++            | Cap::AsidControl(_)
+             | Cap::Frame(_)
+             | Cap::SchedContext(_)
+             | Cap::IOSpace(_)

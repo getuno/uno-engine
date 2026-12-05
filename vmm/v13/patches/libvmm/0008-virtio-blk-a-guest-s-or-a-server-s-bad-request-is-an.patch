@@ -1,0 +1,739 @@
+From 6c30b6c885b0ce330e9c1c076e9118f62ddd25f0 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 10 Nov 2026 13:22:40 +0000
+Subject: [PATCH] virtio-blk: a guest's or a server's bad request is answered,
+ not asserted (uno-vmm 8.1)
+
+The cell VMM is built with CONFIG_DEBUG_BUILD: a failed assert traps it,
+and with it the guest. virtio-blk asserted on things the guest or the
+server decides:
+
+The guest (each kills only its own VMM, but kills it):
+- a chain too short for the header, or not in RAM (decode assert);
+- a read or write with no body, or a body not a multiple of 512;
+- an unknown request type: answered but never consumed, so the VMM looped
+  for ever (regress/blk/f3);
+- a flush with a body: once the server answered it, the body counted as a
+  read or write still to send;
+- a data descriptor outside RAM, or moved there after the request was sent
+  (the copies in dispatch_request and virtio_blk_handle_resp);
+- a reset with requests at the server (the bookkeeping was also wiped with
+  their ids and data cells still taken).
+Now the request is answered with VIRTIO_BLK_S_IOERR (or, with no usable
+chain, given back without a status) and consumed. A reset keeps the
+requests the server has until it answers and drops the answer (reqbk_t
+gains 'orphaned'); one held back and never sent is dropped at once.
+
+The server (with gap 2.3 R2 the backend in the service VM, not trusted):
+- an answer for an id held back in RMW_QUEUEING (never sent) or never used
+  (state 0: no request is INVALID until it has been answered once, so the
+  check of patch 0003 let it through): only an id the server has and has
+  not answered is taken now (reqbk_awaits_server);
+- a request queue it made look full under the VMM, and a response queue it
+  moved back: dispatch_request now changes nothing unless the request went
+  out (otherwise later, or failed in the middle of a request), and the
+  write phase of a read-modify-write fails the request.
+
+Also: a request larger than the data region but under SDDF_MAX_DATA_CELLS
+never got its cells and stalled the queue for good; it is chunked now. The
+writes held back behind a write are started when that write finishes
+either way, not only on success. Requests the VMM answers itself inside
+virtio_blk_handle_resp raise the interrupt.
+
+Reproducers: v13/fuzz/libvmm/regress/blk/f3, f5*, f6*.
+
+---
+ include/libvmm/virtio/block.h |   2 +
+ src/virtio/block.c            | 448 +++++++++++++++++++++-------------
+ 2 files changed, 287 insertions(+), 163 deletions(-)
+
+diff --git a/include/libvmm/virtio/block.h b/include/libvmm/virtio/block.h
+index 69a2a25..001269b 100644
+--- a/include/libvmm/virtio/block.h
++++ b/include/libvmm/virtio/block.h
+@@ -180,6 +180,8 @@ typedef struct reqbk {
+     uint64_t bytes_completed;
+     uint64_t bytes_in_flight;
+     uint64_t bytes_remaining;
++    /* uno-vmm: the guest reset the device while the server had this request: its answer is dropped */
++    bool orphaned;
+ } reqbk_t;
+ 
+ struct virtio_blk_device {
+diff --git a/src/virtio/block.c b/src/virtio/block.c
+index ec4d8fd..82481c1 100644
+--- a/src/virtio/block.c
++++ b/src/virtio/block.c
+@@ -171,8 +171,12 @@ static void virtio_blk_regs_init(struct virtio_device *dev)
+     dev->regs.vendor_id = VIRTIO_DEV_VENDOR_ID;
+ }
+ 
++static void release_cells(struct virtio_blk_device *state, reqbk_t *reqbk);
++static bool reqbk_awaits_server(const reqbk_t *reqbk);
++
+ static inline void virtio_blk_reset(struct virtio_device *dev)
+ {
++    struct virtio_blk_device *state = device_state(dev);
+     for (int i = 0; i < dev->num_vqs; i++) {
+         dev->vqs[i].virtq.avail_gpa = 0;
+         dev->vqs[i].virtq.used_gpa = 0;
+@@ -180,11 +184,22 @@ static inline void virtio_blk_reset(struct virtio_device *dev)
+         dev->vqs[i].last_idx = 0;
+         dev->vqs[i].ready = false;
+     }
+-    assert(blk_queue_empty_req(&device_state(dev)->queue_h));
+-    assert(blk_queue_empty_resp(&device_state(dev)->queue_h));
++    /* uno-vmm: the guest may reset the device with requests at the server (was: assert that the sDDF queues
++     * are empty, the VMM trapped; and the bookkeeping was wiped with the ids and data cells still taken).
++     * A request the server has keeps its id and cells until the server answers, and the answer goes
++     * nowhere; one held back (never sent) is dropped now. */
++    for (int i = 0; i < SDDF_MAX_QUEUE_CAPACITY; i++) {
++        reqbk_t *reqbk = &state->reqsbk[i];
++        if (reqbk_awaits_server(reqbk)) {
++            reqbk->orphaned = true;
++        } else if (reqbk->state == VIRTIO_BLK_REQ_STATE_RMW_QUEUEING) {
++            release_cells(state, reqbk);
++            reqbk->state = VIRTIO_BLK_REQ_STATE_INVALID;
++            ialloc_free(&state->ialloc, i);
++        }
++    }
+     virtio_set_interrupt_status(dev, false, false);
+     memset(&dev->regs, 0, sizeof(virtio_device_regs_t));
+-    memset(device_state(dev)->reqsbk, 0, sizeof((device_state(dev)->reqsbk)));
+ 
+     virtio_blk_regs_init(dev);
+ }
+@@ -339,18 +354,47 @@ static bool request_is_write(reqbk_t *req)
+     return req->state >= VIRTIO_BLK_REQ_STATE_WRITING_ALIGNED;
+ }
+ 
+-static inline void virtio_blk_set_req_fail(virtio_queue_handler_t *vq_handler, reqbk_t *reqbk)
++/* uno-vmm: the status byte is the last byte of the guest's chain, which the guest may have changed or
++ * pointed out of its RAM since: no status then (was: assert, the VMM trapped) */
++static inline bool virtio_blk_set_req_fail(virtio_queue_handler_t *vq_handler, reqbk_t *reqbk)
+ {
+     char fail_byte = VIRTIO_BLK_S_IOERR;
+-    assert(
+-        virtio_write_data_to_desc_chain(vq_handler, reqbk->virtio_desc_head, 1, reqbk->total_req_size - 1, &fail_byte));
++    return virtio_write_data_to_desc_chain(vq_handler, reqbk->virtio_desc_head, 1, reqbk->total_req_size - 1,
++                                           &fail_byte);
+ }
+ 
+-static inline void virtio_blk_set_req_success(virtio_queue_handler_t *vq_handler, reqbk_t *reqbk)
++static inline bool virtio_blk_set_req_success(virtio_queue_handler_t *vq_handler, reqbk_t *reqbk)
+ {
+     char ok_byte = VIRTIO_BLK_S_OK;
+-    assert(
+-        virtio_write_data_to_desc_chain(vq_handler, reqbk->virtio_desc_head, 1, reqbk->total_req_size - 1, &ok_byte));
++    return virtio_write_data_to_desc_chain(vq_handler, reqbk->virtio_desc_head, 1, reqbk->total_req_size - 1,
++                                           &ok_byte);
++}
++
++/* uno-vmm: the request is one the server has and has not answered yet. A response for any other id —
++ * never used (state 0), answered, or held back in RMW_QUEUEING and never sent — is not the server's to
++ * give (patch 0003 took INVALID only). */
++static bool reqbk_awaits_server(const reqbk_t *reqbk)
++{
++    switch (reqbk->state) {
++    case VIRTIO_BLK_REQ_STATE_FLUSHING:
++    case VIRTIO_BLK_REQ_STATE_READING:
++    case VIRTIO_BLK_REQ_STATE_WRITING_ALIGNED:
++    case VIRTIO_BLK_REQ_STATE_RMW_READING:
++    case VIRTIO_BLK_REQ_STATE_RMW_WRITING:
++        return true;
++    default:
++        return false;
++    }
++}
++
++/* uno-vmm: give back the request's data cells, if it holds any (fsmalloc_free of none asserts) */
++static void release_cells(struct virtio_blk_device *state, reqbk_t *reqbk)
++{
++    if (reqbk->sddf_count_in_flight) {
++        fsmalloc_free(&state->fsmalloc, reqbk->sddf_data_cell_base, reqbk->sddf_count_in_flight);
++    }
++    reqbk->sddf_data_cell_base = 0;
++    reqbk->sddf_count_in_flight = 0;
+ }
+ 
+ bool decode_virtio_block_request(virtio_queue_handler_t *vq_handler, uint16_t desc_head, reqbk_t *ret)
+@@ -391,19 +435,32 @@ bool decode_virtio_block_request(virtio_queue_handler_t *vq_handler, uint16_t de
+     return true;
+ }
+ 
+-/* Returns false if request can't be process *right now*. Try again later. */
+-static bool dispatch_request(struct virtio_device *dev, reqbk_t *reqbk, uint32_t req_id)
++typedef enum {
++    DISPATCH_OK,
++    /* no room in the data region or the request queue now: try again when the server answers */
++    DISPATCH_LATER,
++    /* uno-vmm: the guest's data is not where its chain says: answer the request with an error */
++    DISPATCH_FAILED,
++} dispatch_result_t;
++
++/* Send the next part of a read or write to the server. Nothing in the request changes unless it says
++ * DISPATCH_OK (uno-vmm: was asserts on a full queue and on the guest's chain, the VMM trapped). */
++static dispatch_result_t dispatch_request(struct virtio_device *dev, reqbk_t *reqbk, uint32_t req_id)
+ {
+     /* Should only be called for virtio blk read or write requests. */
+-    assert(reqbk->state != VIRTIO_BLK_REQ_STATE_INVALID);
+     assert(reqbk->virtio_req_type == VIRTIO_BLK_T_IN || reqbk->virtio_req_type == VIRTIO_BLK_T_OUT);
+     assert(reqbk->bytes_remaining);
+ 
+-    int err;
++    int err = 0;
+     virtio_queue_handler_t *vq = &dev->vqs[VIRTIO_BLK_DEFAULT_VIRTQ];
+     struct virtio_blk_device *state = device_state(dev);
+ 
+-    bool resources_ok = true;
++    /* uno-vmm: the server moves the head of the request queue; with ids capped at
++     * SDDF_MAX_QUEUE_CAPACITY an honest one never fills it */
++    if (blk_queue_full_req(&state->queue_h)) {
++        LOG_BLOCK_WARN("request queue is full\n");
++        return DISPATCH_LATER;
++    }
+ 
+     /* Allocate data cells from sddf data region for the entire request. This may fail since
+      * there might be fragmentation in the data region or a few requests are using a lot of
+@@ -413,29 +470,25 @@ static bool dispatch_request(struct virtio_device *dev, reqbk_t *reqbk, uint32_t
+      *
+      * We check against `reqbk_to_body_bytes(reqbk)` rather than reqbk->bytes_remaining here
+      * because this will be called again in `virtio_blk_handle_resp` and the situation might
+-     * change such that the remaining chunks will be under SDDF_MAX_DATA_CELLS. But we might
+-     * not have enough resources for them and fail. We cannot fail in `virtio_blk_handle_resp`
+-     * so once the request is chunked it stays chunked. */
++     * change such that the remaining chunks will be under the limit. Once the request is chunked it
++     * stays chunked.
++     *
++     * uno-vmm: the limit is the cells this data region has, not SDDF_MAX_DATA_CELLS: a request larger than
++     * the region but under SDDF_MAX_DATA_CELLS never got its cells and stalled the queue for good. */
+     uint64_t proposed_bytes = reqbk->bytes_remaining;
+     uint64_t sddf_num_blocks = reqbk_to_sddf_num_blocks(reqbk, proposed_bytes);
+-    if (reqbk_to_sddf_num_blocks(reqbk, reqbk_to_body_bytes(reqbk)) > SDDF_MAX_DATA_CELLS) {
++    if (reqbk_to_sddf_num_blocks(reqbk, reqbk_to_body_bytes(reqbk)) > state->num_sddf_data_cells) {
+         proposed_bytes = MIN(virtio_blk_chunk_size_bytes(dev), reqbk->bytes_remaining);
+         sddf_num_blocks = reqbk_to_sddf_num_blocks(reqbk, proposed_bytes);
+     }
+ 
++    reqbk_t saved = *reqbk;
+     if (fsmalloc_alloc(&state->fsmalloc, &reqbk->sddf_data_cell_base, sddf_num_blocks) == -1) {
+-        /* Data region is full. Eventually we will be able to service this request.
+-         * We should only get here if this is a fresh request and this function was called from
+-         * handle_client_requests(). */
+-        assert(reqbk->bytes_completed == 0);
+-        LOG_BLOCK_WARN("Data region is full\n");
+-        resources_ok = false;
+-    }
+-
+-    if (!resources_ok) {
++        /* Data region is full. Eventually we will be able to service this request. */
+         LOG_BLOCK_WARN("virtio block: out of resource for request at sector %lu, body bytes %lu, sddf count %lu\n",
+                        reqbk->virtio_sector, reqbk_to_body_bytes(reqbk), sddf_num_blocks);
+-        return resources_ok;
++        *reqbk = saved;
++        return DISPATCH_LATER;
+     }
+ 
+     uintptr_t sddf_offset = reqbk->sddf_data_cell_base - ((struct virtio_blk_device *)dev->device_data)->data_region;
+@@ -447,9 +500,9 @@ static bool dispatch_request(struct virtio_device *dev, reqbk_t *reqbk, uint32_t
+     reqbk->bytes_in_flight += proposed_bytes;
+     assert(reqbk->bytes_completed + reqbk->bytes_in_flight + reqbk->bytes_remaining == reqbk_to_body_bytes(reqbk));
+ 
++    dispatch_result_t result = DISPATCH_OK;
+     if (reqbk->virtio_req_type == VIRTIO_BLK_T_IN) {
+         err = blk_enqueue_req(&state->queue_h, BLK_REQ_READ, sddf_offset, sddf_block, sddf_num_blocks, req_id);
+-        assert(!err);
+         reqbk->state = VIRTIO_BLK_REQ_STATE_READING;
+     } else if (reqbk->virtio_req_type == VIRTIO_BLK_T_OUT) {
+         /* If the write request is not aligned on the sddf transfer window, we need
+@@ -479,18 +532,19 @@ static bool dispatch_request(struct virtio_device *dev, reqbk_t *reqbk, uint32_t
+             /* Normal case, just send a normal write and we are done. */
+             /* Copy data from virtio buffer to sddf buffer */
+             assert(reqbk->sddf_data_offset == 0); /* Should be aligned */
+-            assert(virtio_read_data_from_desc_chain(vq, reqbk->virtio_desc_head, proposed_bytes,
+-                                                    sizeof(struct virtio_blk_outhdr) + reqbk->bytes_completed,
+-                                                    (char *)reqbk->sddf_data_cell_base));
+-
+-            err = blk_enqueue_req(&state->queue_h, BLK_REQ_WRITE, sddf_offset, sddf_block, sddf_num_blocks, req_id);
+-            assert(!err);
+-
+-            reqbk->state = VIRTIO_BLK_REQ_STATE_WRITING_ALIGNED;
++            if (!virtio_read_data_from_desc_chain(vq, reqbk->virtio_desc_head, proposed_bytes,
++                                                  sizeof(struct virtio_blk_outhdr) + reqbk->bytes_completed,
++                                                  (char *)reqbk->sddf_data_cell_base)) {
++                LOG_BLOCK_ERR("write request's data is not in guest RAM\n");
++                result = DISPATCH_FAILED;
++            } else {
++                err = blk_enqueue_req(&state->queue_h, BLK_REQ_WRITE, sddf_offset, sddf_block, sddf_num_blocks,
++                                      req_id);
++                reqbk->state = VIRTIO_BLK_REQ_STATE_WRITING_ALIGNED;
++            }
+         } else if (!aligned_on_transfer_window && !overlap_with_other_requests) {
+             /* Read modify write as described above */
+             err = blk_enqueue_req(&state->queue_h, BLK_REQ_READ, sddf_offset, sddf_block, sddf_num_blocks, req_id);
+-            assert(!err);
+ 
+             reqbk->state = VIRTIO_BLK_REQ_STATE_RMW_READING;
+         } else if (overlap_with_other_requests) {
+@@ -498,7 +552,33 @@ static bool dispatch_request(struct virtio_device *dev, reqbk_t *reqbk, uint32_t
+         }
+     }
+ 
+-    return true;
++    if (err) {
++        /* uno-vmm: the server filled the queue since the check above */
++        LOG_BLOCK_WARN("request queue is full\n");
++        result = DISPATCH_LATER;
++    }
++    if (result != DISPATCH_OK) {
++        fsmalloc_free(&state->fsmalloc, reqbk->sddf_data_cell_base, sddf_num_blocks);
++        *reqbk = saved;
++    }
++    return result;
++}
++
++/* uno-vmm: the request at the head of the avail ring is answered by the VMM itself (or refused) now: its
++ * status byte if its chain still has one, the used ring, and its id back */
++static void answer_now(struct virtio_blk_device *state, virtio_queue_handler_t *vq, uint32_t req_id, bool ok)
++{
++    reqbk_t *reqbk = &state->reqsbk[req_id];
++    if (ok) {
++        virtio_blk_set_req_success(vq, reqbk);
++    } else {
++        virtio_blk_set_req_fail(vq, reqbk);
++    }
++    /* the head was peeked: consume it (pop_avail could see an index the guest has moved since) */
++    vq->last_idx++;
++    virtio_virtq_add_used(vq, reqbk->virtio_desc_head, 0);
++    reqbk->state = VIRTIO_BLK_REQ_STATE_INVALID;
++    ialloc_free(&state->ialloc, req_id);
+ }
+ 
+ /* Returns true if there are responses ready for the guest */
+@@ -525,79 +605,84 @@ static bool handle_client_requests(struct virtio_device *dev, int *num_reqs_cons
+             ialloc_free(&state->ialloc, req_id);
+             goto stop_processing;
+         }
+-        memset(&state->reqsbk[req_id], 0, sizeof(reqbk_t));
++        reqbk_t *reqbk = &state->reqsbk[req_id];
++        memset(reqbk, 0, sizeof(reqbk_t));
+ 
+-        assert(decode_virtio_block_request(vq, desc_head, &state->reqsbk[req_id]));
++        if (!decode_virtio_block_request(vq, desc_head, reqbk)) {
++            /* uno-vmm: a chain too short for a header and a status byte, or not in the guest's RAM (was:
++             * assert, the VMM trapped): given back without a status */
++            vq->last_idx++;
++            virtio_virtq_add_used(vq, desc_head, 0);
++            reqbk->state = VIRTIO_BLK_REQ_STATE_INVALID;
++            ialloc_free(&state->ialloc, req_id);
++            have_responses = true;
++            continue;
++        }
+ 
+-        switch (state->reqsbk[req_id].virtio_req_type) {
++        switch (reqbk->virtio_req_type) {
+         case VIRTIO_BLK_T_OUT:
+             if (state->read_only) {
+                 /* uno-vmm: a read-only disk; a driver that ignores VIRTIO_BLK_F_RO gets an I/O error here,
+                  * and the server refuses such a write too */
+-                nums_consumed += 1;
+-                assert(virtio_virtq_pop_avail(vq, &desc_head));
+-                virtio_blk_set_req_fail(vq, &state->reqsbk[req_id]);
+-                virtio_virtq_add_used(vq, state->reqsbk[req_id].virtio_desc_head, 0);
+-                ialloc_free(&state->ialloc, req_id);
+-                state->reqsbk[req_id].state = VIRTIO_BLK_REQ_STATE_INVALID;
++                answer_now(state, vq, req_id, false);
+                 have_responses = true;
+                 break;
+             }
+             __attribute__((fallthrough));
+         case VIRTIO_BLK_T_IN: {
+-            /* Quick sanity check, the body must be of multiple sector size,
+-             * if it is not then something is wrong with the decoding process
+-             * or the guest was malicious. The former is more likely so we
+-             * will keep the assert for now to catch such issue for further
+-             * investigations. */
+-            if (state->reqsbk[req_id].bytes_remaining % VIRTIO_BLK_SECTOR_SIZE) {
+-                LOG_BLOCK_ERR("request size %lu is not multiple of sector size\n",
+-                              state->reqsbk[req_id].bytes_remaining);
+-                assert(false);
++            /* The body must be a whole number of sectors, and there must be one (uno-vmm: was asserts,
++             * the guest's to break: the VMM trapped). */
++            if (!reqbk->bytes_remaining || reqbk->bytes_remaining % VIRTIO_BLK_SECTOR_SIZE) {
++                LOG_BLOCK_ERR("request size %lu is not a multiple of sector size\n", reqbk->bytes_remaining);
++                answer_now(state, vq, req_id, false);
++                have_responses = true;
++                break;
+             }
+ 
+-            if (!dispatch_request(dev, &state->reqsbk[req_id], req_id)) {
++            dispatch_result_t r = dispatch_request(dev, reqbk, req_id);
++            if (r == DISPATCH_LATER) {
+                 /* Create backpressure, don't consume this request until the block virtualiser gives us
+                  * responses to free up resources */
+-                state->reqsbk[req_id].state = VIRTIO_BLK_REQ_STATE_INVALID;
++                reqbk->state = VIRTIO_BLK_REQ_STATE_INVALID;
+                 ialloc_free(&state->ialloc, req_id);
+                 goto stop_processing;
++            } else if (r == DISPATCH_FAILED) {
++                answer_now(state, vq, req_id, false);
++                have_responses = true;
+             } else {
+                 nums_consumed += 1;
+-                assert(virtio_virtq_pop_avail(vq, &desc_head));
+-                break;
++                vq->last_idx++;
+             }
++            break;
+         }
+         case VIRTIO_BLK_T_FLUSH: {
+-            state->reqsbk[req_id].state = VIRTIO_BLK_REQ_STATE_FLUSHING;
+-
+-            int err = blk_enqueue_req(&state->queue_h, BLK_REQ_FLUSH, 0, 0, 0, req_id);
+-            assert(!err);
++            if (blk_enqueue_req(&state->queue_h, BLK_REQ_FLUSH, 0, 0, 0, req_id)) {
++                /* uno-vmm: the server filled the queue since the check above (was: assert) */
++                reqbk->state = VIRTIO_BLK_REQ_STATE_INVALID;
++                ialloc_free(&state->ialloc, req_id);
++                goto stop_processing;
++            }
++            reqbk->state = VIRTIO_BLK_REQ_STATE_FLUSHING;
+             nums_consumed += 1;
+-            assert(virtio_virtq_pop_avail(vq, &desc_head));
++            vq->last_idx++;
+             break;
+         }
+         case VIRTIO_BLK_T_GET_ID: {
+-            uint32_t body_bytes = reqbk_to_body_bytes(&state->reqsbk[req_id]);
++            uint32_t body_bytes = reqbk_to_body_bytes(reqbk);
+             uint64_t bytes_to_write = MIN(body_bytes, sizeof(VIRTIO_BLK_DEV_ID));
+-            assert(virtio_write_data_to_desc_chain(vq, state->reqsbk[req_id].virtio_desc_head, bytes_to_write,
+-                                                   sizeof(struct virtio_blk_outhdr), VIRTIO_BLK_DEV_ID));
+-            nums_consumed += 1;
+-            assert(virtio_virtq_pop_avail(vq, &desc_head));
+-            virtio_virtq_add_used(vq, desc_head, 0);
+-            virtio_blk_set_req_success(vq, &state->reqsbk[req_id]);
+-            ialloc_free(&state->ialloc, req_id);
++            /* uno-vmm: the guest's buffer may not be in its RAM (was: assert) */
++            bool ok = virtio_write_data_to_desc_chain(vq, reqbk->virtio_desc_head, bytes_to_write,
++                                                      sizeof(struct virtio_blk_outhdr), VIRTIO_BLK_DEV_ID);
++            answer_now(state, vq, req_id, ok);
+             have_responses = true;
+             break;
+         }
+         default: {
+             LOG_BLOCK_ERR("Handling VirtIO block request, but virtIO request type is "
+                           "not recognised: %d\n",
+-                          state->reqsbk[req_id].virtio_req_type);
+-            virtio_blk_set_req_fail(vq, &state->reqsbk[req_id]);
+-            virtio_virtq_add_used(vq, state->reqsbk[req_id].virtio_desc_head, 0);
+-            ialloc_free(&state->ialloc, req_id);
+-            state->reqsbk[req_id].state = VIRTIO_BLK_REQ_STATE_INVALID;
++                          reqbk->virtio_req_type);
++            /* uno-vmm: and consume it (it stayed at the head of the ring: the VMM looped for ever) */
++            answer_now(state, vq, req_id, false);
+             have_responses = true;
+             break;
+         }
+@@ -629,6 +714,55 @@ static bool virtio_blk_queue_notify(struct virtio_device *dev)
+     return virq_inject_success;
+ }
+ 
++/* Start the unaligned writes held back (RMW_QUEUEING) that no longer overlap a write in flight. Returns
++ * true if any went to the server. (uno-vmm: was inline in virtio_blk_handle_resp, after a successful write
++ * only: after a failed one those held back waited for the next write to finish, if any.) */
++static bool start_queued_writes(struct virtio_device *dev)
++{
++    struct virtio_blk_device *state = device_state(dev);
++    bool sent = false;
++    int active_write_reqs[SDDF_MAX_QUEUE_CAPACITY];
++    int num_active_write_reqs = 0;
++    for (int i = 0; i < SDDF_MAX_QUEUE_CAPACITY; i++) {
++        if (state->reqsbk[i].state == VIRTIO_BLK_REQ_STATE_WRITING_ALIGNED
++            || state->reqsbk[i].state == VIRTIO_BLK_REQ_STATE_RMW_READING
++            || state->reqsbk[i].state == VIRTIO_BLK_REQ_STATE_RMW_WRITING) {
++            active_write_reqs[num_active_write_reqs] = i;
++            num_active_write_reqs++;
++        }
++    }
++
++    for (int i = 0; i < SDDF_MAX_QUEUE_CAPACITY; i++) {
++        if (state->reqsbk[i].state != VIRTIO_BLK_REQ_STATE_RMW_QUEUEING) {
++            continue;
++        }
++        bool i_req_safe_to_dispatch = true;
++        for (int j = 0; j < num_active_write_reqs; j++) {
++            if (do_requests_overlap(&state->reqsbk[i], &state->reqsbk[active_write_reqs[j]])) {
++                i_req_safe_to_dispatch = false;
++                break;
++            }
++        }
++        if (!i_req_safe_to_dispatch) {
++            continue;
++        }
++
++        uintptr_t next_sddf_offset = state->reqsbk[i].sddf_data_cell_base - state->data_region;
++        if (blk_enqueue_req(&state->queue_h, BLK_REQ_READ, next_sddf_offset, reqbk_to_sddf_block_num(&state->reqsbk[i]),
++                            state->reqsbk[i].sddf_count_in_flight, i)) {
++            /* uno-vmm: the server filled the queue (was: assert): it stays held back */
++            LOG_BLOCK_WARN("request queue is full\n");
++            break;
++        }
++        state->reqsbk[i].state = VIRTIO_BLK_REQ_STATE_RMW_READING;
++        sent = true;
++
++        active_write_reqs[num_active_write_reqs] = i;
++        num_active_write_reqs++;
++    }
++    return sent;
++}
++
+ bool virtio_blk_handle_resp(struct virtio_blk_device *state)
+ {
+     int err = 0;
+@@ -644,30 +778,50 @@ bool virtio_blk_handle_resp(struct virtio_blk_device *state)
+     bool resp_handled = false;
+     bool read_write_modify_inflight = false;
+     while (!blk_queue_empty_resp(&state->queue_h)) {
+-        err = blk_dequeue_resp(&state->queue_h, &sddf_ret_status, &sddf_ret_success_count, &sddf_ret_id);
+-        assert(!err);
++        /* uno-vmm: the server owns the tail; it may have moved it back since the check (was: assert) */
++        if (blk_dequeue_resp(&state->queue_h, &sddf_ret_status, &sddf_ret_success_count, &sddf_ret_id)) {
++            break;
++        }
+ 
+         /* Retrieve request bookkeep information */
+         /* uno-vmm: the server may be another VM (the service VM's backend) and is not trusted. An id
+          * it did not get from us, or one already answered, would index past the bookkeeping or complete
+          * a request twice: stop at it (the rest of the queue waits for the next notification). */
+-        if (sddf_ret_id >= SDDF_MAX_QUEUE_CAPACITY
+-            || state->reqsbk[sddf_ret_id].state == VIRTIO_BLK_REQ_STATE_INVALID) {
++        if (sddf_ret_id >= SDDF_MAX_QUEUE_CAPACITY || !reqbk_awaits_server(&state->reqsbk[sddf_ret_id])) {
+             LOG_BLOCK_ERR("response with id %u that is not in flight: ignored, and the rest of the queue for now\n",
+                           sddf_ret_id);
+             break;
+         }
+         reqbk_t *reqbk = &state->reqsbk[sddf_ret_id];
++        bool was_write = request_is_write(reqbk);
++
++        if (reqbk->orphaned) {
++            /* uno-vmm: the guest reset the device after sending this: nothing goes back to it */
++            release_cells(state, reqbk);
++            reqbk->orphaned = false;
++            reqbk->state = VIRTIO_BLK_REQ_STATE_INVALID;
++            ialloc_free(&state->ialloc, sddf_ret_id);
++            if (was_write && start_queued_writes(dev)) {
++                virt_notify = true;
++                read_write_modify_inflight = true;
++            }
++            continue;
++        }
+ 
++        /* uno-vmm: the copies below go through the guest's chain, which the guest may have changed since it
++         * sent the request: a copy that fails fails the request (was: asserts, the VMM trapped) */
+         bool resp_success = false;
+         if (sddf_ret_status == BLK_RESP_OK) {
+             resp_success = true;
+             switch (reqbk->virtio_req_type) {
+             case VIRTIO_BLK_T_IN: {
+                 /* Copy data into guest RAM */
+-                assert(virtio_write_data_to_desc_chain(vq, reqbk->virtio_desc_head, reqbk->bytes_in_flight,
+-                                                       sizeof(struct virtio_blk_outhdr) + reqbk->bytes_completed,
+-                                                       (char *)(reqbk->sddf_data_cell_base + reqbk->sddf_data_offset)));
++                if (!virtio_write_data_to_desc_chain(vq, reqbk->virtio_desc_head, reqbk->bytes_in_flight,
++                                                     sizeof(struct virtio_blk_outhdr) + reqbk->bytes_completed,
++                                                     (char *)(reqbk->sddf_data_cell_base + reqbk->sddf_data_offset))) {
++                    resp_success = false;
++                    break;
++                }
+                 reqbk->bytes_completed += reqbk->bytes_in_flight;
+                 reqbk->bytes_in_flight = 0;
+                 break;
+@@ -678,17 +832,22 @@ bool virtio_blk_handle_resp(struct virtio_blk_device *state)
+                      * correct offset in the same sddf data region allocated to do the
+                      * surrounding read.
+                      */
+-                    assert(virtio_read_data_from_desc_chain(
+-                        vq, reqbk->virtio_desc_head, reqbk->bytes_in_flight,
+-                        sizeof(struct virtio_blk_outhdr) + reqbk->bytes_completed,
+-                        (char *)(reqbk->sddf_data_cell_base + reqbk->sddf_data_offset)));
+-
+-                    state->reqsbk[sddf_ret_id].state = VIRTIO_BLK_REQ_STATE_RMW_WRITING;
+-                    err = blk_enqueue_req(&state->queue_h, BLK_REQ_WRITE,
+-                                          reqbk->sddf_data_cell_base
+-                                              - ((struct virtio_blk_device *)dev->device_data)->data_region,
++                    if (!virtio_read_data_from_desc_chain(
++                            vq, reqbk->virtio_desc_head, reqbk->bytes_in_flight,
++                            sizeof(struct virtio_blk_outhdr) + reqbk->bytes_completed,
++                            (char *)(reqbk->sddf_data_cell_base + reqbk->sddf_data_offset))) {
++                        resp_success = false;
++                        break;
++                    }
++
++                    err = blk_enqueue_req(&state->queue_h, BLK_REQ_WRITE, reqbk->sddf_data_cell_base - state->data_region,
+                                           reqbk_to_sddf_block_num(reqbk), reqbk->sddf_count_in_flight, sddf_ret_id);
+-                    assert(!err);
++                    if (err) {
++                        /* uno-vmm: the server filled the queue (was: assert) */
++                        resp_success = false;
++                        break;
++                    }
++                    reqbk->state = VIRTIO_BLK_REQ_STATE_RMW_WRITING;
+                     virt_notify = true;
+                     read_write_modify_inflight = true;
+                     /* The virtIO request is not complete yet so we don't tell the driver
+@@ -699,8 +858,8 @@ bool virtio_blk_handle_resp(struct virtio_blk_device *state)
+                     reqbk->bytes_completed += reqbk->bytes_in_flight;
+                     reqbk->bytes_in_flight = 0;
+                 } else {
+-                    /* unreachable unless bugs */
+-                    assert(false);
++                    /* unreachable: reqbk_awaits_server() */
++                    resp_success = false;
+                 }
+                 break;
+             }
+@@ -714,73 +873,26 @@ bool virtio_blk_handle_resp(struct virtio_blk_device *state)
+                 break;
+             }
+             }
++        }
+ 
++        /* If we get here then the current chunk in the request have been completed in full.
++         * Process the next chunk if we still have work to do for this request. (uno-vmm: reads and writes
++         * only: a flush with a body has "bytes remaining" too, and dispatch_request asserted on it) */
++        if (resp_success && reqbk->bytes_remaining
++            && (reqbk->virtio_req_type == VIRTIO_BLK_T_IN || reqbk->virtio_req_type == VIRTIO_BLK_T_OUT)) {
+             assert(reqbk->bytes_completed + reqbk->bytes_in_flight + reqbk->bytes_remaining
+                    == reqbk_to_body_bytes(reqbk));
+             assert(!reqbk->bytes_in_flight);
+-            /* If we get here then the current chunk in the request have been completed in full.
+-             * Process the next chunk if we still have work to do for this request. */
+-            if (reqbk->bytes_remaining) {
+-                fsmalloc_free(&state->fsmalloc, reqbk->sddf_data_cell_base, reqbk->sddf_count_in_flight);
+-                reqbk->sddf_data_cell_base = 0;
+-                reqbk->sddf_count_in_flight = 0;
+-
+-                /* This should not fail since we have freed resources of the previous chunk and all the
+-                 * chunks are the same size if a request is chunked.
+-                 * i.e. fsmalloc_free have already made contiguous free hole for the next chunk. */
+-                assert(dispatch_request(dev, reqbk, sddf_ret_id));
+-                virt_notify = true;
++            release_cells(state, reqbk);
+ 
++            /* The freed cells make room for the next chunk (all chunks are the same size or smaller);
++             * uno-vmm: a full queue (a hostile server) or a guest chain changed since fails the request */
++            if (dispatch_request(dev, reqbk, sddf_ret_id) == DISPATCH_OK) {
++                virt_notify = true;
+                 /* Skip over to the next request, this request have not finished yet. */
+                 continue;
+             }
+-
+-            if (reqbk->state == VIRTIO_BLK_REQ_STATE_WRITING_ALIGNED
+-                || reqbk->state == VIRTIO_BLK_REQ_STATE_RMW_WRITING) {
+-                /* If we get here, we've just finished processing a normal or unaligned write. Now check
+-                   which requests have been blocked on this request's completion and process them. */
+-                int active_write_reqs[SDDF_MAX_QUEUE_CAPACITY];
+-                int num_active_write_reqs = 0;
+-                for (int i = 0; i < SDDF_MAX_QUEUE_CAPACITY; i++) {
+-                    if (i != sddf_ret_id
+-                        && (state->reqsbk[i].state == VIRTIO_BLK_REQ_STATE_WRITING_ALIGNED
+-                            || state->reqsbk[i].state == VIRTIO_BLK_REQ_STATE_RMW_READING
+-                            || state->reqsbk[i].state == VIRTIO_BLK_REQ_STATE_RMW_WRITING)) {
+-                        active_write_reqs[num_active_write_reqs] = i;
+-                        num_active_write_reqs++;
+-                    }
+-                }
+-
+-                for (int i = 0; i < SDDF_MAX_QUEUE_CAPACITY; i++) {
+-                    if (state->reqsbk[i].state == VIRTIO_BLK_REQ_STATE_RMW_QUEUEING) {
+-                        bool i_req_safe_to_dispatch = true;
+-                        for (int j = 0; j < num_active_write_reqs; j++) {
+-                            if (do_requests_overlap(&state->reqsbk[i], &state->reqsbk[active_write_reqs[j]])) {
+-
+-                                i_req_safe_to_dispatch = false;
+-                                break;
+-                            }
+-                        }
+-
+-                        if (i_req_safe_to_dispatch) {
+-                            state->reqsbk[i].state = VIRTIO_BLK_REQ_STATE_RMW_READING;
+-                            uintptr_t next_sddf_offset = state->reqsbk[i].sddf_data_cell_base
+-                                                       - ((struct virtio_blk_device *)dev->device_data)->data_region;
+-
+-                            err = blk_enqueue_req(&state->queue_h, BLK_REQ_READ, next_sddf_offset,
+-                                                  reqbk_to_sddf_block_num(&state->reqsbk[i]),
+-                                                  state->reqsbk[i].sddf_count_in_flight, i);
+-                            assert(!err);
+-
+-                            virt_notify = true;
+-                            read_write_modify_inflight = true;
+-
+-                            active_write_reqs[num_active_write_reqs] = i;
+-                            num_active_write_reqs++;
+-                        }
+-                    }
+-                }
+-            }
++            resp_success = false;
+         }
+ 
+         if (resp_success) {
+@@ -792,9 +904,7 @@ bool virtio_blk_handle_resp(struct virtio_blk_device *state)
+         /* Free corresponding bookkeeping structures regardless of the request's
+          * success status.
+          */
+-        if (reqbk->virtio_req_type == VIRTIO_BLK_T_IN || reqbk->virtio_req_type == VIRTIO_BLK_T_OUT) {
+-            fsmalloc_free(&state->fsmalloc, reqbk->sddf_data_cell_base, reqbk->sddf_count_in_flight);
+-        }
++        release_cells(state, reqbk);
+ 
+         virtio_virtq_add_used(vq, reqbk->virtio_desc_head, 0);
+ 
+@@ -803,21 +913,29 @@ bool virtio_blk_handle_resp(struct virtio_blk_device *state)
+         assert(!err);
+ 
+         resp_handled = true;
++
++        /* A write finished (well or not): the writes held back behind it may go now. */
++        if (was_write && start_queued_writes(dev)) {
++            virt_notify = true;
++            read_write_modify_inflight = true;
++        }
+     }
+ 
+     int nums_pending_cmds_consumed = 0;
++    bool answered_here = false;
+     if (!read_write_modify_inflight) {
+-        handle_client_requests(dev, &nums_pending_cmds_consumed);
++        answered_here = handle_client_requests(dev, &nums_pending_cmds_consumed);
+         if (nums_pending_cmds_consumed) {
+             virt_notify = true;
+         }
+     }
+ 
+     /* We need to know if we've finished handling all the requests in the previous cycle, if we did, we inject an
+-     * interrupt, if we didn't we don't inject.
++     * interrupt, if we didn't we don't inject. (uno-vmm: requests the VMM answered itself just now are
++     * finished too.)
+      */
+     bool virq_inject_success = true;
+-    if (resp_handled && !read_write_modify_inflight && !virt_notify) {
++    if ((resp_handled && !read_write_modify_inflight && !virt_notify) || answered_here) {
+         virtio_set_interrupt_status(dev, true, false);
+         virq_inject_success = virtio_inject_interrupt(dev);
+     }
+@@ -888,6 +1006,10 @@ static struct virtio_device *virtio_blk_init(struct virtio_blk_device *blk_dev,
+                   blk_dev->fsmalloc_avail_bitarr_words, BITS_2_WORDS64(num_sddf_cells));
+ 
+     ialloc_init(&blk_dev->ialloc, blk_dev->ialloc_idxlist, SDDF_MAX_QUEUE_CAPACITY);
++    /* uno-vmm: no request is in flight (state 0 is none of the states) */
++    for (int i = 0; i < SDDF_MAX_QUEUE_CAPACITY; i++) {
++        blk_dev->reqsbk[i].state = VIRTIO_BLK_REQ_STATE_INVALID;
++    }
+ 
+     return dev;
+ }
+-- 
+2.43.0
+

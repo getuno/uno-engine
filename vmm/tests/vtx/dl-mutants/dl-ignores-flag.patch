@@ -1,0 +1,15 @@
+Mutant of kernel-patches/vtx/0013 (scripts/vtx/dl-mutants.sh): dl-ignores-flag
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7c95727..3bd7930 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1222,7 +1222,7 @@ void vcpu_update_state_sysvmenter(vcpu_t *vcpu)
+         return;
+     }
+ #ifdef CONFIG_X86_VTX_DEADLINE
+-    if (vtx_deadline_ok && (getSyscallArg(1, buffer) & SEL4_VMX_VMENTER_DEADLINE)) {
++    if (vtx_deadline_ok) { /* MUTANT: the flag is not looked at */
+         vcpu->deadline_on = true;
+         vcpu->deadline = getSyscallArg(SEL4_VMENTER_CALL_VMX_DEADLINE_MR, buffer);
+     }

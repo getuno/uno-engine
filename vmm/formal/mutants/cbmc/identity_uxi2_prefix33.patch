@@ -1,0 +1,13 @@
+diff --git a/d1/identity_args.h b/d1/identity_args.h
+index a650c2f..a3b7895 100644
+--- a/d1/identity_args.h
++++ b/d1/identity_args.h
+@@ -92,7 +92,7 @@ static inline bool uno_ipv4_args_ok(bool want, const uint8_t ip4[4], uint8_t pre
+     if (!want) {
+         return a == 0 && prefix == 0;
+     }
+-    if (prefix < 1 || prefix > 32) {
++    if (prefix < 1 || prefix > 33) {
+         return false;
+     }
+     if (ip4[0] == 0 || ip4[0] == 127 || ip4[0] >= 224) {

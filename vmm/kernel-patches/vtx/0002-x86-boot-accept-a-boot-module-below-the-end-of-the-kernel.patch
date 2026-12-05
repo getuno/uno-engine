@@ -1,0 +1,50 @@
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 23:30:00 +0000
+Subject: [PATCH] x86: boot: accept a boot module below the end of the kernel
+
+try_boot_sys() ELF-loads the user image to the first page after the last
+boot module and asserts that this is above the kernel. GRUB's multiboot2
+loader gives no such guarantee: it may put a module anywhere below 4 GiB
+that is free, and the kernel image itself has a hole of ~0.9 MiB between
+its boot segment (ends at 0x7133f0) and its main segment (starts at
+0x800000).
+
+What was seen (uno-vmm hardware rehearsal, QEMU+KVM with OVMF and GRUB
+2.12, 08.10.2026): GRUB put the 0.2 MiB module of the G1 benchmark at
+0x7a0000-0x7d2a90, inside that hole. A debug kernel stopped with
+"failed assertion 'mods_end_paddr > boot_state.ki_p_reg.end'"; a release
+kernel (no assertions) ELF-loaded the user image from 0x7d3000 upwards,
+over its own text at 0x800000, and the machine reset.
+
+Now a module that ends below the kernel is accepted: the user image is
+loaded right after the kernel, which is also its final place. The module
+is only read where the boot loader left it (the hole is not used by the
+kernel).
+
+Not covered: the kernel still assumes that the memory after the last module
+is free RAM for the size of the loaded user image (unchanged behaviour).
+
+Not VT-x specific, kept here with the other fixes of this stream. Not sent
+upstream.
+---
+diff --git a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
+index 35b5c89..5d4e92b 100644
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -449,7 +449,15 @@ static BOOT_CODE bool_t try_boot_sys(void)
+     }
+ 
+     mods_end_paddr = ROUND_UP(mods_end_paddr, PAGE_BITS);
+-    assert(mods_end_paddr > boot_state.ki_p_reg.end);
++    if (mods_end_paddr < boot_state.ki_p_reg.end) {
++        /* The boot loader put the module below the end of the kernel: the kernel image has a
++         * hole between its boot segment and its main segment (and there is memory below 1 MiB),
++         * and GRUB's multiboot2 loader is free to use either for a small module. The module is
++         * only read from there; the user image is ELF-loaded to free memory after both. */
++        printf("Boot module ends at 0x%lx, below the kernel end 0x%lx: loading the user image after the kernel\n",
++               mods_end_paddr, boot_state.ki_p_reg.end);
++        mods_end_paddr = boot_state.ki_p_reg.end;
++    }
+ 
+     printf("ELF-loading userland images from boot modules:\n");
+     load_paddr = mods_end_paddr;

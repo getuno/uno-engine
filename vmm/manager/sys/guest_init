@@ -1,0 +1,630 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm M1: started by the guest's init scripts once userland is up (libvmm packrootfs --startup).
+# The guest has no console device of its own in this stage: kernel messages reach the VMM through
+# the early serial console, so the shell reports through /dev/kmsg, and tells the VMM "ready" and
+# then a heartbeat every second through an I/O port the VMM watches (0x5e0).
+port() { printf "$1" | dd of=/dev/port bs=1 seek=1504 count=1 2>/dev/null; }
+# C5.1: the beat counter mod 256 after every heartbeat (0x5e1): a restored guest must continue it
+beat() { printf "\\$(printf %03o $(($1 % 256)))" | dd of=/dev/port bs=1 seek=1505 count=1 2>/dev/null; }
+# docs/X1_G1_HW.md (the comparison with Firecracker): uno_fc=1 - this initrd under Firecracker (scripts/fc/), which has
+# neither the VMM's ports 0x5e0/0x5e1 nor a CMOS RTC: no heartbeat, no beat, the RTC reads 0; the rest is the same
+fc=; grep -q uno_fc=1 /proc/cmdline && fc=1
+[ -n "$fc" ] && { port() { :; }; beat() { :; }; }
+echo "<2>UNO_GUEST shell is up: $(uname -sr), MemTotal $(awk '/MemTotal/{print $2}' /proc/meminfo) kB, $(grep -c ^processor /proc/cpuinfo) cpu, sh pid $$" > /dev/kmsg
+port R
+# uno-ctl 1.6 (docs/GUEST_TIME.md): the CMOS RTC read through /dev/port (index 0x70, data 0x71), Unix s (UTC). The
+# seconds first: the VMM latches the time on that read (libvmm cmos.c), and again at the end until they agree
+cmos() { printf "\\$(printf %03o $1)" | dd of=/dev/port bs=1 seek=112 count=1 2>/dev/null; dd if=/dev/port bs=1 skip=113 count=1 2>/dev/null | od -An -tu1 | tr -d ' '; }
+rtc_now() {
+  local try s mi h d mo y b pm
+  [ -n "$fc" ] && { echo 0; return; }
+  for try in 1 2 3 4 5; do
+    s=$(cmos 0); mi=$(cmos 2); h=$(cmos 4); d=$(cmos 7); mo=$(cmos 8); y=$(cmos 9); b=$(cmos 11)
+    [ "$(cmos 0)" = "$s" ] && break
+  done
+  pm=$((h & 128)); h=$((h & 127))
+  if [ $((b & 4)) -eq 0 ]; then # BCD
+    s=$(((s >> 4) * 10 + (s & 15))); mi=$(((mi >> 4) * 10 + (mi & 15))); h=$(((h >> 4) * 10 + (h & 15)))
+    d=$(((d >> 4) * 10 + (d & 15))); mo=$(((mo >> 4) * 10 + (mo & 15))); y=$(((y >> 4) * 10 + (y & 15)))
+  fi
+  if [ $((b & 2)) -eq 0 ]; then h=$((h % 12)); [ $pm -ne 0 ] && h=$((h + 12)); fi # 12-hour
+  date -u -d "$(printf '%04d-%02d-%02d %02d:%02d:%02d' $((2000 + y)) $mo $d $h $mi $s)" +%s 2>/dev/null || echo 0
+}
+echo "<2>UNO_GUEST clock: RTC $(rtc_now) s, system clock $(date +%s) s (Unix)" > /dev/kmsg
+# Gap 4.3: the RAM Linux got (top-level "System RAM" of /proc/iomem; above 3 GiB of it at 4 GiB) against the RAM of
+# the VM (uno_ram_mib= on the command line, from the VMM); MemTotal at least 7/8 of it less 64 MiB;
+# before the power button helper starts: a VM that powers off on the button has printed it
+want=$(sed -n 's/.*uno_ram_mib=\([0-9]*\).*/\1/p' /proc/cmdline)
+if [ -n "$want" ]; then
+  all=0; high=0
+  for r in $(sed -n 's/^\([0-9a-f]*-[0-9a-f]*\) : System RAM$/\1/p' /proc/iomem); do
+    s=$((0x${r%-*})); e=$((0x${r#*-} + 1)); all=$((all + e - s))
+    if [ $s -ge $((1 << 32)) ]; then high=$((high + e - s)); fi
+  done
+  all=$((all >> 20)); high=$((high >> 20)); exp=0
+  if [ $want -gt 3072 ]; then exp=$((want - 3072)); fi
+  mt=$(($(awk '/MemTotal/{print $2}' /proc/meminfo) >> 10))
+  ok=FAIL
+  if [ $all -le $want ] && [ $all -ge $((want - 4)) ] && [ $high -eq $exp ] && [ $mt -ge $((want / 8 * 7 - 64)) ]; then ok=ok; fi
+  echo "<2>UNO_GUEST RAM: System RAM $all MiB ($high MiB from 4 GiB) of $want MiB the VM booted with ($exp MiB from 4 GiB expected), MemTotal $mt MiB: $ok" > /dev/kmsg
+fi
+# V13 (uno-ctl POWER): the power button helper (manager/sys/pwrbtn.c) powers the guest off on KEY_POWER;
+# uno_deaf=1 on the command line = the stand's guest that does not react (POWER ends by grace)
+if [ -x /root/pwrbtn ] && ! grep -q uno_deaf=1 /proc/cmdline; then /root/pwrbtn & fi
+# CLONE_IDENTITY §6.4 (an image built with M1_VSOCK=1: the top-level M1S_FORK64=1): the guest agent on vsock port 5000
+# (d1/guest/uno-agent.c) - after a FORK the child's VMM asks it to take FORK's MAC and IPv4 (UXI2)
+if [ -x /root/uno-agent ]; then /root/uno-agent < /dev/null > /dev/null 2> /tmp/uno-agent.log & fi
+# CELLALL (uno_all=1, the one VMM with everything: manager/sys/cell_all.mk, docs/CELL_VMM_ALL.md): the agents of the SMP
+# and virtio-mem VMMs as well - m2agent brings CPUs on and off as SET_VCPUS says (port 0x5e3), b3agent reports MemTotal
+# as SET_MEM_MAX plugs and unplugs (its mode from uno_b3=, 3: only reports)
+if grep -q uno_all=1 /proc/cmdline; then
+  [ -x /root/m2agent ] && /root/m2agent &
+  [ -x /root/b3agent ] && /root/b3agent &
+fi
+# V13 (uno-ctl POWER action 2): the rootfs's inittab has no ::ctrlaltdel entry, so init ignores the SIGINT the
+# kernel sends on Ctrl+Alt+Del; let the kernel reboot at once instead (reboot -> ACPI reset register -> VMM).
+echo 1 > /proc/sys/kernel/ctrl-alt-del
+( n=0; while :; do sleep 1; n=$((n + 1)); port H; beat $n; done ) &
+# Gap 4.1 (uno_g41=1: the VMM boots the product guest kernel, M1S_G41=1, docs/GUEST_KERNEL_41.md): what a product VM
+# needs from the kernel under this VMM, one UNO_G41|TEST line each (scripts/guest41/check_log.py reads them from the
+# console log): the kernel is the product one; its virtio devices are on PCI (none on virtio-mmio); the ACPI power
+# button is bound; the vmgenid device is bound; the clock does not come from /dev/ptp0 (no PTP KVM here: the box agent
+# takes the time from MMDS); what Docker needs works (overlayfs, cgroup v2 controllers, user namespaces, BPF, the
+# network options). Then, for ever: a new "crng reseeded due to virtual machine fork" in the kernel log (the VMM gave a
+# new VM generation ID at a RESTORE) is reported - the shell's count is part of the snapshot, so a restored guest sees
+# its own count go up.
+if grep -q uno_g41=1 /proc/cmdline; then
+  (
+    g41() { echo "<2>UNO_G41|$*" > /dev/kmsg; }
+    pf() { if [ "$1" = 0 ]; then echo PASS; else echo FAIL; fi; }
+    r=$(uname -r)
+    case "$r" in *-uno41) k=0 ;; *) k=1 ;; esac
+    g41 "TEST kernel: the VM runs the product guest kernel ($r): $(pf $k)"
+    # virtio: every device's parent is a PCI function bound to virtio-pci
+    n=0 bad=0 list=
+    for d in /sys/bus/virtio/devices/*; do
+      [ -e "$d" ] || continue
+      n=$((n + 1))
+      p=$(readlink -f "$d/..")
+      drv=$(basename "$(readlink -f "$p/driver" 2>/dev/null)")
+      case "$p" in */pci0000:00/0000:00:*) [ "$drv" = virtio-pci ] || bad=$((bad + 1)) ;; *) bad=$((bad + 1)) ;; esac
+      what=$(basename "$(readlink -f "$d/driver" 2>/dev/null)")
+      list="$list ${p##*/}=$what"
+    done
+    mmio=$(ls /sys/bus/platform/devices 2>/dev/null | grep -c virtio-mmio)
+    blk=none; net=none
+    [ -b /dev/vda ] && blk=$(basename "$(readlink -f /sys/block/vda/device/..)")
+    [ -e /sys/class/net/eth0/device ] && net=$(basename "$(readlink -f /sys/class/net/eth0/device/..)")
+    if [ $n -gt 0 ]; then
+      [ $bad = 0 ] && [ "$mmio" = 0 ] && k=0 || k=1
+      g41 "INFO virtio:$list"
+      g41 "TEST virtio-pci: $n virtio devices all on PCI (virtio-pci), vda on $blk, eth0 on $net, $mmio on virtio-mmio: $(pf $k)"
+    else
+      g41 "INFO virtio-pci: this VM has no virtio devices"
+    fi
+    # ACPI: the power button (PNP0C0C via the GED) is bound and is an input device; S5 power-off is the stand's poweroff -f
+    b=$(ls -d /sys/bus/platform/drivers/acpi-button/PNP0C0C:* /sys/bus/acpi/drivers/button/PNP0C0C:* 2>/dev/null | head -n 1)
+    grep -q 'Name="Power Button"' /proc/bus/input/devices 2>/dev/null && i=yes || i=no
+    [ -n "$b" ] && [ $i = yes ] && k=0 || k=1
+    g41 "TEST ACPI: the power button ${b##*/} is bound to the button driver, input device $i: $(pf $k)"
+    # vmgenid (D2): the platform device of \_SB.VGEN bound to the vmgenid driver
+    v=$(ls -d /sys/bus/platform/drivers/vmgenid/UNOV0001:* 2>/dev/null | head -n 1)
+    [ -n "$v" ] && k=0 || k=1
+    g41 "TEST vmgenid: the VM generation ID device ${v##*/} is bound to the vmgenid driver: $(pf $k)"
+    # the clock: no PTP clock at all (/dev/ptp0 is PTP KVM under Firecracker), the clocksource is not kvm-clock
+    ptp=$(ls /sys/class/ptp 2>/dev/null | wc -l)
+    cs=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)
+    av=$(cat /sys/devices/system/clocksource/clocksource0/available_clocksource 2>/dev/null)
+    rtc=$(cat /sys/class/rtc/rtc0/name 2>/dev/null)
+    [ "$ptp" = 0 ] && [ ! -e /dev/ptp0 ] && [ "$cs" != kvm-clock ] && k=0 || k=1
+    g41 "TEST clock: no /dev/ptp0 ($ptp PTP clocks), clocksource $cs (of: $av), RTC ${rtc:-none}, date $(date -u +%FT%TZ): $(pf $k)"
+    # Docker: overlayfs mounts and copies up, cgroup v2 with cpu io memory pids, user namespaces, BPF, the network options
+    o=/tmp/g41o; rm -rf $o; mkdir -p $o/l $o/u $o/w $o/m; echo low > $o/l/f
+    ov=no
+    if mount -t overlay overlay -o lowerdir=$o/l,upperdir=$o/u,workdir=$o/w $o/m 2>/dev/null; then
+      echo up >> $o/m/f && [ "$(cat $o/l/f)" = low ] && [ "$(tail -n 1 $o/u/f)" = up ] && ov=yes
+      umount $o/m
+    fi
+    rm -rf $o
+    c=/tmp/g41c; mkdir -p $c; cg=none
+    if mount -t cgroup2 none $c 2>/dev/null; then cg=$(cat $c/cgroup.controllers); umount $c; fi
+    rmdir $c
+    cgok=yes; for x in cpu io memory pids; do echo " $cg " | grep -q " $x " || cgok=no; done
+    un=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 0)
+    [ -e /proc/sys/kernel/unprivileged_bpf_disabled ] && bpf=yes || bpf=no
+    want="CONFIG_VETH=y CONFIG_BRIDGE=y CONFIG_BRIDGE_NETFILTER=y CONFIG_NF_TABLES=y CONFIG_NFT_COMPAT=y CONFIG_NFT_MASQ=y
+CONFIG_IP_NF_NAT=y CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y CONFIG_CGROUP_BPF=y CONFIG_SECCOMP_FILTER=y CONFIG_POSIX_MQUEUE=y"
+    have=0; tot=0
+    zcat /proc/config.gz > /tmp/g41.config 2>/dev/null
+    for x in $want; do tot=$((tot + 1)); grep -qx "$x" /tmp/g41.config && have=$((have + 1)); done
+    rm -f /tmp/g41.config
+    [ $ov = yes ] && [ $cgok = yes ] && [ "$un" -gt 0 ] && [ $bpf = yes ] && [ $have = $tot ] && k=0 || k=1
+    g41 "INFO cgroup v2 controllers: $cg"
+    g41 "TEST Docker basics: overlayfs $ov, cgroup v2 cpu io memory pids $cgok, user ns $un, BPF $bpf, net options $have/$tot: $(pf $k)"
+    [ -d /sys/bus/virtio/drivers/virtio_mem ] && vm=yes || vm=no
+    g41 "INFO virtio-mem driver registered: $vm (the device is the virtio-mem VMM's, make g41-b3)"
+    last=$(dmesg | grep -c "crng reseeded due to virtual machine fork")
+    while :; do
+      sleep 2
+      f=$(dmesg | grep -c "crng reseeded due to virtual machine fork")
+      if [ "$f" != "$last" ]; then
+        [ "$f" -gt "$last" ] && k=0 || k=1
+        g41 "TEST vmgenid: the guest's kernel reseeded its RNG after a restore (virtual machine fork $last -> $f): $(pf $k)"
+        last=$f
+      fi
+    done
+  ) &
+fi
+# docs/X1_G1_HW.md p. 1, p. 3 (the same guest under both engines): uno_touch=MIB - write every page of MIB MiB once
+# (all of the guest's RAM backed; uno_touch=avail: MemAvailable less 8 MiB); uno_cpuid=1 - the price of a VM exit as
+# the guest sees it (manager/sys/cpuidloop.c)
+t=$(sed -n 's/.*uno_touch=\([0-9a-z]*\).*/\1/p' /proc/cmdline)
+[ "$t" = avail ] && t=$(($(awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo) - 8))
+[ -n "$t" ] && [ -x /root/cpuidloop ] && ( echo "<2>$(/root/cpuidloop touch "$t")" > /dev/kmsg ) &
+if grep -q uno_cpuid=1 /proc/cmdline && [ -x /root/cpuidloop ]; then
+  ( sleep 2; echo "<2>$(/root/cpuidloop 20000 50)" > /dev/kmsg ) &
+fi
+# The stand's PAUSE test (uno_busy=1,manager/sel4/ctl/src/pause.rs): keep the vCPU busy, mostly in the kernel
+# (read()/write() of /dev/zero and /dev/null), so that a PAUSE finds the guest running; a load that dies says so
+if grep -q uno_busy=1 /proc/cmdline; then
+  ( while :; do dd if=/dev/zero of=/dev/null bs=512 count=100000 2>/dev/null || echo "<2>UNO_GUEST busy load failed: $?" > /dev/kmsg; done ) &
+fi
+# R2 of gap 2.3 (docs/RING_CONTRACT_1110.md): a VM with a disk (only where the service VM serves one, M1S_TESTS=64)
+# writes 8 MiB of a known pattern to it, reads them back past the page cache, compares and powers off; the service
+# VM then checks its file holds the same bytes (svm/guest/unoctl.c disk). Keep the pattern in step with unoctl.c.
+# R3: a disk whose block 0 starts with "uno-r3 rw SEED" or "uno-r3 ro SEED" is one cycle of the stand's
+# 100 (svm/guest/unoctl.c r3): rw writes 8 MiB of the seed's pattern at 1 MiB in four steps with a sync each
+# (the service VM pauses the VM in the middle of it), reads them back past the page cache and writes its verdict
+# into block 1, which the service VM checks with the file; ro checks that the disk is read-only and that a write
+# fails. Keep the pattern and the verdict in step with unoctl.c.
+# "uno-r3 par SEED" (the parallel load cycle): the same 8 MiB of the seed's pattern at 1 MiB, by 8 writers at once
+# (1 MiB each, O_DIRECT 16 KiB requests, 4 passes), while 4 readers read a 2 MiB reference at 10 MiB (written first)
+# 6 times each with O_DIRECT and compare its sha256 every time: many requests in flight together, the service VM
+# pauses and resumes the VM several times in the middle of them; then the read-back and the verdict as for rw.
+# R4 of gap 2.3: a VM with a network window and an address from CREATE (uno_net=A.B.C.D, the VMM puts it on the
+# command line): eth0 gets A.B.C.D/24, the service VM is A.B.C.1 (svm/guest/unoctl.c net). The guest pings it,
+# fetches /body over HTTP (the service VM pauses and resumes the VM in the middle of it) and reports the size and
+# sha256, then sends with a forged source MAC and a forged source IPv4 (the VMM's filter must drop those; the
+# service VM checks it saw none), and reports each step as a GET /report/... the service VM's server logs.
+# R5 of gap 2.3: a disk whose block 0 starts with "uno-r5 SEED" is the stand's snapshot test (svm/guest/unoctl.c r5):
+# the R4 steps do not run (eth0 only gets its address); the guest writes 8 MiB of the seed's pattern at 1 MiB with a
+# sync, pings the service VM and writes "uno-r5 wrote SEED SHA256 PASS|FAIL" into block 1; then, for ever, it looks
+# at block 2 once a second past the page cache: a new "uno-r5 check K" there (the service VM writes it into the
+# disk's copy before it restores a snapshot of this guest into a new VM) makes it read the 8 MiB back, ping again
+# and write "uno-r5 checked K SHA256 PASS|FAIL" into block 3. Keep the pattern and the lines in step with unoctl.c.
+net=$(sed -n 's/.*uno_net=\([0-9.]*\).*/\1/p' /proc/cmdline)
+task=
+[ -b /dev/vda ] && task=$(head -c 64 /dev/vda 2>/dev/null | head -n 1 | tr -cd 'a-z0-9 -')
+if [ -n "$net" ] && [ "${task#uno-r5 }" = "$task" ] && [ "${task#uno-mmds }" = "$task" ] && [ "${task#uno-all }" = "$task" ] \
+    && [ "${task#uno-fork }" = "$task" ]; then
+  (
+    svm=${net%.*}.1
+    say() { echo "<2>UNO_NET|$*" > /dev/kmsg; }
+    rep() { wget -q -O /dev/null "http://$svm:8080/report/$1" 2>/dev/null; }
+    ms() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
+    ip link set eth0 up && ip addr add "$net/24" dev eth0
+    mac=$(cat /sys/class/net/eth0/address)
+    say "INFO eth0 $mac $net/24 up, the service VM is $svm"
+    p=FAIL
+    for k in 1 2 3 4 5; do
+      if ping -c 3 -W 3 "$svm" > /tmp/ping 2>&1; then p=PASS; break; fi
+      sleep 2
+    done
+    say "INFO ping $svm: $(tail -2 /tmp/ping | tr '\n' ' ')$p"
+    for k in 1 2 3; do rep "ping-$p" && break; sleep 2; done
+    t0=$(ms)
+    if wget -q -O /tmp/body "http://$svm:8080/body"; then w=0; else w=$?; fi
+    t1=$(ms)
+    size=$(wc -c < /tmp/body)
+    sha=$(sha256sum < /tmp/body | cut -d' ' -f1)
+    rm -f /tmp/body
+    say "INFO http: /body $size bytes in $((t1 - t0)) ms (wget $w), sha256 $sha"
+    rep "http-$size-$sha-$((t1 - t0))"
+    # a forged source MAC: the device's address changed under the VMM (the filter keeps the CREATE one)
+    ip link set eth0 address 02:66:6f:72:67:65
+    if ping -c 2 -W 2 "$svm" > /dev/null 2>&1; then fm=answered; else fm=silent; fi
+    ip link set eth0 address "$mac"
+    # a forged source IPv4: ICMP and ARP from an address that is not the guest's
+    ip addr add "${net%.*}.99/24" dev eth0
+    if ping -c 2 -W 2 -I "${net%.*}.99" "$svm" > /dev/null 2>&1; then fi4=answered; else fi4=silent; fi
+    arping -c 2 -w 3 -s "${net%.*}.99" -I eth0 "$svm" > /dev/null 2>&1
+    ip addr del "${net%.*}.99/24" dev eth0
+    say "INFO forged: source MAC $fm, source IPv4 $fi4"
+    sleep 1
+    for k in 1 2 3 4 5; do rep "done-mac-$fm-ip-$fi4" && break; sleep 2; done
+  ) &
+fi
+# CELLALL (svm/guest/unoctl_all.c): a disk whose block 0 starts with "uno-all SEED" is the stand of the one VMM with
+# everything: the R4 steps do not run (eth0 only gets its address); the guest writes 8 MiB of the seed's pattern at
+# 1 MiB with a sync, pings the service VM and writes "uno-all wrote SEED SHA256 PASS|FAIL" into block 1; then, for
+# ever, it looks at block 2 once a second past the page cache: a new "uno-all check K" there (the service VM writes it
+# into the disk's file between its steps: SET_VCPUS, SET_MEM_MAX up and down, before a RESTORE, ...) makes it read the
+# 8 MiB back, ping again and write into block 3 "uno-all checked K SHA256 PASS|FAIL cpus N mem MIB fork F rtc R sys S
+# now T": the CPUs Linux runs on, MemTotal in MiB, how many "crng reseeded due to virtual machine fork" its kernel
+# printed (one more after each RESTORE: a new VM generation ID), the CMOS RTC and the system clock (Unix s) before
+# the system clock is set from the RTC, and after. Keep the pattern and the lines in step with unoctl_all.c.
+case "$task" in
+"uno-idle"*)
+  # docs/X1_G1_HW.md p. 1 (scripts/fc/fc-overhead.sh): a disk that only is there, the guest leaves it alone and runs on
+  ;;
+"uno-all "*)
+  (
+    set -- $task
+    seed=$2
+    say() { echo "<2>UNO_ALL|$*" > /dev/kmsg; }
+    svm=${net%.*}.1
+    [ -n "$net" ] && ip link set eth0 up && ip addr add "$net/24" dev eth0
+    pingok() {
+      for k in 1 2 3 4 5; do
+        if ping -c 2 -W 3 "$svm" > /dev/null 2>&1; then echo PASS; return; fi
+        sleep 1
+      done
+      echo FAIL
+    }
+    # the CMOS RTC through /dev/port (index 0x70, data 0x71), Unix s (UTC); the seconds again at the end until
+    # they agree (the VMM may latch the time on the read of the seconds)
+    all_cmos() { printf "\\$(printf %03o $1)" | dd of=/dev/port bs=1 seek=112 count=1 2>/dev/null; dd if=/dev/port bs=1 skip=113 count=1 2>/dev/null | od -An -tu1 | tr -d ' '; }
+    all_rtc() {
+      for try in 1 2 3 4 5; do
+        s=$(all_cmos 0); mi=$(all_cmos 2); h=$(all_cmos 4); d=$(all_cmos 7); mo=$(all_cmos 8); y=$(all_cmos 9); b=$(all_cmos 11)
+        [ "$(all_cmos 0)" = "$s" ] && break
+      done
+      pm=$((h & 128)); h=$((h & 127))
+      if [ $((b & 4)) -eq 0 ]; then
+        s=$(((s >> 4) * 10 + (s & 15))); mi=$(((mi >> 4) * 10 + (mi & 15))); h=$(((h >> 4) * 10 + (h & 15)))
+        d=$(((d >> 4) * 10 + (d & 15))); mo=$(((mo >> 4) * 10 + (mo & 15))); y=$(((y >> 4) * 10 + (y & 15)))
+      fi
+      if [ $((b & 2)) -eq 0 ]; then h=$((h % 12)); [ $pm -ne 0 ] && h=$((h + 12)); fi
+      date -u -d "$(printf '%04d-%02d-%02d %02d:%02d:%02d' $((2000 + y)) $mo $d $h $mi $s)" +%s 2>/dev/null || echo 0
+    }
+    yes "uno-all cycle $seed of the ring disk" | head -c 8388608 > /tmp/all.pat
+    want=$(sha256sum < /tmp/all.pat | cut -d' ' -f1)
+    dd if=/tmp/all.pat of=/dev/vda bs=65536 seek=16 count=128 2>/dev/null
+    sync
+    rm -f /tmp/all.pat
+    p=$(pingok)
+    printf 'uno-all wrote %s %s %s\n' "$seed" "$want" "$p" | dd of=/dev/vda bs=4096 seek=1 conv=sync 2>/dev/null
+    sync
+    say "INFO wrote 8 MiB of seed $seed at 1 MiB, sha256 $want; ping $svm $p; $(grep -c ^processor /proc/cpuinfo) cpu"
+    last=
+    while :; do
+      sleep 1
+      echo 3 > /proc/sys/vm/drop_caches
+      cmd=$(dd if=/dev/vda bs=4096 skip=2 count=1 2>/dev/null | head -n 1 | tr -cd 'a-z0-9 -')
+      case "$cmd" in
+      "uno-all check "*)
+        k=${cmd#uno-all check }
+        [ "$k" = "$last" ] && continue
+        last=$k
+        got=$(dd if=/dev/vda bs=65536 skip=16 count=128 2>/dev/null | sha256sum | cut -d' ' -f1)
+        p=$(pingok)
+        cpus=$(nproc)
+        mem=$(($(awk '/MemTotal/{print $2}' /proc/meminfo) >> 10))
+        fork=$(dmesg | grep -c "crng reseeded due to virtual machine fork")
+        r=$(all_rtc); st=$(date +%s)
+        [ "$r" -gt 0 ] && date -u -s "@$r" > /dev/null 2>&1
+        printf 'uno-all checked %s %s %s cpus %s mem %s fork %s rtc %s sys %s now %s\n' "$k" "$got" "$p" "$cpus" "$mem" \
+          "$fork" "$r" "$st" "$(date +%s)" | dd of=/dev/vda bs=4096 seek=3 conv=sync 2>/dev/null
+        sync
+        say "INFO check $k: sha256 $got; ping $svm $p; $cpus cpu (online $(cat /sys/devices/system/cpu/online)), MemTotal $mem MiB, $fork VM forks; RTC $r s, system clock $st s"
+        ;;
+      esac
+    done
+  ) &
+  ;;
+"uno-r5 "*)
+  (
+    set -- $task
+    seed=$2
+    say() { echo "<2>UNO_R5|$*" > /dev/kmsg; }
+    svm=${net%.*}.1
+    [ -n "$net" ] && ip link set eth0 up && ip addr add "$net/24" dev eth0
+    pingok() {
+      for k in 1 2 3 4 5; do
+        if ping -c 2 -W 3 "$svm" > /dev/null 2>&1; then echo PASS; return; fi
+        sleep 1
+      done
+      echo FAIL
+    }
+    yes "uno-r5 cycle $seed of the ring disk" | head -c 8388608 > /tmp/r5.pat
+    want=$(sha256sum < /tmp/r5.pat | cut -d' ' -f1)
+    dd if=/tmp/r5.pat of=/dev/vda bs=65536 seek=16 count=128 2>/dev/null
+    sync
+    rm -f /tmp/r5.pat
+    # disk load from here on (1 MiB at 12 MiB, away from the hashed 1..9 MiB): a SNAPSHOT finds requests in flight
+    # and the VMM drains them before the fence (manager/sys/cell_vmm.c snap_save); it goes on in every restored VM
+    # (O_DIRECT, 4 KiB each: one request in flight nearly all the time, not the page cache's bursts). Started and
+    # through its first pass before the "uno-r5 wrote" mark below: the manager's cycle 1 starts on that mark, and
+    # under TCG the product kernel's first dd came after its 500 ms (g41: SNAPSHOT 1 did not wait)
+    rm -f /tmp/r5.load
+    ( while :; do
+        dd if=/dev/zero of=/dev/vda bs=4096 seek=3072 count=256 oflag=direct 2>/dev/null \
+          || dd if=/dev/zero of=/dev/vda bs=65536 seek=192 count=16 conv=fsync 2>/dev/null
+        [ -e /tmp/r5.load ] || : > /tmp/r5.load
+      done ) &
+    n=0
+    while [ ! -e /tmp/r5.load ] && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done
+    p=$(pingok)
+    printf 'uno-r5 wrote %s %s %s rtc %s sys %s\n' "$seed" "$want" "$p" "$(rtc_now)" "$(date +%s)" | dd of=/dev/vda bs=4096 seek=1 conv=sync 2>/dev/null
+    sync
+    say "INFO wrote 8 MiB of seed $seed at 1 MiB, sha256 $want; ping $svm $p"
+    last=
+    while :; do
+      sleep 1
+      echo 3 > /proc/sys/vm/drop_caches
+      cmd=$(dd if=/dev/vda bs=4096 skip=2 count=1 2>/dev/null | head -n 1 | tr -cd 'a-z0-9 -')
+      case "$cmd" in
+      "uno-r5 check "*)
+        k=${cmd#uno-r5 check }
+        [ "$k" = "$last" ] && continue
+        last=$k
+        got=$(dd if=/dev/vda bs=65536 skip=16 count=128 2>/dev/null | sha256sum | cut -d' ' -f1)
+        p=$(pingok)
+        # uno-ctl 1.6: a restored guest's system clock is the snapshot's, run on; its RTC is the real time (the
+        # VMM's, from CREATE): report both, then set the system clock from the RTC and report it again. The
+        # system clock first: rtc_now is ~50 process spawns, and on a loaded TCG host its seconds were read 7 s before
+        # a date after it (cycle 11 of 100, 12.11), so the system clock looked ahead of the RTC
+        st=$(date +%s); r=$(rtc_now)
+        [ "$r" -gt 0 ] && date -u -s "@$r" > /dev/null 2>&1
+        printf 'uno-r5 checked %s %s %s rtc %s sys %s now %s\n' "$k" "$got" "$p" "$r" "$st" "$(date +%s)" | dd of=/dev/vda bs=4096 seek=3 conv=sync 2>/dev/null
+        sync
+        say "INFO check $k: read back sha256 $got; ping $svm $p; clock: RTC $r s, system clock $st s, set from the RTC"
+        ;;
+      esac
+    done
+  ) &
+  ;;
+"uno-fork "*)
+  # Gap 5.1 step 5 on the service VM's stand (svm/guest/unoctl_fork.c): FORK of a VM with a disk and a network under
+  # load. Before the FORK (the source): 8 MiB of the seed's pattern at 1 MiB with a sync, "uno-fork wrote SEED SHA256
+  # PING" into block 1; then the load, until "uno-fork stop" shows in block 4: records "uno-fork rec I RANDOM" (4 KiB
+  # each, O_DIRECT, 16 random bytes from /dev/urandom) into block 4096 + I one after the other (/tmp/fork.rec: how many
+  # are written), HTTP fetches of /body from the service VM (A.B.C.1:8081) with a sha256 check, each one reported as GET
+  # /report/fork-ROLE-K-ok|bad|err-SHA256, and a ping of the service VM once a second. A new "crng reseeded due to
+  # virtual machine fork" in the kernel log (a new VM generation ID: this VM is a fork's child) makes it 1. wait (up to
+  # 30 s) for the guest agent /root/uno-agent to set FORK's MAC and IPv4 on eth0 - the child's VMM asks it over vsock
+  # (UXI2, CLONE_IDENTITY §6.4; since 19.11 the only identity channel, block 2 of the disk is gone), 2. check that the
+  # source's MAC is cut off: eth0 back on it for one MMDS request (the VMM's filter has the child's MAC: nothing may
+  # pass), then on the new one again with a gratuitous ARP, 3. ping the service VM and ask its MMDS for
+  # /uno/identity/mac with the new addresses, 4. write "uno-fork child REC mmds-old A ping P mmds M mac X ip Y" into
+  # block 3. At "uno-fork stop": the load ends, the 8 MiB are read back, and "uno-fork done ROLE rec N sha SHA256 ping
+  # TX RX fetch OK BAD" goes into block 5. Keep the blocks and lines in step with unoctl_fork.c.
+  (
+    set -- $task
+    seed=$2
+    say() { echo "<2>UNO_FORK|$*" > /dev/kmsg; }
+    svm=${net%.*}.1
+    m=http://169.254.169.254
+    ip link set eth0 up && ip addr add "$net/24" dev eth0 && ip route add 169.254.169.254 via "$svm"
+    mac0=$(cat /sys/class/net/eth0/address)
+    ip4() { ip -4 addr show dev eth0 | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1; }
+    mmds_mac() {
+      curl -sf -m 3 -X PUT -H 'X-metadata-token-ttl-seconds: 600' $m/latest/api/token > /tmp/fork.tok &&
+        curl -sf -m 3 -H "X-metadata-token: $(cat /tmp/fork.tok)" $m/uno/identity/mac
+    }
+    pingok() {
+      for k in 1 2 3 4 5; do
+        if ping -c 2 -W 3 "$svm" > /dev/null 2>&1; then echo PASS; return; fi
+        sleep 1
+      done
+      echo FAIL
+    }
+    blk() { dd if=/dev/vda bs=4096 skip=$1 count=1 iflag=direct 2>/dev/null | head -n 1 | tr -cd 'a-z0-9:. -'; }
+    put() { printf '%s\n' "$2" | dd of=/dev/vda bs=4096 seek=$1 count=1 conv=sync oflag=direct 2>/dev/null; }
+    yes "uno-fork cycle $seed of the ring disk" | head -c 8388608 > /tmp/fork.pat
+    want=$(sha256sum < /tmp/fork.pat | cut -d' ' -f1)
+    dd if=/tmp/fork.pat of=/dev/vda bs=65536 seek=16 count=128 2>/dev/null
+    sync
+    rm -f /tmp/fork.pat /tmp/fork.stop /tmp/fork.role; : > /tmp/fork.werr
+    p=$(pingok)
+    put 1 "uno-fork wrote $seed $want $p"
+    say "INFO wrote 8 MiB of seed $seed at 1 MiB, sha256 $want; ping $svm $p"
+    echo 0 > /tmp/fork.rec
+    # the disk: one record after the other, a pause of a second after every 10 (at most 8192: blocks 4096..12287)
+    ( i=0
+      while [ $i -lt 8192 ] && [ ! -e /tmp/fork.stop ]; do
+        r=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+        printf 'uno-fork rec %06d %s\n' $i "$r" | dd of=/dev/vda bs=4096 seek=$((4096 + i)) count=1 conv=sync oflag=direct \
+          2>/dev/null || echo "record $i" >> /tmp/fork.werr
+        i=$((i + 1))
+        echo $i > /tmp/fork.rec
+        [ $((i % 10)) = 0 ] && sleep 1
+      done
+      : > /tmp/fork.wdone ) &
+    # the network: HTTP fetches with a hash check, and a ping once a second
+    ( k=0 ok=0 bad=0 ref=
+      while [ ! -e /tmp/fork.stop ]; do
+        k=$((k + 1))
+        role=$(cat /tmp/fork.role 2>/dev/null || echo src)
+        s=none
+        if wget -q -T 5 -O /tmp/fork.body "http://$svm:8081/body" 2>/dev/null; then
+          s=$(sha256sum < /tmp/fork.body | cut -d' ' -f1)
+          [ -n "$ref" ] || ref=$s
+          if [ "$s" = "$ref" ]; then ok=$((ok + 1)); r=ok; else bad=$((bad + 1)); r=bad; fi
+        else
+          r=err
+        fi
+        rm -f /tmp/fork.body
+        wget -q -T 5 -O /dev/null "http://$svm:8081/report/fork-$role-$k-$r-$s" 2>/dev/null
+        echo "$ok $bad" > /tmp/fork.fetch
+      done ) &
+    ping "$svm" > /tmp/fork.ping 2>&1 &
+    pp=$!
+    last=$(dmesg | grep -c "crng reseeded due to virtual machine fork")
+    done=
+    while :; do
+      sleep 1
+      f=$(dmesg | grep -c "crng reseeded due to virtual machine fork")
+      if [ "$f" -gt "$last" ]; then
+        last=$f
+        rec=$(cat /tmp/fork.rec)
+        echo child > /tmp/fork.role
+        old=$mac0
+        say "INFO a new VM generation ID ($f VM forks in the kernel log): this VM is a fork's child; $rec records written"
+        # 1. the agent: FORK's MAC and IPv4 on eth0, set by /root/uno-agent at its VMM's request (UXI2)
+        n=0
+        while [ "$(cat /sys/class/net/eth0/address)" = "$old" ] || [ "$(ip4)" = "$net" ] || [ -z "$(ip4)" ]; do
+          [ $n -ge 30 ] && break
+          sleep 1; n=$((n + 1))
+        done
+        nmac=$(cat /sys/class/net/eth0/address)
+        nip=$(ip4)
+        [ "$nip" = "$net" ] && nip=
+        say "INFO the agent: eth0 $old $net -> $nmac ${nip:-none} after ${n} s"
+        # the route to the MMDS through the service VM (the agent puts the routes back; once more, harmless)
+        ip route replace 169.254.169.254 via "$svm" dev eth0 2>/dev/null
+        # 2. the source's MAC is cut off: one MMDS request on it, then the new one again
+        a=none
+        if [ "$nmac" != "$old" ]; then
+          ip link set dev eth0 address "$old"
+          ip neigh flush dev eth0 2>/dev/null
+          mmds_mac > /dev/null 2>&1 && a=answered
+          ip link set dev eth0 address "$nmac"
+          ip neigh flush dev eth0 2>/dev/null
+          [ -n "$nip" ] && arping -U -c 2 -I eth0 -s "$nip" "$nip" > /dev/null 2>&1
+        else
+          mmds_mac > /dev/null 2>&1 && a=answered
+        fi
+        say "INFO MMDS with the source's MAC ($old): $a"
+        # 3. the network with the new addresses, and its MMDS
+        p=$(pingok)
+        mm=none
+        for k in 1 2 3; do
+          t=$(curl -sf -m 5 -X PUT -H 'X-metadata-token-ttl-seconds: 600' $m/latest/api/token) &&
+            mm=$(curl -sf -m 5 -H "X-metadata-token: $t" $m/uno/identity/mac) && [ -n "$mm" ] && break
+          mm=none
+          sleep 1
+        done
+        now=$(cat /sys/class/net/eth0/address)
+        put 3 "uno-fork child $rec mmds-old $a ping $p mmds $mm mac $now ip ${nip:-none}"
+        say "INFO child: MAC $old -> $now, IPv4 $net -> ${nip:-none}; ping $svm $p; its MMDS says MAC $mm"
+      fi
+      if [ -z "$done" ] && [ "$(blk 4)" = "uno-fork stop" ]; then
+        done=1
+        : > /tmp/fork.stop
+        kill -INT $pp 2>/dev/null
+        n=0
+        while [ ! -e /tmp/fork.wdone ] && [ $n -lt 20 ]; do sleep 1; n=$((n + 1)); done
+        sleep 1
+        role=$(cat /tmp/fork.role 2>/dev/null || echo src)
+        got=$(dd if=/dev/vda bs=65536 skip=16 count=128 iflag=direct 2>/dev/null | sha256sum | cut -d' ' -f1)
+        tx=$(sed -n 's/^\([0-9]*\) packets transmitted.*/\1/p' /tmp/fork.ping)
+        rx=$(sed -n 's/.* \([0-9]*\) packets received.*/\1/p' /tmp/fork.ping)
+        put 5 "uno-fork done $role rec $(cat /tmp/fork.rec) sha $got ping ${tx:-0} ${rx:-0} fetch $(cat /tmp/fork.fetch 2>/dev/null || echo 0 0) werr $(wc -l < /tmp/fork.werr)"
+        say "INFO done ($role): $(cat /tmp/fork.rec) records, sha256 $got, ping ${tx:-0}/${rx:-0}, fetches $(cat /tmp/fork.fetch 2>/dev/null)"
+      fi
+    done
+  ) &
+  ;;
+"uno-mmds "*)
+  # gap 2.4 (b1/cmd/uno-engine-check mmds.go): the VM's MMDS through its gateway, as on the fleet (the service VM
+  # is A.B.C.1; uno-ring-net hands the frames for 169.254.169.254 to this VM's own MMDS): a V2 token, the key with
+  # it, the status without it, the status of a key only the first VM has; the line goes into block 1
+  (
+    set -- $task
+    id=$2
+    svm=${net%.*}.1
+    m=http://169.254.169.254
+    ip link set eth0 up && ip addr add "$net/24" dev eth0 && ip route add default via "$svm"
+    t= r= k=0
+    while [ $k -lt 120 ]; do
+      k=$((k + 1))
+      t=$(curl -sf -m 5 -X PUT -H 'X-metadata-token-ttl-seconds: 600' $m/latest/api/token) &&
+        r=$(curl -sf -m 5 -H "X-metadata-token: $t" $m/uno/probe) && [ -n "$r" ] && break
+      r=
+      sleep 2
+    done
+    c=$(curl -s -o /dev/null -w '%{http_code}' -m 5 $m/uno/probe)
+    o=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "X-metadata-token: $t" $m/uno/only-a)
+    echo "<2>UNO_MMDS|INFO vm $id: $k tries, token ${#t} bytes, /uno/probe ${r:-none}; without a token $c; /uno/only-a $o" > /dev/kmsg
+    printf 'uno-mmds got %s %s %s %s %s\n' "$id" "${r:-none}" "$c" "$o" "$k" | dd of=/dev/vda bs=4096 seek=1 conv=sync 2>/dev/null
+    sync
+  ) &
+  ;;
+"uno-net idle"*)
+  # R4: the disk of the network test VM (svm/guest/unoctl.c net): not touched, the network block above runs
+  ;;
+"uno-r3 rw "*|"uno-r3 ro "*|"uno-r3 par "*)
+  (
+    set -- $task
+    mode=$2 seed=$3
+    if [ "$mode" = par ]; then
+      yes "uno-r3 cycle $seed of the ring disk" | head -c 8388608 > /tmp/r3.pat
+      want=$(sha256sum < /tmp/r3.pat | cut -d' ' -f1)
+      yes "uno-r3 reference $seed of the ring disk" | head -c 2097152 > /tmp/r3.ref
+      dd if=/tmp/r3.ref of=/dev/vda bs=65536 seek=160 2>/dev/null
+      sync
+      ms() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
+      rm -f /tmp/r3.bad.*
+      t0=$(ms)
+      for k in 0 1 2 3 4 5 6 7; do
+        ( for p in 1 2 3 4; do
+            dd if=/tmp/r3.pat of=/dev/vda bs=16384 skip=$((k * 64)) seek=$((64 + k * 64)) count=64 oflag=direct \
+              2>/dev/null || { echo "write $k pass $p" > /tmp/r3.bad.w$k; break; }
+          done ) &
+      done
+      for k in 0 1 2 3; do
+        ( ref=$(dd if=/tmp/r3.ref bs=16384 skip=$((k * 32)) count=32 2>/dev/null | sha256sum | cut -d' ' -f1)
+          for p in 1 2 3 4 5 6; do
+            g=$(dd if=/dev/vda bs=16384 skip=$((640 + k * 32)) count=32 iflag=direct 2>/dev/null | sha256sum | cut -d' ' -f1)
+            [ "$g" = "$ref" ] || { echo "read $k pass $p: $g" > /tmp/r3.bad.r$k; break; }
+          done ) &
+      done
+      wait
+      t1=$(ms)
+      rm -f /tmp/r3.pat /tmp/r3.ref
+      echo 3 > /proc/sys/vm/drop_caches
+      got=$(dd if=/dev/vda bs=65536 skip=16 count=128 iflag=direct 2>/dev/null | sha256sum | cut -d' ' -f1)
+      t2=$(ms)
+      bad=$(cat /tmp/r3.bad.* 2>/dev/null | tr '\n' ' ')
+      if [ "$got" = "$want" ] && [ -z "$bad" ]; then r=PASS; else r=FAIL; fi
+      printf 'uno-r3 done %s %s %s %s %s\n' "$seed" "$r" "$got" $((t1 - t0)) $((t2 - t1)) | dd of=/dev/vda bs=4096 seek=1 conv=sync 2>/dev/null
+      sync
+      [ $r = PASS ] || echo "<2>UNO_DISK|INFO: par cycle $seed: sha256 written $want, read back $got; $bad" > /dev/kmsg
+    elif [ "$mode" = rw ]; then
+      yes "uno-r3 cycle $seed of the ring disk" | head -c 8388608 > /tmp/r3.pat
+      want=$(sha256sum < /tmp/r3.pat | cut -d' ' -f1)
+      ms() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
+      t0=$(ms)
+      for k in 0 1 2 3; do
+        dd if=/tmp/r3.pat of=/dev/vda bs=65536 skip=$((k * 32)) seek=$((16 + k * 32)) count=32 2>/dev/null
+        sync
+      done
+      t1=$(ms)
+      rm -f /tmp/r3.pat
+      echo 3 > /proc/sys/vm/drop_caches
+      got=$(dd if=/dev/vda bs=65536 skip=16 count=128 2>/dev/null | sha256sum | cut -d' ' -f1)
+      t2=$(ms)
+      if [ "$got" = "$want" ]; then r=PASS; else r=FAIL; fi
+      # the verdict, and how long the writes (with their syncs) and the read took, in ms
+      printf 'uno-r3 done %s %s %s %s %s\n' "$seed" "$r" "$got" $((t1 - t0)) $((t2 - t1)) | dd of=/dev/vda bs=4096 seek=1 conv=sync 2>/dev/null
+      sync
+      [ $r = PASS ] || echo "<2>UNO_DISK|INFO: cycle $seed: sha256 written $want, read back $got" > /dev/kmsg
+    else
+      ro=$(cat /sys/block/vda/ro)
+      if dd if=/dev/zero of=/dev/vda bs=4096 seek=300 count=1 conv=fsync 2>/dev/null; then w=1; else w=0; fi
+      if [ "$ro" = 1 ] && [ $w = 0 ]; then r=PASS; else r=FAIL; fi
+      echo "<2>UNO_DISK|TEST a read-only disk: the guest sees it read-only (ro=$ro) and its write fails (wrote=$w): $r" > /dev/kmsg
+    fi
+    poweroff -f
+  ) &
+  ;;
+*)
+if [ -b /dev/vda ]; then
+  (
+    pat() { yes "uno-vmm R2 disk ring window, block test" | head -c 8388608; }
+    want=$(pat | sha256sum | cut -d' ' -f1)
+    pat | dd of=/dev/vda bs=65536 2>/dev/null; sync
+    echo 3 > /proc/sys/vm/drop_caches
+    got=$(dd if=/dev/vda bs=65536 count=128 2>/dev/null | sha256sum | cut -d' ' -f1)
+    if [ "$got" = "$want" ]; then r=PASS; else r=FAIL; fi
+    echo "<2>UNO_DISK|TEST the guest wrote 8 MiB to its disk (/dev/vda, $(cat /sys/block/vda/size) sectors) and read them back, sha256 equal: $r" > /dev/kmsg
+    [ $r = PASS ] || echo "<2>UNO_DISK|INFO: sha256 written $want, read back $got" > /dev/kmsg
+    sync
+    poweroff -f
+  ) &
+fi
+;;
+esac

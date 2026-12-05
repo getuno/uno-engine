@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 6 Oct 2026 20:25:30 -0300
+Subject: [PATCH] VT-d: read Caching Mode of each IOMMU in the boot check
+
+Local fix on top of seL4 PR #1729 (head 1753f6f): the check read
+CAP_REG of an undeclared 'drhu_id', which does not compile with
+KernelIOMMU=ON (Microkit's x86_64 default). Use the loop index so
+every DRHU is checked.
+---
+ src/plat/pc99/machine/intel-vtd.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/plat/pc99/machine/intel-vtd.c b/src/plat/pc99/machine/intel-vtd.c
+index dc2248c..17fbd21 100644
+--- a/src/plat/pc99/machine/intel-vtd.c
++++ b/src/plat/pc99/machine/intel-vtd.c
+@@ -529,7 +529,7 @@ BOOT_CODE bool_t vtd_init(cpu_id_t  cpu_id, acpi_rmrr_list_t *rmrr_list)
+         * Caching Mode can only be set when hardware is being emulated.
+         * By default QEMU doesn't set Caching Mode so we disallow it altogether.
+         */
+-        uint64_t caching_mode = (vtd_read64(drhu_id, CAP_REG) >> CM) & CM_MASK;
++        uint64_t caching_mode = (vtd_read64(i, CAP_REG) >> CM) & CM_MASK;
+         if (caching_mode == 1) {
+             printf("IOMMU 0x%x: A Caching Mode of 1 is unsupported\n", i);
+             return false;

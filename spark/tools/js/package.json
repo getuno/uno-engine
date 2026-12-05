@@ -1,0 +1,13 @@
+{
+  "name": "spark-js-toolchain",
+  "private": true,
+  "description": "Build-time JS toolchain for Spark components (docs/COMPONENTS.md). Installed with --ignore-scripts; node_modules is gitignored.",
+  "type": "module",
+  "dependencies": {
+    "@bytecodealliance/componentize-js": "0.23.0",
+    "esbuild": "0.28.2"
+  },
+  "overrides": {
+    "@bytecodealliance/jco": "1.15.1"
+  }
+}

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 29 Oct 2026 14:30:00 +0000
+Subject: [PATCH] virtio-console: a host notification before the TX queue is
+ ready is not an error (uno-vmm D1)
+
+The client VMMs call virtio_console_queue_notify() for the serial virtualiser's notifications as well as for
+the guest's kicks. After a guest reboot (`reboot -f`, D1/U1 stands on QEMU TCG, dev machine) the driver resets the
+device and sets the queues up again; a serial notification in that window reached handle_tx with queue_sel =
+TX and ready = 0 and the VMM printed "CLIENT_VMM|ERROR (virtio_console_handle_tx): virtio console TX vq not
+ready!" 1-9 times per reboot (2 runs of 6, docs/LIF_DESIGN.md measurements; scripts/lif/measure_a.py had to
+tolerate the line, and the stands' FATAL patterns match CLIENT_VMM|ERROR). The RX side already treats this
+case as normal; the TX side now does too: a debug line, nothing to transmit, the guest kicks once ready.
+---
+ src/virtio/console.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/virtio/console.c b/src/virtio/console.c
+index 0000000..0000000 100644
+--- a/src/virtio/console.c
++++ b/src/virtio/console.c
+@@ -135,7 +135,12 @@ static bool virtio_console_handle_tx(struct virtio_device *dev)
+ 
+     struct virtio_queue_handler *vq = &dev->vqs[TX_QUEUE];
+     if (!vq->ready) {
+-        LOG_VMM_ERR("virtio console TX vq not ready!\n");
++        /*
++         * As with RX: the serial virtualiser's notification can arrive while the guest is (re)probing the
++         * device — after a guest reboot the driver resets it and brings the queues up again (queue_sel = TX,
++         * ready still 0). Nothing to transmit yet; the guest kicks once the queue is ready. Not an error.
++         */
++        LOG_CONSOLE("TX vq not ready yet, nothing to transmit\n");
+         return true;
+     }
+ 

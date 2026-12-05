@@ -1,0 +1,49 @@
+From 5d1c1bb66a4ee725205232c41b5c239aa3f28ea1 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 07:30:00 +0000
+Subject: [PATCH] x86/SVM: the guest's WBINVD always exits to the VCPU owner
+
+The mandatory intercepts of the SVM backend had INVD but not WBINVD. A
+guest's WBINVD (and WBNOINVD, listed by the APM under the same intercept)
+ran on the real CPU: it writes back and invalidates every cache of the
+core, including the last-level cache the other cores share, and waits for
+that. Linux does it while it programs the MTRRs; a hostile guest can do it
+in a loop: a timing channel to the other cores and a slowdown for every
+neighbour on the shared cache. The VMX backend has the same fix
+(kernel-patches/vtx/0008).
+
+Now the WBINVD intercept is among the ones the VMM cannot turn off: a
+WriteVMCB of the second intercept word answers it set, and the instruction
+exits to the VCPU owner (EXITCODE 0x89). libvmm completes it as a no-op
+(v5/patches/libvmm/0006): no device does non-coherent DMA into guest memory.
+
+Checked in tests/svm (QEMU TCG): the guest's WBINVD exits with 0x89 and the
+intercept stays on when the VMM clears it; without this patch the guest's
+WBINVD does not exit (scripts/svm/mutants.sh). Whether the real instruction
+is kept from the host's caches can only be measured on hardware.
+---
+ src/arch/x86/object/svm.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/arch/x86/object/svm.c b/src/arch/x86/object/svm.c
+index 4bc103d..bcc5ecf 100644
+--- a/src/arch/x86/object/svm.c
++++ b/src/arch/x86/object/svm.c
+@@ -68,9 +68,13 @@
+                           SEL4_SVM_INTERCEPT_RDPMC | SEL4_SVM_INTERCEPT_INVD | SEL4_SVM_INTERCEPT_INVLPGA | \
+                           SEL4_SVM_INTERCEPT_IOIO_PROT | SEL4_SVM_INTERCEPT_MSR_PROT | \
+                           SEL4_SVM_INTERCEPT_SHUTDOWN)
++/* uno-vmm: WBINVD too (and WBNOINVD, which the APM lists under the same intercept): it writes back
++ * and invalidates every cache of the core, including the last-level cache shared with the other
++ * cores - a timing channel and a slowdown for every neighbour if a guest runs it in a loop. The
++ * VMM emulates it (a no-op without non-coherent DMA into guest memory). INVD is forced above. */
+ #define SVM_FORCED_MISC2 (SEL4_SVM_INTERCEPT_VMRUN | SEL4_SVM_INTERCEPT_VMLOAD | SEL4_SVM_INTERCEPT_VMSAVE | \
+                           SEL4_SVM_INTERCEPT_STGI | SEL4_SVM_INTERCEPT_CLGI | SEL4_SVM_INTERCEPT_SKINIT | \
+-                          SEL4_SVM_INTERCEPT_XSETBV)
++                          SEL4_SVM_INTERCEPT_XSETBV | SEL4_SVM_INTERCEPT_WBINVD)
+ /* INVLPGB (all and illegal forms) and TLBSYNC: a guest must not broadcast TLB shootdowns */
+ #define SVM_FORCED_MISC3 (BIT(0) | BIT(1) | BIT(4))
+ /* DR0..DR3 are not switched by VMRUN/#VMEXIT: guest accesses must trap */
+-- 
+2.43.0
+

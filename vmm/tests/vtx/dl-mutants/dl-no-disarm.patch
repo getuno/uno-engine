@@ -1,0 +1,15 @@
+Mutant of kernel-patches/vtx/0013 (scripts/vtx/dl-mutants.sh): dl-no-disarm
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7c95727..f203698 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1904,7 +1904,7 @@ void restoreVMCS(void)
+         asm volatile("movq %0, %%cr2" :: "r"(expected_vmcs->guest_cr2) : "memory");
+     }
+ #ifdef CONFIG_X86_VTX_DEADLINE
+-    if (expected_vmcs->deadline_on || expected_vmcs->deadline_armed) {
++    if (expected_vmcs->deadline_on) { /* MUTANT: the timer stays on when deadlines stop */
+         vtx_deadline_arm(expected_vmcs);
+     }
+ #endif

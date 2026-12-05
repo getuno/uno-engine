@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fuzzing of the edge PD core: what the node takes from the internet and from cells.
+# `cargo +nightly fuzz run <target>` here (docs/EDGE_FUZZ.md).
+[package]
+name = "spark-edge-core-fuzz"
+license = "GPL-3.0-or-later"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+spark-edge-core = { path = ".." }
+spark-bmsg = { path = "../../../crates/spark-bmsg" }
+spark-proto = { path = "../../../crates/spark-proto" }
+serde_json = "1"
+spark-tls-spike = { path = "../../../spike/tls-nostd" }
+rustls = { version = "=0.23.45", default-features = false }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno", "std"] }
+
+# smoltcp with a receive buffer that can grow while connected (edge/smoltcp/Cargo.toml)
+[patch.crates-io]
+smoltcp = { path = "../../smoltcp" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "http_head"
+path = "fuzz_targets/http_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cell_answer"
+path = "fuzz_targets/cell_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_plain"
+path = "fuzz_targets/edge_plain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_tls"
+path = "fuzz_targets/edge_tls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_packets"
+path = "fuzz_targets/edge_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_chunked"
+path = "fuzz_targets/open_chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_open"
+path = "fuzz_targets/edge_open.rs"
+test = false
+doc = false
+bench = false

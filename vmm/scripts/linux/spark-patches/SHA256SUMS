@@ -1,0 +1,13 @@
+0898f80352c604dda5782b07733d1885857dafcf7794551ae73129e92fb3adaf  microkit-2.3.1-cells.patch
+9aa1d344cf28c6b52dd3439ccbf86384bcb1230a426dbea2b6a8afaf253c5324  microkit-2.3.1-x86-execute-never.patch
+e2a4c44f68327fe3c2203ec68a0609db90d759cc8b273026cfe675366f4361f9  rust-sel4-capdl-control-caps.patch
+02e007b5d77ad3996cdae63b0434309ac9d4012364e0fd1eb1be1564af0e5026  rust-sel4-x86-execute-never.patch
+51c0eddbca0de33500434ac782b211bb0dfc04c58dfef9a15f97459fccdd57ff  sel4-0001-pr1729-vtd-invalidate-iommu-caches.patch
+524c00337d88fe07a01e0040a865bddf4f7a509537da0349db144863d9e337c2  sel4-0002-pr1729-vtd-register-field-name.patch
+71be1395982dbbba0dfadc2bcbd571fe5de12bc1dcc83b8f55a702e5282fa56c  sel4-0003-vtd-caching-mode-check-fix.patch
+457138d11de06b4f8b2c8f1e9ddf61083dddab2405a80e5718334b9d4c99d3c7  sel4-0004-x86_64-execute-never.patch
+cd1652f89b2172ee5d6ff94df24dc9884c561893e7e45a4697d2d60c84438144  sel4-0005-x86-mcs-apic-timer-ratio.patch
+df9e7419b77843aa29b2ab7be3b85416e14675babbb22e1c3e733fd945c961c9  sel4-0006-mcs-fastpath-dequeue.patch
+d60e3249216b8fa209d2b49a384f320f66d4da13a513f5077c120576ee14fc16  sel4-0007-x86-fastpath-asid-check.patch
+32d0c1d1a8045a0d3f0eafec460362556be9290ffaa1454337c13620e3e97901  sel4-0008-x86-iopt-unmap-final-cap.patch
+cfe65fe35bdc8fba873234f7245ca25c8f807f3cfbf5669faeca2f2d831e4f0c  sel4-0009-x86-ioapic-ioredtbl-state.patch

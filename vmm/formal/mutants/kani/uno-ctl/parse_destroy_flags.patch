@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..1013caf 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -891,7 +891,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+         }
+         Opcode::Create => parse_create(flags, hdr, r),
+         Opcode::Destroy => {
+-            no_flags(flags)?;
+             vm_target(hdr)?;
+             Ok(Command::Destroy)
+         }

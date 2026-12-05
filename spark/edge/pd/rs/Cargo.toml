@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-edge-pd"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark edge PD (docs/EDGE_SEL4.md): spark-edge-core on netlog's packet rings in a seL4 Microkit PD, x86_64."
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+spark-bmsg = { path = "../../../crates/spark-bmsg" }
+spark-edge-core = { path = "../../core" }
+spark-tls-spike = { path = "../../../spike/tls-nostd" }
+# the node's time page: the manager's clock, read-only here
+uno-clock = { path = "../../../crates/uno-clock" }
+dlmalloc = { version = "0.2.14", default-features = false }
+
+# LTO and one codegen unit: also what keeps rustc 1.99 from crashing (SIGILL) on the AVX2 paths of
+# poly1305 / curve25519-dalek for x86_64-unknown-none
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+# smoltcp with a receive buffer that can grow while connected (edge/smoltcp/Cargo.toml)
+[patch.crates-io]
+smoltcp = { path = "../../smoltcp" }
+
+[workspace]

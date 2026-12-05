@@ -1,0 +1,7 @@
+[
+  {"op": "insert", "args": {"table": "members", "id": "alice", "row": {"name": "Alice", "role": "manager", "projects": ["P1", "P2"]}}, "id": "seed-members-alice"},
+  {"op": "insert", "args": {"table": "members", "id": "bob", "row": {"name": "Bob", "role": "member", "projects": ["P1"]}}, "id": "seed-members-bob"},
+  {"op": "insert", "args": {"table": "tasks", "id": "T-1", "row": {"title": "Fix login", "project": "P1", "assignee": "bob", "status": "todo"}}, "id": "seed-tasks-T-1"},
+  {"op": "insert", "args": {"table": "tasks", "id": "T-2", "row": {"title": "Write release notes", "project": "P1", "assignee": "alice", "status": "doing"}}, "id": "seed-tasks-T-2"},
+  {"op": "insert", "args": {"table": "tasks", "id": "T-3", "row": {"title": "Plan Q4 budget", "project": "P2", "assignee": "alice", "status": "todo"}}, "id": "seed-tasks-T-3"}
+]

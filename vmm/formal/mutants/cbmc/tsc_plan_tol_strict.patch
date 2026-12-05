@@ -1,0 +1,13 @@
+diff --git a/s1/tsc_plan.h b/s1/tsc_plan.h
+index 3f8e718..2cdf0e5 100644
+--- a/s1/tsc_plan.h
++++ b/s1/tsc_plan.h
+@@ -101,7 +101,7 @@ static inline enum s1_tsc_verdict s1_tsc_decide(uint64_t host_hz, uint64_t guest
+         return S1_TSC_BAD;
+     }
+     *ppm = s1_tsc_ppm(host_hz, guest_hz);
+-    if (s1_tsc_abs_ppm(*ppm) <= tol_ppm) {
++    if (s1_tsc_abs_ppm(*ppm) < tol_ppm) {
+         return S1_TSC_SAME;
+     }
+     uint64_t q = s1_tsc_ratio_of(host_hz, guest_hz, frac);

@@ -1,0 +1,14 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..d5839eb 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1613,7 +1613,8 @@ impl Response {
+         w.u16(self.status.wire()); //                        12
+         w.u16(self.opcode); //                               14
+         w.u32(self.detail); //                               16
+-        w.u16(self.events_pending); //                       20
++        w.u8(self.events_pending as u8); //                  20
++        w.skip(1);
+         w.u16(if self.more { RSP_F_MORE } else { 0 }); //    22
+         w.u64(self.incarnation); //                          24
+         match &self.body {

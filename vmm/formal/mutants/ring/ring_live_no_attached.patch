@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..ce3cf74 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -304,7 +304,7 @@ pub fn ring_owner(raw: &[u8; HDR_SIZE], kind: u32, window: u32, before: u32, aft
+ /// now (after the copies it is about to act on) is that generation. Never for a window with no VM
+ /// (board 0), never after the window was given again (a new generation).
+ pub fn ring_live(attached: u32, board: u32) -> bool {
+-    attached != 0 && board == attached
++    board == attached
+ }
+ 
+ /// `blk_storage_info_t` of a disk of `blocks` blocks, `ready` still 0 (the backend writes these

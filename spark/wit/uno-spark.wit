@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: 2026 Uno
+// SPDX-License-Identifier: MIT
+/// Uno Spark platform APIs for components (docs/COMPONENTS.md). Every function maps 1:1 onto a
+/// host call of ABI `spark` v1 (docs/S1_DESIGN.md §5): the gateway checks bindings, tariff
+/// limits and identity exactly as for core modules. Waiting inside these calls is I/O, not CPU.
+///
+/// Structured payloads the gateway produces (KV listings, database rows, AI answers) stay JSON
+/// strings: the cell runtime passes them through and never parses them.
+package uno:spark@0.1.0;
+
+interface types {
+  /// Error codes of ABI `spark` v1, same meaning.
+  enum error {
+    not-found,
+    bad-arg,
+    denied,
+    /// Quota or per-call limit of the tariff.
+    limit,
+    too-large,
+    timeout,
+    /// The service is down; retrying may help.
+    unavailable,
+    /// KV version mismatch (`if-version`).
+    conflict,
+    internal,
+  }
+}
+
+/// KV namespaces bound to the Spark (`kv = [...]` in spark.toml).
+interface kv {
+  use types.{error};
+
+  record put-options {
+    /// Seconds, at least 60.
+    ttl: option<u64>,
+    /// Compare-and-swap: write only if the stored version is this one.
+    if-version: option<u64>,
+  }
+
+  record list-options {
+    prefix: option<string>,
+    cursor: option<string>,
+    limit: option<u32>,
+  }
+
+  /// `none` if the key does not exist.
+  get: func(ns: string, key: string) -> result<option<list<u8>>, error>;
+  /// Returns the new version of the key.
+  put: func(ns: string, key: string, value: list<u8>, options: put-options) -> result<u64, error>;
+  delete: func(ns: string, key: string) -> result<_, error>;
+  /// JSON `{"keys": [{"key", "version", "expires_at"}], "cursor"}`.
+  %list: func(ns: string, options: list-options) -> result<string, error>;
+  /// Atomic counter; returns the new value.
+  incr: func(ns: string, key: string, delta: s64) -> result<s64, error>;
+}
+
+/// The account's Cloud storage, prefix `sparks/<name>/`.
+interface storage {
+  use types.{error};
+
+  /// `none` if the object does not exist.
+  get: func(path: string) -> result<option<list<u8>>, error>;
+  put: func(path: string, data: list<u8>, content-type: string) -> result<_, error>;
+  delete: func(path: string) -> result<_, error>;
+  /// JSON `{"objects": [{"path", "size"}]}`.
+  %list: func(prefix: string, limit: option<u32>) -> result<string, error>;
+  /// Presigned URL so large bodies bypass the Spark. `method`: "GET" or "PUT".
+  signed-url: func(path: string, method: string, ttl-seconds: option<u64>) -> result<string, error>;
+}
+
+/// Postgres over HTTP (paid plans).
+interface db {
+  use types.{error};
+
+  /// `params-json`: JSON array. Returns JSON `{"columns", "rows", "rowCount"}`.
+  query: func(db: string, sql: string, params-json: string) -> result<string, error>;
+  /// `statements-json`: JSON `[{"sql", "params"}]`, one transaction. Returns a JSON array.
+  batch: func(db: string, statements-json: string) -> result<string, error>;
+}
+
+/// Uno AI through the model gateway, with the Spark's own spending limit.
+interface ai {
+  use types.{error};
+
+  /// OpenAI chat-completions subset, request and response as JSON.
+  chat: func(request-json: string) -> result<string, error>;
+}
+
+/// Spaces of Uno Foundation (strategy/foundation/M1_SPEC.md §16 item 4): data that guards itself.
+/// Calls go to the Guardian with the function's rights: the ticket of the user whose request
+/// started the call ∩ the function's ceiling (`ticket` line of its manifest), or, with no user's
+/// ticket (schedules, webhooks), a service ticket `fn:<account>:<app>` with the ceiling's grants
+/// for this one call. The space's policy decides inside. The gateway counts `query`/`head` as KV
+/// reads and `op` as a KV write against the tariff.
+///
+/// Requests and answers are the JSON of the Guardian's HTTP API (`POST /v1/spaces/{space}/query`,
+/// `/op`, `GET /head`). A refusal by the Guardian (ticket, policy, invariant, a check of an op) is
+/// an answer, not an `error`: JSON `{"error": "<code>", "message", "status"}` (the SDKs raise it).
+/// `error` is for the call itself: `denied` (no ceiling for spaces), `limit`, `unavailable`.
+interface space {
+  use types.{error};
+
+  /// `request-json`: `{"table", "where"?, "order"?, "limit"?}`. Returns `{"rows", "pos"}`.
+  query: func(space: string, request-json: string) -> result<string, error>;
+  /// `request-json`: `{"op", "args", "id", "if"?}` (`id`: your retry id). Returns `{"ok", "pos", "hash"}`.
+  op: func(space: string, request-json: string) -> result<string, error>;
+  /// Returns `{"pos", "hash"}`: poll it to see changes.
+  head: func(space: string) -> result<string, error>;
+}
+
+/// Public variables and secrets. A secret reads as a placeholder that the gateway replaces with
+/// the value only in outgoing HTTP to the hosts allowed for it (`--readable` secrets: the value).
+interface env {
+  use types.{error};
+
+  /// `none` if the name is neither a variable nor a secret of this Spark.
+  get: func(name: string) -> result<option<string>, error>;
+}
+
+/// Using a secret without seeing it.
+interface secrets {
+  use types.{error};
+
+  /// Constant-time comparison with the secret's value (webhook tokens).
+  equals: func(name: string, data: list<u8>) -> result<bool, error>;
+  /// `algorithm`: "sha256". Signatures like Stripe's or Telegram's.
+  hmac: func(name: string, algorithm: string, data: list<u8>) -> result<list<u8>, error>;
+}
+
+/// The Spark's log (`uno spark logs`). stdout and stderr land there too, as info and error.
+interface log {
+  enum level { debug, info, warn, error }
+
+  write: func(level: level, message: string);
+}
+
+/// What a Spark component may import and must export: an HTTP handler (`wasi:http/proxy`) plus
+/// the Uno APIs. JS (componentize-js) and Python (componentize-py) build against this world.
+world spark {
+  include wasi:http/proxy@0.2.10;
+
+  import kv;
+  import storage;
+  import db;
+  import ai;
+  import space;
+  import env;
+  import secrets;
+  import log;
+}
+
+/// Shared runtimes (docs/SHARED_RUNTIME.md): one engine artifact per language serves every app
+/// of a system; the app's code is in its deploy bundle. The host calls `load` right after the
+/// instance is created, before the request: the app's top level runs as start-up (the start
+/// allowance, not the tariff's CPU limit and not billed), once per instance.
+interface loader {
+  /// Load the app from the bundle. Traps if the app cannot be loaded (its error is in the log).
+  load: func();
+}
+
+/// Python shared runtime (`tools/py/build.py --runtime`): CPython reads the bundle itself.
+world spark-runtime {
+  include spark;
+
+  export loader;
+}
+
+/// JS shared runtime (`tools/js/build.mjs --runtime`): StarlingMonkey + SDK + `tools/js/runtime.js`,
+/// which reads `app.js` from the bundle through `wasi:filesystem`.
+world spark-shared {
+  include spark-runtime;
+
+  import wasi:filesystem/types@0.2.10;
+  import wasi:filesystem/preopens@0.2.10;
+}
+
+/// What the Spark runtime provides (host side, crates/spark-core/src/p2): `spark` plus the other
+/// WASI 0.2 interfaces the JS and Python toolchains link against. Files are the read-only deploy
+/// bundle; sockets and terminals exist only to refuse (no network but the gateway's HTTP).
+/// Guests built against 0.2.0–0.2.12 link: the linker matches WASI imports by semver.
+world host {
+  include wasi:http/proxy@0.2.12;
+
+  import wasi:cli/environment@0.2.12;
+  import wasi:cli/exit@0.2.12;
+  import wasi:cli/terminal-input@0.2.12;
+  import wasi:cli/terminal-output@0.2.12;
+  import wasi:cli/terminal-stdin@0.2.12;
+  import wasi:cli/terminal-stdout@0.2.12;
+  import wasi:cli/terminal-stderr@0.2.12;
+  import wasi:filesystem/types@0.2.12;
+  import wasi:filesystem/preopens@0.2.12;
+  import wasi:random/insecure@0.2.12;
+  import wasi:random/insecure-seed@0.2.12;
+  import wasi:sockets/network@0.2.12;
+  import wasi:sockets/instance-network@0.2.12;
+  import wasi:sockets/tcp@0.2.12;
+  import wasi:sockets/tcp-create-socket@0.2.12;
+  import wasi:sockets/udp@0.2.12;
+  import wasi:sockets/udp-create-socket@0.2.12;
+  import wasi:sockets/ip-name-lookup@0.2.12;
+
+  import kv;
+  import storage;
+  import db;
+  import ai;
+  import space;
+  import env;
+  import secrets;
+  import log;
+}

@@ -1,0 +1,115 @@
+diff --git a/crates/sel4-capdl-initializer/src/initialize.rs b/crates/sel4-capdl-initializer/src/initialize.rs
+--- a/crates/sel4-capdl-initializer/src/initialize.rs
++++ b/crates/sel4-capdl-initializer/src/initialize.rs
+@@ -577,6 +577,19 @@
+                 ArchivedFillEntryContent::Data(content_data) => {
+                     content_data.copy_out(dst);
+                 }
++                ArchivedFillEntryContent::BootInfo(content_bootinfo)
++                    if matches!(
++                        content_bootinfo.id,
++                        ArchivedFillEntryContentBootInfoId::X86IommuStatus
++                    ) =>
++                {
++                    let record = self.iommu_status_record();
++                    let offset: usize = content_bootinfo.offset.to_native().try_into().unwrap();
++                    let n = dst.len().min(record.len().saturating_sub(offset));
++                    if n > 0 {
++                        dst[..n].copy_from_slice(&record[offset..(offset + n)]);
++                    }
++                }
+                 ArchivedFillEntryContent::BootInfo(content_bootinfo) => {
+                     for extra in self.bootinfo.extra() {
+                         if extra.id == content_bootinfo.id.to_sel4() {
+@@ -601,6 +614,43 @@
+         Ok(())
+     }
+ 
++    // Uno Spark: the IOMMU status record, for memory regions with prefill_bootinfo="x86_iommu_status".
++    //   bytes 0..8   "SPKIOMMU"
++    //   bytes 8..12  the kernel's numIOPTLevels, little-endian: 0 = the kernel runs WITHOUT an IOMMU
++    //                (not built with one, disable_iommu, or it refused the machine's DMAR table)
++    //   bytes 12..16 how many IO address spaces the system description has
++    // A protection domain that reads levels > 0 runs only after init_iospaces() has mapped every one
++    // of those address spaces (any error there stops the initialiser before a thread is started).
++    fn iommu_status_record(&self) -> [u8; 16] {
++        let mut record = [0u8; 16];
++        record[..8].copy_from_slice(b"SPKIOMMU");
++        sel4::sel4_cfg_if! {
++            if #[sel4_cfg(all(ARCH_X86_64, IOMMU))] {
++                let levels = self.bootinfo.inner().numIOPTLevels as u32;
++                let spaces = self.filter_objects::<object::ArchivedIOSpace>().count() as u32;
++                record[8..12].copy_from_slice(&levels.to_le_bytes());
++                record[12..16].copy_from_slice(&spaces.to_le_bytes());
++            }
++        }
++        record
++    }
++
++    // Uno Spark: does any protection domain get the IOMMU status record?
++    #[sel4::sel4_cfg(all(ARCH_X86_64, IOMMU))]
++    fn spec_reads_iommu_status(&self) -> bool {
++        self.filter_objects::<object::ArchivedFrame<_>>()
++            .any(|(_, frame)| match &frame.init {
++                ArchivedFrameInit::Fill(fill) => fill.entries.iter().any(|entry| {
++                    matches!(
++                        &entry.content,
++                        ArchivedFillEntryContent::BootInfo(b)
++                            if matches!(b.id, ArchivedFillEntryContentBootInfoId::X86IommuStatus)
++                    )
++                }),
++                _ => false,
++            })
++    }
++
+     fn init_vspaces(&mut self) -> Result<()> {
+         debug!("Initializing VSpaces");
+         for (obj_id, obj) in
+@@ -705,6 +755,22 @@
+         }
+ 
+         let num_iopt_levels = self.bootinfo.inner().numIOPTLevels as usize;
++        // Uno Spark: the kernel runs without an IOMMU (it drops it silently when the DMAR table
++        // has something it does not handle). Upstream stops here with the message about 39 bits.
++        // Devices then have no DMA isolation at all, so the system may start only if somebody in
++        // it is told so and can refuse to use them: a protection domain that maps the status
++        // record above. No IO address space exists in that case - nothing may be given addresses
++        // to do DMA with.
++        if num_iopt_levels == 0 {
++            if self.spec_reads_iommu_status() {
++                debug!("The kernel runs WITHOUT an IOMMU: no IO address space is set up; the status record says so");
++                return Ok(());
++            }
++            panic!(
++                "Error: the kernel runs without an IOMMU (no usable DMAR table, or disable_iommu) and \
++                 the system has IO address spaces: not starting devices without DMA isolation."
++            )
++        }
+         if num_iopt_levels < x86_io_address_space::CAPDL_NUM_IOPT_LEVELS {
+             panic!(
+                 "Error: we have assumed at least a 39 bit (3-level) address space would be supported."
+diff --git a/crates/sel4-capdl-initializer/types/src/frame_init.rs b/crates/sel4-capdl-initializer/types/src/frame_init.rs
+--- a/crates/sel4-capdl-initializer/types/src/frame_init.rs
++++ b/crates/sel4-capdl-initializer/types/src/frame_init.rs
+@@ -101,6 +101,9 @@
+     X86FrameBuffer,
+     X86TscFreq,
+     Fdt,
++    // Uno Spark: not a chunk of the kernel's extra boot info but a record the initialiser writes
++    // itself - whether the kernel runs with an IOMMU (see iommu_status_record in initialize.rs).
++    X86IommuStatus,
+ }
+ 
+ #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+diff --git a/crates/sel4-capdl-initializer/types/src/when_sel4.rs b/crates/sel4-capdl-initializer/types/src/when_sel4.rs
+--- a/crates/sel4-capdl-initializer/types/src/when_sel4.rs
++++ b/crates/sel4-capdl-initializer/types/src/when_sel4.rs
+@@ -138,6 +138,8 @@
+             Self::X86FrameBuffer => sel4::BootInfoExtraId::X86FrameBuffer,
+             Self::X86TscFreq => sel4::BootInfoExtraId::X86TscFreq,
+             Self::Fdt => sel4::BootInfoExtraId::Fdt,
++            // Never looked up among the kernel's chunks: the initialiser fills it before that.
++            Self::X86IommuStatus => sel4::BootInfoExtraId::Padding,
+         }
+     }
+ }

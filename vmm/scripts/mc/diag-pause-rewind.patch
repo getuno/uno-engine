@@ -1,0 +1,31 @@
+uno-vmm diagnostic for kernel-patches/svm/0016 (debug kernels only; KPATCH_EXTRA=$PWD/scripts/mc/diag-pause-rewind.patch):
+every suspend() of a thread inside VMEnter prints what the restarted VMEnter would have used without 0016
+(RIP and event from the VMEnter message registers) and what it uses now; 'stale' counts the pauses that would
+have rewound the guest. docs/PAUSE_REWIND_FIX.md.
+
+diff --git a/src/arch/x86/object/tcb.c b/src/arch/x86/object/tcb.c
+index 3a37244..4dc1b0c 100644
+--- a/src/arch/x86/object/tcb.c
++++ b/src/arch/x86/object/tcb.c
+@@ -38,8 +38,21 @@ void Arch_leaveVMAsyncTransfer(tcb_t *tcb)
+ void Arch_suspendVM(tcb_t *tcb)
+ {
+     word_t info = getRegister(tcb, msgInfoRegister);
++    /* DIAG (scripts/mc/diag-pause-rewind.patch): what the restarted VMEnter would have used without 0016 */
++    static word_t diag_n, diag_stale;
++    word_t rip0 = getRegister(tcb, msgRegisters[0] /* EIP_MR */);
++    word_t ev0 = getRegister(tcb, msgRegisters[2] /* INTERRUPT_INFO_MR = SVM_EVENTINJ_MR */);
+     vcpu_sysvmenter_reply_to_user(tcb);
+     setRegister(tcb, msgInfoRegister, info);
++    word_t rip1 = getRegister(tcb, msgRegisters[0] /* EIP_MR */);
++    word_t ev1 = getRegister(tcb, msgRegisters[2] /* INTERRUPT_INFO_MR = SVM_EVENTINJ_MR */);
++    diag_n++;
++    if (rip0 != rip1 || ev0 != ev1) {
++        diag_stale++;
++    }
++    printf("PAUSEDIAG suspend inside VMEnter %lu, stale %lu: RIP 0x%lx -> 0x%lx, event 0x%lx -> 0x%lx\n",
++           (unsigned long)diag_n, (unsigned long)diag_stale, (unsigned long)rip0, (unsigned long)rip1,
++           (unsigned long)ev0, (unsigned long)ev1);
+ }
+ 
+ static exception_t performSetEPTRoot(tcb_t *tcb, cap_t cap, cte_t *slot)

@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..2f13705 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -670,7 +670,7 @@ pub struct SnapHeader {
+ pub fn snap_header(slot: u32, vm_slot: u32, h: &SnapHeader) -> [u8; SNAP_HDR_LEN] {
+     let mut b = [0u8; SNAP_HDR_LEN];
+     b[..HDR_SIZE].copy_from_slice(&header(KIND_SNAPSHOT, vm_slot, slot, h.vm_id, h.incarnation));
+-    b[SNAP_HDR_HANDLE..SNAP_HDR_HANDLE + 8].copy_from_slice(&h.handle.to_le_bytes());
++    b[SNAP_HDR_HANDLE..SNAP_HDR_HANDLE + 8].copy_from_slice(&(h.handle ^ 1).to_le_bytes());
+     b[SNAP_HDR_CHUNKS..SNAP_HDR_CHUNKS + 4].copy_from_slice(&h.chunks.to_le_bytes());
+     b[SNAP_HDR_OP..SNAP_HDR_OP + 4].copy_from_slice(&h.op.to_le_bytes());
+     b[SNAP_HDR_GEN..SNAP_HDR_GEN + 4].copy_from_slice(&h.gen.to_le_bytes());

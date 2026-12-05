@@ -1,0 +1,13 @@
+[
+ {"name": "kernel has SVM", "expect": "svm: rev"},
+ {"name": "manager starts", "expect": "MGR\\|INFO: uno VM manager starting", "timeout": 60},
+ {"name": "virtio-mem VMM image built in", "expect": "MGR\\|RESULT inventory: [^\\n]*mem_vmm_image=[1-9]\\d*", "timeout": 900},
+ {"name": "manager serves uno-ctl", "expect": "MGR\\|INFO: serving uno-ctl on channel", "timeout": 900},
+ {"name": "HELLO: SET_MEM_MAX", "expect": "CTL\\|TEST b3: HELLO announces SET_MEM_MAX: PASS", "timeout": 60},
+ {"name": "VM created with the large boot RAM", "expect": "CTL\\|TEST b3 big: a VM with virtio-mem is created with the large boot RAM and starts: PASS", "timeout": 120},
+ {"name": "guest shell up", "expect": "UNO_GUEST shell is up: Linux [^\\n]*uno_b3=0", "timeout": 2400},
+ {"name": "guest sees all its boot RAM", "expect": "B3G\\[m0\\] BOOTRAM System RAM [^\\n]*: ok", "timeout": 600},
+ {"name": "up and down on the large guest", "expect": "CTL\\|TEST b3 big: SET_MEM_MAX on the guest booted with the large RAM: up to possible, back, half way, back, each over with MEM_DONE OK and the RAM held = the target: PASS", "timeout": 7200},
+ {"name": "nothing left", "expect": "CTL\\|TEST b3 big: the VM destroyed, the pool whole again: PASS", "timeout": 300},
+ {"name": "B3 result", "expect": "CTL\\|RESULT b3: PASS", "timeout": 60}
+]

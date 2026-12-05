@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..30829a0 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -696,7 +696,7 @@ pub fn snap_header_check(raw: &[u8; SNAP_HDR_LEN], slot: u32) -> Option<SnapHead
+         gen: u32_at(SNAP_HDR_GEN),
+     };
+     let op_ok = h.op == SNAP_OP_SAVE || h.op == SNAP_OP_RESTORE;
+-    (op_ok && (1..=SNAP_CHUNKS_MAX).contains(&h.chunks) && (1..=SNAP_GEN_MAX).contains(&h.gen)).then_some(h)
++    (op_ok && (1..=SNAP_CHUNKS_MAX + 1).contains(&h.chunks) && (1..=SNAP_GEN_MAX).contains(&h.gen)).then_some(h)
+ }
+ 
+ /// SAVE: how many bytes of the window go to the file, from a copy of the window's first

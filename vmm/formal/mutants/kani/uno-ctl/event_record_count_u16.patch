@@ -1,0 +1,14 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..c04c64b 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1711,7 +1711,8 @@ impl Response {
+                     w.u64(e.incarnation);
+                     w.u16(e.kind.wire());
+                     w.u16(e.code);
+-                    w.u32(e.count);
++                    w.u16(e.count as u16);
++                    w.skip(2);
+                     w.u64(e.arg);
+                 }
+             }

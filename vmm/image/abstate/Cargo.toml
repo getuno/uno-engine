@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-abstate"
+license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "uno-vmm A/B slot state (docs/AB_SLOTS.md): the 512-byte record on the uno-state partition, written by our EFI loader (attempts) and by the manager (healthy, staged update), and the pure decisions both make on it. no_std, no allocation, no dependencies."
+
+[dependencies]

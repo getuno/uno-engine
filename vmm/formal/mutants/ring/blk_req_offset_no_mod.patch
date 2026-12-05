@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..443f1c9 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -136,7 +136,7 @@ pub fn blk_next(head: u32, tail: u32) -> Option<u32> {
+ 
+ /// Byte offset of place `i` (`i < BLK_QUEUE_CAP`) of the request queue in the window.
+ pub fn blk_req_offset(i: u32) -> u64 {
+-    BLK_REQ_ENTRIES_OFF + u64::from(i % BLK_QUEUE_CAP) * BLK_REQ_SIZE as u64
++    BLK_REQ_ENTRIES_OFF + u64::from(i) * BLK_REQ_SIZE as u64
+ }
+ 
+ /// Byte offset of place `i` of the response queue in the window.

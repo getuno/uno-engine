@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/vmmcall.rs b/manager/sel4/mgr/src/vmmcall.rs
+index 588780c..1f1622f 100644
+--- a/manager/sel4/mgr/src/vmmcall.rs
++++ b/manager/sel4/mgr/src/vmmcall.rs
+@@ -112,7 +112,7 @@ pub fn decode(control: bool, vm: bool, label: u64, len: u64, mr: &[u64; 4]) -> C
+     let ram = |f: fn(u32) -> Call| u32::try_from(mr[0]).map_or(Call::Refuse(VMM_E_BAD_ARG), f);
+     match (label, len) {
+         (OP_HELLO | OP_TICK | OP_RAM, _) if !vm => Call::TestOk,
+-        (VMM_OP_MEM_REQUEST, 1) if vm => ram(Call::MemRequest),
++        (VMM_OP_MEM_REQUEST, _) if vm => ram(Call::MemRequest),
+         (VMM_OP_MEM_COW, 1) if vm => ram(Call::MemCow),
+         (VMM_OP_MEM_RELEASE, 1) if vm => ram(Call::MemRelease),
+         (VMM_OP_MEM_POPULATE, 1) if vm => ram(Call::MemPopulate),

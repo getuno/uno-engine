@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-clock"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "The node's wall clock: the server's CMOS RTC read at boot, the rule for following the gateway's time, and the page through which one PD's clock reaches the others. no_std, no dependencies; tested on the host."
+
+[dependencies]

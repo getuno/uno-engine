@@ -1,0 +1,72 @@
+From dc5da3a8862ac1469e94a50092fdf68dc4364f18 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 11:30:00 +0000
+Subject: [PATCH] SMP/MCS: reschedule the core that the running thread was
+ moved to
+
+On a multi-core MCS kernel a thread can be moved to another core while it
+runs: a scheduling context is donated to it during its own kernel entry
+and schedContext_donate() calls migrateTCB() with the core of that
+context. Two ordinary cases with a passive server (a Microkit PD with
+passive="true", e.g. the sDDF timer driver):
+
+ - the server, called by a client on core 1, replies with ReplyRecv on
+   core 1 while its bound notification is active (its interrupt came
+   meanwhile): completeSignal() donates the notification's context (core
+   0) to it, and the server now belongs to core 0;
+ - the server, running on core 0 on the notification's context, returns
+   to Recv and finds a Call from a client on core 1 queued on its
+   endpoint: reply_push() donates the client's context (core 1).
+
+schedule() then puts the still-current thread into the ready queue of
+its new core with SCHED_ENQUEUE_CURRENT_TCB, which unlike SCHED_ENQUEUE
+does not call remoteQueueUpdate(): no reschedule IPI is sent. If that
+core is idle, the thread is never run. The client waits for the reply
+forever; in the uno-vmm VMM it holds the VMM lock while it calls the
+timer driver, so every other thread of the VMM blocks on the lock, and
+every core of the machine sits in the idle thread.
+
+Seen with a guest with several VCPUs on several host cores (uno-vmm X2
+on VT-x, nested KVM): a VCPU thread on core 1 arming the timer driver
+(passive, core 0) hung the system right after the guest started. A
+diagnostic print in schedule() showed, just before the hang:
+  core 1: running thread timer_driver now belongs to core 0, queued
+          there; core 0 runs idle_thread
+  core 0: running thread timer_driver now belongs to core 1, queued
+          there; core 1 runs idle_thread
+(the first one is rescued by the next interrupt on core 0, the second
+is not: nothing else ever happens on core 1).
+
+Now schedule() calls remoteQueueUpdate() for the current thread after
+queueing it, which is what SCHED_ENQUEUE does for any other thread: if
+the thread now belongs to another core and that core is idle or runs a
+lower-priority thread, that core gets a reschedule IPI (sent by
+doMaskReschedule() further down in schedule()). For a thread that stays
+on its core remoteQueueUpdate() does nothing. Only in ENABLE_SMP_SUPPORT
+builds; single-core kernels are unchanged.
+---
+ src/kernel/thread.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/kernel/thread.c b/src/kernel/thread.c
+index 46152b3..88c6baf 100644
+--- a/src/kernel/thread.c
++++ b/src/kernel/thread.c
+@@ -388,6 +388,14 @@ void schedule(void)
+         if (isSchedulable(NODE_STATE(ksCurThread))) {
+             was_runnable = true;
+             SCHED_ENQUEUE_CURRENT_TCB;
++#ifdef ENABLE_SMP_SUPPORT
++            /* The current thread may belong to another core by now: during this kernel entry a
++             * scheduling context of that core was donated to it (a Call from that core to this
++             * passive server, or the context of its bound notification at ReplyRecv) and
++             * migrateTCB() moved it. Then it was queued on that core: make that core reschedule,
++             * as SCHED_ENQUEUE does for any other thread. */
++            remoteQueueUpdate(NODE_STATE(ksCurThread));
++#endif
+         } else {
+             was_runnable = false;
+         }
+-- 
+2.43.0
+

@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[package]
+name = "spark-guest-rust-hello"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+description = "Spark example in Rust on wasm32-wasip1: std (env, fs, time, println) over WASI + the uno-spark SDK"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+uno-spark = { path = "../../sdk/rust" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "debuginfo"
+
+[workspace]

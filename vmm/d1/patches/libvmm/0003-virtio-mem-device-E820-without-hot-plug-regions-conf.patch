@@ -1,0 +1,575 @@
+From 8c754e2f1b5794fe61da2217d64b4c73964c0aa5 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 09:19:35 +0000
+Subject: [PATCH 3/4] virtio-mem device; E820 without hot-plug regions; config
+ generation read (uno-vmm D1)
+
+virtio-mem (virtio 1.2 5.15, PCI): a region of guest-physical memory outside the boot memory map,
+in blocks of block_size. The VMM sets the size it wants plugged (virtio_mem_set_requested_size,
+configuration-change interrupt); PLUG / UNPLUG / UNPLUG_ALL / STATE requests of the guest go to the
+VMM's ops (back a block with memory: map it into the VM; take it back: unmap it). PLUG beyond the
+requested size or without memory: NACK; ranges not inside the region, not aligned, or not all in
+the expected state: ERROR. VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE is offered and required (the VMM
+really unmaps unplugged blocks). The plug state survives a driver reset (the driver unplugs all
+when it starts); virtio_mem_unplug_all() is for a machine reset.
+linux.c: linux_e820_max_ram_regions keeps guest RAM regions after the first N out of the E820 map
+(the VMM registers the virtio-mem region as guest RAM so that virtio buffers there are reachable).
+virtio-pci: the configuration generation is a byte at 0x15 of the common configuration; it was
+returned in bits 0..7 of the word, which the read path then shifted away (the guest always read 0).
+---
+ include/libvmm/arch/x86_64/linux.h |   4 +
+ include/libvmm/virtio/mem.h        | 113 +++++++++
+ src/arch/x86_64/linux.c            |   5 +-
+ src/virtio/mem.c                   | 353 +++++++++++++++++++++++++++++
+ src/virtio/pci.c                   |   3 +-
+ vmm.mk                             |   1 +
+ 6 files changed, 477 insertions(+), 2 deletions(-)
+ create mode 100644 include/libvmm/virtio/mem.h
+ create mode 100644 src/virtio/mem.c
+
+diff --git a/include/libvmm/arch/x86_64/linux.h b/include/libvmm/arch/x86_64/linux.h
+index fe23159..9c7b1dc 100644
+--- a/include/libvmm/arch/x86_64/linux.h
++++ b/include/libvmm/arch/x86_64/linux.h
+@@ -65,6 +65,10 @@ typedef struct linux_setup_ret {
+     uint64_t gdt_limit;
+ } linux_x86_setup_ret_t;
+ 
++/* uno-vmm D1: guest RAM regions after the first this many are left out of the E820 map (memory the
++ * guest gets later, e.g. the region of a virtio-mem device). Negative (default): all are in it. */
++extern int linux_e820_max_ram_regions;
++
+ bool linux_setup_images(uintptr_t kernel_src, size_t kernel_size, uintptr_t initrd_src, size_t initrd_size,
+                         void *dsdt_blob, uint64_t dsdt_blob_size, char *cmdline, seL4_VCPUContext *initial_regs,
+                         linux_x86_setup_ret_t *ret);
+\ No newline at end of file
+diff --git a/include/libvmm/virtio/mem.h b/include/libvmm/virtio/mem.h
+new file mode 100644
+index 0000000..e59d9d1
+--- /dev/null
++++ b/include/libvmm/virtio/mem.h
+@@ -0,0 +1,113 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * uno-vmm D1: virtio-mem device (virtio 1.2 §5.15). The guest's memory grows and shrinks on the fly
++ * in blocks of block_size (2 MiB here) inside a device region of guest-physical memory that is not
++ * in the boot memory map. The VMM sets the size it wants (virtio_mem_set_requested_size: the guest
++ * gets a configuration-change interrupt); the guest plugs and unplugs blocks with requests, and the
++ * device asks the VMM (ops.plug / ops.unplug) to back a block with memory (map it into the VM's
++ * nested page tables) or to take it back (unmap it, return it to the pool). Memory of unplugged
++ * blocks is inaccessible to the guest (VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE is offered and must be
++ * accepted): the VMM really unmaps it.
++ *
++ * The plug state survives a reset of the driver (as the spec says: the driver then unplugs all);
++ * virtio_mem_unplug_all() is for a reset of the machine.
++ */
++#pragma once
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <libvmm/virtio/virtio.h>
++
++#define VIRTIO_DEVICE_ID_MEM 24
++#define VIRTIO_MEM_NUM_VIRTQ 1
++
++#define VIRTIO_MEM_F_ACPI_PXM 0
++#define VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE 1
++#define VIRTIO_MEM_F_PERSISTENT_SUSPEND 2
++
++#define VIRTIO_MEM_REQ_PLUG 0
++#define VIRTIO_MEM_REQ_UNPLUG 1
++#define VIRTIO_MEM_REQ_UNPLUG_ALL 2
++#define VIRTIO_MEM_REQ_STATE 3
++
++#define VIRTIO_MEM_RESP_ACK 0
++#define VIRTIO_MEM_RESP_NACK 1
++#define VIRTIO_MEM_RESP_BUSY 2
++#define VIRTIO_MEM_RESP_ERROR 3
++
++#define VIRTIO_MEM_STATE_PLUGGED 0
++#define VIRTIO_MEM_STATE_UNPLUGGED 1
++#define VIRTIO_MEM_STATE_MIXED 2
++
++struct virtio_mem_config {
++    uint64_t block_size;
++    uint16_t node_id;
++    uint8_t padding[6];
++    uint64_t addr;
++    uint64_t region_size;
++    uint64_t usable_region_size;
++    uint64_t plugged_size;
++    uint64_t requested_size;
++} __attribute__((packed));
++
++struct virtio_mem_req {
++    uint16_t type;
++    uint16_t padding[3];
++    uint64_t addr;
++    uint16_t nb_blocks;
++    uint16_t padding2[3];
++} __attribute__((packed));
++
++struct virtio_mem_resp {
++    uint16_t type;
++    uint16_t padding[3];
++    uint16_t state;
++} __attribute__((packed));
++
++_Static_assert(sizeof(struct virtio_mem_config) == 56, "virtio_mem_config");
++_Static_assert(sizeof(struct virtio_mem_req) == 24, "virtio_mem_req");
++_Static_assert(sizeof(struct virtio_mem_resp) == 10, "virtio_mem_resp");
++
++#define VIRTIO_MEM_MAX_BLOCKS 1024
++
++struct virtio_mem_device;
++
++struct virtio_mem_ops {
++    /* Back block `block` (index in the region) with memory: false if there is none (the guest
++     * gets a NACK and tries again later). */
++    bool (*plug)(struct virtio_mem_device *vm, uint32_t block);
++    /* Take the memory of block `block` back. */
++    void (*unplug)(struct virtio_mem_device *vm, uint32_t block);
++};
++
++struct virtio_mem_stats {
++    uint64_t plug_reqs, unplug_reqs, unplug_all_reqs, state_reqs;
++    uint64_t blocks_plugged, blocks_unplugged, nacks, errors;
++};
++
++struct virtio_mem_device {
++    struct virtio_device virtio_device;
++    struct virtio_mem_config config;
++    struct virtio_queue_handler vqs[VIRTIO_MEM_NUM_VIRTQ];
++    const struct virtio_mem_ops *ops;
++    void *ctx;
++    uint32_t nr_blocks;
++    uint64_t plugged[VIRTIO_MEM_MAX_BLOCKS / 64];
++    struct virtio_mem_stats stats;
++};
++
++/* region: [addr, addr + region_size), block_size a power of two, region_size a multiple of it;
++ * requested size starts at 0. */
++bool virtio_pci_mem_init(struct virtio_mem_device *vm, uint16_t pci_bus, uint16_t pci_dev,
++                         irq_routing_info_t irq_routing_info, uint64_t addr, uint64_t region_size,
++                         uint64_t block_size, const struct virtio_mem_ops *ops, void *ctx);
++/* The size the VMM wants the guest to have plugged (multiple of block_size, <= region size). */
++bool virtio_mem_set_requested_size(struct virtio_mem_device *vm, uint64_t size);
++bool virtio_mem_block_plugged(struct virtio_mem_device *vm, uint32_t block);
++/* Machine reset: every block back to the VMM (ops.unplug), requested size 0. */
++void virtio_mem_unplug_all(struct virtio_mem_device *vm);
+diff --git a/src/arch/x86_64/linux.c b/src/arch/x86_64/linux.c
+index 7523dd5..44e7fe5 100644
+--- a/src/arch/x86_64/linux.c
++++ b/src/arch/x86_64/linux.c
+@@ -188,6 +188,8 @@ static uintptr_t build_initial_kernel_page_table(uint64_t paging_objects_start_g
+     return pml4_gpa;
+ }
+ 
++int linux_e820_max_ram_regions = -1;
++
+ bool linux_setup_images(uintptr_t kernel_src, size_t kernel_size, uintptr_t initrd_src, size_t initrd_size,
+                         void *dsdt_blob, uint64_t dsdt_blob_size, char *cmdline, seL4_VCPUContext *initial_regs,
+                         linux_x86_setup_ret_t *ret)
+@@ -413,7 +415,8 @@ bool linux_setup_images(uintptr_t kernel_src, size_t kernel_size, uintptr_t init
+     };
+ 
+     /* Populate E820 table with remaining guest RAM regions if available. */
+-    for (int i = 1; i < num_guest_ram_regions; i++) {
++    for (int i = 1; i < num_guest_ram_regions && (linux_e820_max_ram_regions < 0 || i < linux_e820_max_ram_regions);
++         i++) {
+         if (*e820_entries == E820_MAX_ENTRIES_ZEROPAGE) {
+             /* Extremely unlikely unless you have a hundred different guest RAM region. */
+             LOG_VMM("linux_setup_images(): WARNING, ran out of zero page E820 entries for guest RAM region.\n");
+diff --git a/src/virtio/mem.c b/src/virtio/mem.c
+new file mode 100644
+index 0000000..67e596e
+--- /dev/null
++++ b/src/virtio/mem.c
+@@ -0,0 +1,353 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/* uno-vmm D1: virtio-mem device (see include/libvmm/virtio/mem.h). */
++#include <stddef.h>
++#include <string.h>
++#include <libvmm/guest.h>
++#include <libvmm/virq.h>
++#include <libvmm/util/util.h>
++#include <libvmm/virtio/config.h>
++#include <libvmm/virtio/virtio.h>
++#include <libvmm/virtio/mem.h>
++
++#if defined(DEBUG_VMEM)
++#define LOG_VMEM(...) do{ printf("VIRTIO(MEM): "); printf(__VA_ARGS__); }while(0)
++#else
++#define LOG_VMEM(...) do{}while(0)
++#endif
++#define LOG_VMEM_ERR(...) do{ printf("VIRTIO(MEM)|ERROR: "); printf(__VA_ARGS__); }while(0)
++
++static inline struct virtio_mem_device *vmem_of(struct virtio_device *dev)
++{
++    return (struct virtio_mem_device *)dev->device_data;
++}
++
++bool virtio_mem_block_plugged(struct virtio_mem_device *vm, uint32_t b)
++{
++    return (vm->plugged[b / 64] >> (b % 64)) & 1;
++}
++
++static void set_plugged(struct virtio_mem_device *vm, uint32_t b, bool on)
++{
++    if (on) {
++        vm->plugged[b / 64] |= 1ull << (b % 64);
++        vm->config.plugged_size += vm->config.block_size;
++    } else {
++        vm->plugged[b / 64] &= ~(1ull << (b % 64));
++        vm->config.plugged_size -= vm->config.block_size;
++    }
++}
++
++/* The block range of a request; false if it is not inside the usable region or not aligned. */
++static bool req_range(struct virtio_mem_device *vm, uint64_t addr, uint16_t nb, uint32_t *first)
++{
++    uint64_t bs = vm->config.block_size;
++    if (nb == 0 || addr < vm->config.addr || (addr - vm->config.addr) % bs) {
++        return false;
++    }
++    uint64_t b = (addr - vm->config.addr) / bs;
++    if (b + nb > vm->config.usable_region_size / bs) {
++        return false;
++    }
++    *first = (uint32_t)b;
++    return true;
++}
++
++static uint16_t do_plug(struct virtio_mem_device *vm, uint64_t addr, uint16_t nb)
++{
++    uint32_t first;
++    vm->stats.plug_reqs++;
++    if (!req_range(vm, addr, nb, &first)) {
++        return VIRTIO_MEM_RESP_ERROR;
++    }
++    for (uint32_t b = first; b < first + nb; b++) {
++        if (virtio_mem_block_plugged(vm, b)) {
++            return VIRTIO_MEM_RESP_ERROR;
++        }
++    }
++    if (vm->config.plugged_size + (uint64_t)nb * vm->config.block_size > vm->config.requested_size) {
++        /* more than the VMM wants the guest to have */
++        vm->stats.nacks++;
++        return VIRTIO_MEM_RESP_NACK;
++    }
++    for (uint32_t b = first; b < first + nb; b++) {
++        if (!vm->ops->plug(vm, b)) {
++            /* no memory: undo what this request plugged */
++            for (uint32_t u = first; u < b; u++) {
++                vm->ops->unplug(vm, u);
++                set_plugged(vm, u, false);
++            }
++            vm->stats.nacks++;
++            return VIRTIO_MEM_RESP_NACK;
++        }
++        set_plugged(vm, b, true);
++    }
++    vm->stats.blocks_plugged += nb;
++    return VIRTIO_MEM_RESP_ACK;
++}
++
++static uint16_t do_unplug(struct virtio_mem_device *vm, uint64_t addr, uint16_t nb)
++{
++    uint32_t first;
++    vm->stats.unplug_reqs++;
++    if (!req_range(vm, addr, nb, &first)) {
++        return VIRTIO_MEM_RESP_ERROR;
++    }
++    for (uint32_t b = first; b < first + nb; b++) {
++        if (!virtio_mem_block_plugged(vm, b)) {
++            return VIRTIO_MEM_RESP_ERROR;
++        }
++    }
++    for (uint32_t b = first; b < first + nb; b++) {
++        vm->ops->unplug(vm, b);
++        set_plugged(vm, b, false);
++    }
++    vm->stats.blocks_unplugged += nb;
++    return VIRTIO_MEM_RESP_ACK;
++}
++
++static void unplug_everything(struct virtio_mem_device *vm)
++{
++    for (uint32_t b = 0; b < vm->nr_blocks; b++) {
++        if (virtio_mem_block_plugged(vm, b)) {
++            vm->ops->unplug(vm, b);
++            set_plugged(vm, b, false);
++            vm->stats.blocks_unplugged++;
++        }
++    }
++}
++
++static uint16_t do_state(struct virtio_mem_device *vm, uint64_t addr, uint16_t nb, uint16_t *state)
++{
++    uint32_t first;
++    vm->stats.state_reqs++;
++    if (!req_range(vm, addr, nb, &first)) {
++        return VIRTIO_MEM_RESP_ERROR;
++    }
++    uint32_t n = 0;
++    for (uint32_t b = first; b < first + nb; b++) {
++        n += virtio_mem_block_plugged(vm, b);
++    }
++    *state = n == nb ? VIRTIO_MEM_STATE_PLUGGED : n == 0 ? VIRTIO_MEM_STATE_UNPLUGGED : VIRTIO_MEM_STATE_MIXED;
++    return VIRTIO_MEM_RESP_ACK;
++}
++
++static bool handle_requests(struct virtio_mem_device *vm)
++{
++    struct virtio_queue_handler *vq = &vm->vqs[0];
++    if (!vq->ready) {
++        return true;
++    }
++    bool any = false;
++    uint16_t head;
++    while (virtio_virtq_pop_avail(vq, &head)) {
++        any = true;
++        struct virtio_mem_req req;
++        struct virtio_mem_resp resp = { .type = VIRTIO_MEM_RESP_ERROR };
++        uint64_t len = virtio_desc_chain_payload_len(vq, head);
++        if (len < sizeof(req) + sizeof(resp)
++            || !virtio_read_data_from_desc_chain(vq, head, sizeof(req), 0, (char *)&req)) {
++            LOG_VMEM_ERR("request chain of %lu bytes\n", len);
++            vm->stats.errors++;
++            virtio_virtq_add_used(vq, head, 0);
++            continue;
++        }
++        switch (req.type) {
++        case VIRTIO_MEM_REQ_PLUG:
++            resp.type = do_plug(vm, req.addr, req.nb_blocks);
++            LOG_VMEM("plug 0x%lx +%u: %u\n", req.addr, req.nb_blocks, resp.type);
++            break;
++        case VIRTIO_MEM_REQ_UNPLUG:
++            resp.type = do_unplug(vm, req.addr, req.nb_blocks);
++            LOG_VMEM("unplug 0x%lx +%u: %u\n", req.addr, req.nb_blocks, resp.type);
++            break;
++        case VIRTIO_MEM_REQ_UNPLUG_ALL:
++            vm->stats.unplug_all_reqs++;
++            unplug_everything(vm);
++            resp.type = VIRTIO_MEM_RESP_ACK;
++            break;
++        case VIRTIO_MEM_REQ_STATE: {
++            uint16_t st = 0;
++            resp.type = do_state(vm, req.addr, req.nb_blocks, &st);
++            resp.state = st;
++            break;
++        }
++        default:
++            resp.type = VIRTIO_MEM_RESP_ERROR;
++        }
++        if (resp.type == VIRTIO_MEM_RESP_ERROR) {
++            vm->stats.errors++;
++        }
++        /* the response follows the request in the chain (device-writable part) */
++        if (!virtio_write_data_to_desc_chain(vq, head, sizeof(resp), sizeof(req), (char *)&resp)) {
++            LOG_VMEM_ERR("cannot write the response\n");
++            virtio_virtq_add_used(vq, head, 0);
++            continue;
++        }
++        virtio_virtq_add_used(vq, head, sizeof(resp));
++    }
++    if (any) {
++        struct virtio_device *dev = &vm->virtio_device;
++        virtio_set_interrupt_status(dev, true, (dev->regs.interrupt_status & 2) != 0);
++        virtio_inject_interrupt(dev);
++    }
++    return true;
++}
++
++static void vmem_regs_init(struct virtio_device *dev)
++{
++    dev->regs.device_id = VIRTIO_DEVICE_ID_MEM;
++    dev->regs.vendor_id = VIRTIO_DEV_VENDOR_ID;
++}
++
++static void vmem_reset(struct virtio_device *dev)
++{
++    /* the plug state stays (the driver unplugs all when it starts again) */
++    uint32_t gen = dev->regs.config_generation;
++    for (int i = 0; i < dev->num_vqs; i++) {
++        dev->vqs[i].ready = false;
++        dev->vqs[i].last_idx = 0;
++        dev->vqs[i].virtq.avail_gpa = 0;
++        dev->vqs[i].virtq.used_gpa = 0;
++        dev->vqs[i].virtq.desc_gpa = 0;
++        dev->vqs[i].virtq.num = 0;
++    }
++    virtio_set_interrupt_status(dev, false, false);
++    memset(&dev->regs, 0, sizeof(virtio_device_regs_t));
++    dev->regs.config_generation = gen;
++    vmem_regs_init(dev);
++}
++
++static bool vmem_get_device_features(struct virtio_device *dev, uint32_t *features)
++{
++    switch (dev->regs.device_features_sel) {
++    case 0:
++        *features = BIT(VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE);
++        break;
++    case 1:
++        *features = BIT_HIGH(VIRTIO_F_VERSION_1);
++        break;
++    default:
++        *features = 0;
++    }
++    return true;
++}
++
++static bool vmem_set_driver_features(struct virtio_device *dev, uint32_t features)
++{
++    bool ok;
++    switch (dev->regs.driver_features_sel) {
++    case 0:
++        /* unplugged memory is really gone: a driver that does not know it must not use the device */
++        ok = features == BIT(VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE);
++        break;
++    case 1:
++        ok = features == BIT_HIGH(VIRTIO_F_VERSION_1);
++        break;
++    default:
++        ok = features == 0;
++    }
++    if (ok) {
++        dev->regs.driver_features = features;
++        dev->features_happy = 1;
++    } else {
++        LOG_VMEM_ERR("driver features 0x%x (word %u) refused\n", features, dev->regs.driver_features_sel);
++    }
++    return ok;
++}
++
++static bool vmem_get_device_config(struct virtio_device *dev, uint32_t offset, uint32_t *ret_val)
++{
++    struct virtio_mem_device *vm = vmem_of(dev);
++    uint32_t aligned = offset & ~3u;
++    if (aligned + 4 > sizeof(vm->config)) {
++        LOG_VMEM_ERR("config read at 0x%x\n", offset);
++        return false;
++    }
++    memcpy(ret_val, (uint8_t *)&vm->config + aligned, 4);
++    return true;
++}
++
++static bool vmem_set_device_config(struct virtio_device *dev, uint32_t offset, uint32_t val)
++{
++    LOG_VMEM_ERR("config is read-only (write at 0x%x)\n", offset);
++    return false;
++}
++
++static bool vmem_queue_notify(struct virtio_device *dev)
++{
++    if (dev->regs.queue_notify != 0) {
++        LOG_VMEM_ERR("notify on queue %u\n", dev->regs.queue_notify);
++        return false;
++    }
++    return handle_requests(vmem_of(dev));
++}
++
++static virtio_device_funs_t vmem_funs = {
++    .device_reset = vmem_reset,
++    .get_device_features = vmem_get_device_features,
++    .set_driver_features = vmem_set_driver_features,
++    .get_device_config = vmem_get_device_config,
++    .set_device_config = vmem_set_device_config,
++    .queue_notify = vmem_queue_notify,
++};
++
++bool virtio_pci_mem_init(struct virtio_mem_device *vm, uint16_t pci_bus, uint16_t pci_dev,
++                         irq_routing_info_t irq_routing_info, uint64_t addr, uint64_t region_size,
++                         uint64_t block_size, const struct virtio_mem_ops *ops, void *ctx)
++{
++    if (!block_size || (block_size & (block_size - 1)) || addr % block_size || !region_size
++        || region_size % block_size || region_size / block_size > VIRTIO_MEM_MAX_BLOCKS) {
++        LOG_VMEM_ERR("region 0x%lx + 0x%lx in blocks of 0x%lx is not supported\n", addr, region_size, block_size);
++        return false;
++    }
++    struct virtio_device *dev = &vm->virtio_device;
++    dev->transport_type = VIRTIO_TRANSPORT_PCI;
++    dev->funs = &vmem_funs;
++    dev->vqs = vm->vqs;
++    dev->num_vqs = VIRTIO_MEM_NUM_VIRTQ;
++    dev->irq_routing_info = irq_routing_info;
++    dev->device_data = vm;
++    vmem_regs_init(dev);
++    vm->config = (struct virtio_mem_config) {
++        .block_size = block_size,
++        .addr = addr,
++        .region_size = region_size,
++        .usable_region_size = region_size,
++    };
++    vm->nr_blocks = region_size / block_size;
++    vm->ops = ops;
++    vm->ctx = ctx;
++
++    dev->transport.pci.device_id = VIRTIO_PCI_MODERN_BASE_DEVICE_ID + VIRTIO_DEVICE_ID_MEM;
++    dev->transport.pci.vendor_id = VIRTIO_PCI_VENDOR_ID;
++    /* "memory controller, other" */
++    dev->transport.pci.device_class = 0x0580;
++    return virtio_pci_register_device(dev, pci_bus, pci_dev, irq_routing_info);
++}
++
++bool virtio_mem_set_requested_size(struct virtio_mem_device *vm, uint64_t size)
++{
++    if (size % vm->config.block_size || size > vm->config.usable_region_size) {
++        return false;
++    }
++    vm->config.requested_size = size;
++    struct virtio_device *dev = &vm->virtio_device;
++    dev->regs.config_generation++;
++    if (dev->regs.status & VIRTIO_CONFIG_S_DRIVER_OK) {
++        virtio_set_interrupt_status(dev, (dev->regs.interrupt_status & 1) != 0, true);
++        virtio_inject_interrupt(dev);
++    }
++    return true;
++}
++
++void virtio_mem_unplug_all(struct virtio_mem_device *vm)
++{
++    unplug_everything(vm);
++    vm->config.requested_size = 0;
++    vm->virtio_device.regs.config_generation++;
++}
+diff --git a/src/virtio/pci.c b/src/virtio/pci.c
+index 4d36ac0..52e2e1b 100644
+--- a/src/virtio/pci.c
++++ b/src/virtio/pci.c
+@@ -103,7 +103,8 @@ static bool virtio_pci_common_reg_read(virtio_device_t *dev, size_t offset, uint
+         *data = dev->regs.status;
+         break;
+     case VIRTIO_PCI_COMMON_CFG_GENERATION:
+-        *data = dev->regs.config_generation;
++        /* a byte at 0x15: the value goes into bits 8..15 of the word (the caller shifts it down) */
++        *data = dev->regs.config_generation << 8;
+         break;
+     case VIRTIO_PCI_COMMON_Q_SELECT:
+         *data = dev->regs.queue_sel;
+diff --git a/vmm.mk b/vmm.mk
+index dd503b6..6f56588 100644
+--- a/vmm.mk
++++ b/vmm.mk
+@@ -70,6 +70,7 @@ ARCH_INDEP_FILES := \
+ 			src/virtio/block.c \
+ 			src/virtio/net.c \
+ 			src/virtio/vsock.c \
++			src/virtio/mem.c \
+ 		    src/virtio/virtio.c \
+ 			src/virtio/pci.c \
+ 			src/virtio/iterator.c \
+-- 
+2.43.0
+

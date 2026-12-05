@@ -1,0 +1,112 @@
+From 04cf582fb27d0ae76813f4bf35e5f7eb9142ca13 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 10 Nov 2026 03:48:42 +0000
+Subject: [PATCH] x86/VTX+SVM: TCB_Suspend inside VMEnter keeps the guest where
+ it is
+
+A thread that is inside VMEnter (ThreadState_RunningVM: the guest runs, or
+ran until a host interrupt or the scheduler took the core) and is
+suspended goes Inactive with its syscall registers untouched. TCB_Resume
+restarts it (ThreadState_Restart: NextIP = FaultIP = the syscall
+instruction), so VMEnter runs again with the message registers of the
+VMEnter that started that run of the guest, and
+vcpu_update_state_sysvmenter() writes them into the VMCB/VMCS: the guest
+goes back to the RIP it had at that VMEnter, with its current registers,
+stack and memory, and gets that VMEnter's event (SVM EVENTINJ, VMX VM-entry
+interruption information) a second time. It re-runs code it already ran.
+uno-vmm found it on its stand (a restored guest crashed in about 1 of 140
+PAUSE cycles, docs/C5_REPORT.md); a busy Linux guest paused and resumed
+by TCB_Suspend/TCB_Resume crashes within its first few cycles
+(docs/PAUSE_REWIND_FIX.md).
+
+suspend() of a RunningVM thread with a VCPU now calls Arch_suspendVM(),
+which writes the guest's current RIP, control word (SVM: intercept word,
+VMX: primary processor-based controls, each with its VMEnter deadline
+bit) and the event still owed to it into the VMEnter message registers -
+exactly what a return of VMEnter to the VMM writes, through the backend's
+own vcpu_sysvmenter_reply_to_user() - and then puts the message info back:
+the thread does not return to the VMM, the restarted VMEnter enters the
+guest where it stopped and the VMM does not see the pause. Every other
+register stays as it was (the VMEnter deadline keeps its absolute TSC
+value; passed meanwhile, the restarted VMEnter ends with the deadline
+exit, as it would have without the pause).
+
+The thread is not running anywhere when suspend() runs: TCB invocations
+stall a core that runs it first (remoteTCBStall), so its last VM exit has
+written the guest state; VMX reads the VMCS through switchVCPU(), which
+first has it cleared on a core where it is still current.
+
+One patch for both backends (kernel-patches/svm holds the shared x86
+virtualisation fixes, as 0001/0002/0008/0009): KernelX86SVM is run on the
+uno-vmm stand (QEMU TCG); the VT-x path is built, not run (no VT-x under
+TCG, no Intel reference machine).
+---
+ include/arch/x86/arch/object/tcb.h |  1 +
+ src/arch/x86/object/tcb.c          | 15 +++++++++++++++
+ src/kernel/thread.c                | 10 ++++++++++
+ 3 files changed, 26 insertions(+)
+
+diff --git a/include/arch/x86/arch/object/tcb.h b/include/arch/x86/arch/object/tcb.h
+index 784761b..0a8c760 100644
+--- a/include/arch/x86/arch/object/tcb.h
++++ b/include/arch/x86/arch/object/tcb.h
+@@ -13,4 +13,5 @@
+ #ifdef CONFIG_VTX
+ exception_t decodeSetEPTRoot(cap_t cap);
+ void Arch_leaveVMAsyncTransfer(tcb_t *tcb);
++void Arch_suspendVM(tcb_t *tcb);
+ #endif
+diff --git a/src/arch/x86/object/tcb.c b/src/arch/x86/object/tcb.c
+index aa2e7f5..3a37244 100644
+--- a/src/arch/x86/object/tcb.c
++++ b/src/arch/x86/object/tcb.c
+@@ -27,6 +27,21 @@ void Arch_leaveVMAsyncTransfer(tcb_t *tcb)
+     vcpu_sysvmenter_reply_to_user(tcb);
+ }
+ 
++/* uno-vmm: suspend() of a thread inside VMEnter (ThreadState_RunningVM). TCB_Resume restarts it at
++ * its syscall instruction (ThreadState_Restart, FaultIP), so VMEnter runs again with the message
++ * registers it then has. Without this they are those of the VMEnter that started this run of the
++ * guest: the guest would go back to that RIP (code it already ran, with its current registers and
++ * stack) and get that VMEnter's event a second time. Give the registers the guest's current RIP,
++ * control word and the event still owed to it - what a return of VMEnter to the VMM writes
++ * (vcpu_sysvmenter_reply_to_user(), SVM or VMX) - but keep the message info: the thread does not
++ * return, it re-enters the guest where it stopped, and the VMM does not see the pause. */
++void Arch_suspendVM(tcb_t *tcb)
++{
++    word_t info = getRegister(tcb, msgInfoRegister);
++    vcpu_sysvmenter_reply_to_user(tcb);
++    setRegister(tcb, msgInfoRegister, info);
++}
++
+ static exception_t performSetEPTRoot(tcb_t *tcb, cap_t cap, cte_t *slot)
+ {
+     cte_t *rootSlot;
+diff --git a/src/kernel/thread.c b/src/kernel/thread.c
+index 88c6baf..cc0a899 100644
+--- a/src/kernel/thread.c
++++ b/src/kernel/thread.c
+@@ -6,6 +6,9 @@
+ 
+ #include <config.h>
+ #include <object.h>
++#ifdef CONFIG_VTX
++#include <arch/object/tcb.h> /* uno-vmm: Arch_suspendVM() */
++#endif
+ #include <util.h>
+ #include <api/faults.h>
+ #include <api/types.h>
+@@ -87,6 +90,13 @@ void suspend(tcb_t *target)
+          * running */
+         updateRestartPC(target);
+     }
++#ifdef CONFIG_VTX
++    /* uno-vmm: a thread inside VMEnter is restarted into VMEnter, whose message registers must then
++     * say where the guest is now, not where that VMEnter started it (Arch_suspendVM) */
++    if (thread_state_get_tsType(target->tcbState) == ThreadState_RunningVM && target->tcbArch.tcbVCPU) {
++        Arch_suspendVM(target);
++    }
++#endif
+     tcbSchedDequeue(target);
+ #ifdef CONFIG_KERNEL_MCS
+     tcbReleaseRemove(target);

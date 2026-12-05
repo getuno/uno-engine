@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm's own EFI loader (docs/USB_BOOT.md §3): verifies the signed image (image/verify), hands seL4
+# over by multiboot2, chooses the A/B slot (image/abstate). Built on Intel only, for x86_64-unknown-uefi:
+#     make efi-loader            -> build/efi-target/x86_64-unknown-uefi/release/uno-efi-loader.efi
+# Its own workspace: like image/, it has external crates (uefi), which the manager workspace must not see.
+[package]
+name = "uno-efi-loader"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "uno-vmm EFI loader: signed image -> seL4 by multiboot2, A/B slots, hardware facts for the manager"
+build = "build.rs"
+
+[[bin]]
+name = "uno-efi-loader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+# No default features: no debugcon logger, no allocator, no panic handler (ours prints to the screen).
+uefi = { version = "0.35", default-features = false }
+uno-image = { path = "../../image/verify" }
+uno-abstate = { path = "../../image/abstate" }
+uno-devkey = { path = "../../image/devkey" }
+uno-ramband = { path = "../../image/ramband" }
+uno-efi-diag = { path = "diag" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+overflow-checks = true
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

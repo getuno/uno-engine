@@ -1,0 +1,103 @@
+From 16cfeefc5880970f766d314c4418d4623e4a7ee1 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 11 Nov 2026 11:49:02 +0000
+Subject: [PATCH] x86: TSC calibration on AMD: both clocks read as a bracket, a
+ late reading is not taken (uno-vmm)
+
+The TSC rate of an AMD host is measured against the timer server's clock: 5 runs of 20 ms,
+each from 'ask the server for the time, then RDTSC' to the same pair 20 ms later. Whatever keeps
+this thread off the CPU between the server's reading and our RDTSC is counted as TSC ticks of the
+run: the server's own other work first of all (it has the higher priority; on the M1 stand the
+server is the manager, which serves the service VM's uno-ctl requests). Under QEMU TCG one such
+reading made a run read 1-2 % high (once 24 %); with three of five the median was 1.9 % off, and
+s1_restore refused the snapshot (needs TSC scaling: RESTORE_FAILED).
+
+Each clock pair is now read as a bracket (RDTSC, the server's time, RDTSC), five times, and the
+narrowest one is taken, the TSC at its middle. The log line also says how wide the widest taken
+bracket was. The rate of a run is computed without the u64 overflow of
+dt * 10^9 past 3.7 s at 5 GHz (a long stall under TCG).
+---
+ src/arch/x86_64/tsc.c | 55 ++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 44 insertions(+), 11 deletions(-)
+
+diff --git a/src/arch/x86_64/tsc.c b/src/arch/x86_64/tsc.c
+index b42d3f6..f35a975 100644
+--- a/src/arch/x86_64/tsc.c
++++ b/src/arch/x86_64/tsc.c
+@@ -182,20 +182,52 @@ static uint64_t measure_tsc_frequency(microkit_channel timer_ch)
+  * under QEMU TCG where the busy loop of measure_tsc_frequency() takes many seconds. */
+ #define AMD_MEASURE_NS 20000000ull
+ #define AMD_MEASURE_RUNS 5
++#define AMD_READ_TRIES 5
++
++/* Both clocks at one moment. The timer's clock is read by its server (a protected call); this thread
++ * reads the TSC before and after. If the server has other work when it answers (it has the higher
++ * priority: on the M1 stand it is the manager, serving uno-ctl requests), or this thread is preempted,
++ * the answer is older than our next RDTSC by that work: a late RDTSC at the end of a run made the run
++ * read 1-2 % high under QEMU TCG (up to 24 %), and three such runs of five moved the median past the
++ * 1 % a RESTORE tolerates. Such a reading has a wide bracket: of AMD_READ_TRIES the narrowest is
++ * taken, the TSC at its middle. */
++static uint64_t amd_clocks_now(microkit_channel timer_ch, uint64_t *tsc, uint64_t *width)
++{
++    uint64_t ns = 0;
++    *width = UINT64_MAX;
++    for (int k = 0; k < AMD_READ_TRIES; k++) {
++        uint64_t before = rdtsc();
++        uint64_t now = sddf_timer_time_now(timer_ch);
++        uint64_t after = rdtsc();
++        if (k == 0 || after - before < *width) {
++            *width = after - before;
++            *tsc = before + (after - before) / 2;
++            ns = now;
++        }
++    }
++    return ns;
++}
+ 
+ static uint64_t measure_tsc_frequency_amd(microkit_channel timer_ch)
+ {
+     uint64_t hz[AMD_MEASURE_RUNS];
++    uint64_t widest = 0;
+     for (int i = 0; i < AMD_MEASURE_RUNS; i++) {
+-        uint64_t ns_pre = sddf_timer_time_now(timer_ch);
+-        uint64_t tsc_pre = rdtsc();
+-        uint64_t ns_post;
+-        do {
+-            ns_post = sddf_timer_time_now(timer_ch);
+-        } while (ns_post - ns_pre < AMD_MEASURE_NS);
+-        uint64_t tsc_post = rdtsc();
++        uint64_t tsc_pre, tsc_post, w_pre, w_post;
++        uint64_t ns_pre = amd_clocks_now(timer_ch, &tsc_pre, &w_pre);
++        while (sddf_timer_time_now(timer_ch) - ns_pre < AMD_MEASURE_NS) {
++        }
++        uint64_t ns_post = amd_clocks_now(timer_ch, &tsc_post, &w_post);
+-        /* no overflow below ~180 s of TSC ticks at 5 GHz */
+-        hz[i] = ((tsc_post - tsc_pre) * 1000000000ull) / (ns_post - ns_pre);
++        /* dt * 10^9 would overflow u64 past 2^64 / 10^9 ticks (3.7 s at 5 GHz: a long stall of this
++         * thread under TCG); split, there is no overflow while dn < 18 s */
++        uint64_t dt = tsc_post - tsc_pre, dn = ns_post - ns_pre;
++        hz[i] = dt / dn * 1000000000ull + (dt % dn) * 1000000000ull / dn;
++        if (w_pre > widest) {
++            widest = w_pre;
++        }
++        if (w_post > widest) {
++            widest = w_post;
++        }
+     }
+     /* median */
+     for (int i = 1; i < AMD_MEASURE_RUNS; i++) {
+@@ -205,8 +237,9 @@ static uint64_t measure_tsc_frequency_amd(microkit_channel timer_ch)
+             hz[j - 1] = t;
+         }
+     }
+-    LOG_TSC("measured TSC frequency %lu Hz (median of %d x %llu ms, min %lu, max %lu)\n", hz[AMD_MEASURE_RUNS / 2],
+-            AMD_MEASURE_RUNS, AMD_MEASURE_NS / 1000000, hz[0], hz[AMD_MEASURE_RUNS - 1]);
++    LOG_TSC("measured TSC frequency %lu Hz (median of %d x %llu ms, min %lu, max %lu; clock readings at most %lu "
++            "ticks wide)\n", hz[AMD_MEASURE_RUNS / 2], AMD_MEASURE_RUNS, AMD_MEASURE_NS / 1000000, hz[0],
++            hz[AMD_MEASURE_RUNS - 1], widest);
+     return hz[AMD_MEASURE_RUNS / 2];
+ }
+ #endif /* CONFIG_X86_SVM */
+-- 
+2.43.0
+

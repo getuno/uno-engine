@@ -1,0 +1,287 @@
+[
+ {
+  "name": "seL4 boot finished",
+  "expect": "Booting all finished"
+ },
+ {
+  "name": "usb PD up",
+  "expect": "USBNET\\|driver PD up",
+  "timeout": 30
+ },
+ {
+  "name": "USB adapter link up",
+  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)",
+  "timeout": 60
+ },
+ {
+  "name": "VMM starts the guest",
+  "expect": "starting guest in long mode at 0x[0-9a-f]+"
+ },
+ {
+  "name": "guest got DHCP lease (USB net)",
+  "expect": "lease of 10\\.0\\.2\\.15 obtained",
+  "timeout": 60
+ },
+ {
+  "name": "login prompt",
+  "expect": "login: ",
+  "send": "root\n"
+ },
+ {
+  "name": "shell prompt",
+  "expect": "# ",
+  "send": "ping -c 3 -W 3 10.0.2.2 && echo NET_PING_OK_$((40+2))\n"
+ },
+ {
+  "name": "ping to host gateway 10.0.2.2",
+  "expect": "NET_PING_OK_42",
+  "timeout": 40,
+  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"
+ },
+ {
+  "name": "HTTP GET to host server (TCP)",
+  "expect": "UNO_V0_HTTP_{TOKEN}",
+  "timeout": 40,
+  "send": "wget -q -T 20 -O /dev/null http://10.0.2.2:{HTTP_PORT}/big && echo HTTP_BIG_OK_$((5+5))\n"
+ },
+ {
+  "name": "second TCP transfer",
+  "expect": "HTTP_BIG_OK_10",
+  "timeout": 60
+ },
+ {
+  "name": "cycle 1: shell prompt, unplug the adapter (device_del)",
+  "expect": "# ",
+  "qmp": {
+   "execute": "device_del",
+   "arguments": {
+    "id": "usbnet0"
+   }
+  }
+ },
+ {
+  "name": "cycle 1: link down, plug it back (device_add)",
+  "expect": "USBNET\\|link down, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), ",
+  "timeout": 30,
+  "qmp": {
+   "execute": "device_add",
+   "arguments": {
+    "driver": "usb-net",
+    "id": "usbnet0",
+    "bus": "xhci.0",
+    "netdev": "n0",
+    "mac": "52:54:00:aa:bb:01"
+   }
+  }
+ },
+ {
+  "name": "cycle 1: link up again",
+  "timeout": 60,
+  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)",
+  "send": "udhcpc -i eth0 -n -q -t 5 -T 2 2>&1 | grep -o 'lease of [0-9.]* obtained'; ping -c 2 -W 3 10.0.2.2 >/dev/null && echo PING_AGAIN_OK_$((1+100))\n"
+ },
+ {
+  "name": "cycle 1: DHCP lease again",
+  "expect": "lease of 10\\.0\\.2\\.15 obtained",
+  "timeout": 60
+ },
+ {
+  "name": "cycle 1: ping again",
+  "expect": "PING_AGAIN_OK_101",
+  "timeout": 40,
+  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"
+ },
+ {
+  "name": "cycle 1: TCP again",
+  "expect": "UNO_V0_HTTP_{TOKEN}",
+  "timeout": 40
+ },
+ {
+  "name": "cycle 2: shell prompt, unplug the adapter (device_del)",
+  "expect": "# ",
+  "qmp": {
+   "execute": "device_del",
+   "arguments": {
+    "id": "usbnet0"
+   }
+  }
+ },
+ {
+  "name": "cycle 2: link down, plug it back (device_add)",
+  "expect": "USBNET\\|link down, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), ",
+  "timeout": 30,
+  "qmp": {
+   "execute": "device_add",
+   "arguments": {
+    "driver": "usb-net",
+    "id": "usbnet0",
+    "bus": "xhci.0",
+    "netdev": "n0",
+    "mac": "52:54:00:aa:bb:01"
+   }
+  }
+ },
+ {
+  "name": "cycle 2: link up again",
+  "timeout": 60,
+  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)",
+  "send": "udhcpc -i eth0 -n -q -t 5 -T 2 2>&1 | grep -o 'lease of [0-9.]* obtained'; ping -c 2 -W 3 10.0.2.2 >/dev/null && echo PING_AGAIN_OK_$((2+100))\n"
+ },
+ {
+  "name": "cycle 2: DHCP lease again",
+  "expect": "lease of 10\\.0\\.2\\.15 obtained",
+  "timeout": 60
+ },
+ {
+  "name": "cycle 2: ping again",
+  "expect": "PING_AGAIN_OK_102",
+  "timeout": 40,
+  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"
+ },
+ {
+  "name": "cycle 2: TCP again",
+  "expect": "UNO_V0_HTTP_{TOKEN}",
+  "timeout": 40
+ },
+ {
+  "name": "cycle 3: shell prompt, unplug the adapter (device_del)",
+  "expect": "# ",
+  "qmp": {
+   "execute": "device_del",
+   "arguments": {
+    "id": "usbnet0"
+   }
+  }
+ },
+ {
+  "name": "cycle 3: link down, plug it back (device_add)",
+  "expect": "USBNET\\|link down, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), ",
+  "timeout": 30,
+  "qmp": {
+   "execute": "device_add",
+   "arguments": {
+    "driver": "usb-net",
+    "id": "usbnet0",
+    "bus": "xhci.0",
+    "netdev": "n0",
+    "mac": "52:54:00:aa:bb:01"
+   }
+  }
+ },
+ {
+  "name": "cycle 3: link up again",
+  "timeout": 60,
+  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)",
+  "send": "udhcpc -i eth0 -n -q -t 5 -T 2 2>&1 | grep -o 'lease of [0-9.]* obtained'; ping -c 2 -W 3 10.0.2.2 >/dev/null && echo PING_AGAIN_OK_$((3+100))\n"
+ },
+ {
+  "name": "cycle 3: DHCP lease again",
+  "expect": "lease of 10\\.0\\.2\\.15 obtained",
+  "timeout": 60
+ },
+ {
+  "name": "cycle 3: ping again",
+  "expect": "PING_AGAIN_OK_103",
+  "timeout": 40,
+  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"
+ },
+ {
+  "name": "cycle 3: TCP again",
+  "expect": "UNO_V0_HTTP_{TOKEN}",
+  "timeout": 40
+ },
+ {
+  "name": "cycle 4: shell prompt, unplug the adapter (device_del)",
+  "expect": "# ",
+  "qmp": {
+   "execute": "device_del",
+   "arguments": {
+    "id": "usbnet0"
+   }
+  }
+ },
+ {
+  "name": "cycle 4: link down, plug it back (device_add)",
+  "expect": "USBNET\\|link down, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), ",
+  "timeout": 30,
+  "qmp": {
+   "execute": "device_add",
+   "arguments": {
+    "driver": "usb-net",
+    "id": "usbnet0",
+    "bus": "xhci.0",
+    "netdev": "n0",
+    "mac": "52:54:00:aa:bb:01"
+   }
+  }
+ },
+ {
+  "name": "cycle 4: link up again",
+  "timeout": 60,
+  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)",
+  "send": "udhcpc -i eth0 -n -q -t 5 -T 2 2>&1 | grep -o 'lease of [0-9.]* obtained'; ping -c 2 -W 3 10.0.2.2 >/dev/null && echo PING_AGAIN_OK_$((4+100))\n"
+ },
+ {
+  "name": "cycle 4: DHCP lease again",
+  "expect": "lease of 10\\.0\\.2\\.15 obtained",
+  "timeout": 60
+ },
+ {
+  "name": "cycle 4: ping again",
+  "expect": "PING_AGAIN_OK_104",
+  "timeout": 40,
+  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"
+ },
+ {
+  "name": "cycle 4: TCP again",
+  "expect": "UNO_V0_HTTP_{TOKEN}",
+  "timeout": 40
+ },
+ {
+  "name": "cycle 5: shell prompt, unplug the adapter (device_del)",
+  "expect": "# ",
+  "qmp": {
+   "execute": "device_del",
+   "arguments": {
+    "id": "usbnet0"
+   }
+  }
+ },
+ {
+  "name": "cycle 5: link down, plug it back (device_add)",
+  "expect": "USBNET\\|link down, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), ",
+  "timeout": 30,
+  "qmp": {
+   "execute": "device_add",
+   "arguments": {
+    "driver": "usb-net",
+    "id": "usbnet0",
+    "bus": "xhci.0",
+    "netdev": "n0",
+    "mac": "52:54:00:aa:bb:01"
+   }
+  }
+ },
+ {
+  "name": "cycle 5: link up again",
+  "timeout": 60,
+  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)",
+  "send": "udhcpc -i eth0 -n -q -t 5 -T 2 2>&1 | grep -o 'lease of [0-9.]* obtained'; ping -c 2 -W 3 10.0.2.2 >/dev/null && echo PING_AGAIN_OK_$((5+100))\n"
+ },
+ {
+  "name": "cycle 5: DHCP lease again",
+  "expect": "lease of 10\\.0\\.2\\.15 obtained",
+  "timeout": 60
+ },
+ {
+  "name": "cycle 5: ping again",
+  "expect": "PING_AGAIN_OK_105",
+  "timeout": 40,
+  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"
+ },
+ {
+  "name": "cycle 5: TCP again",
+  "expect": "UNO_V0_HTTP_{TOKEN}",
+  "timeout": 40
+ }
+]

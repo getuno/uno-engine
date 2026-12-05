@@ -1,0 +1,165 @@
+uno-vmm S1: the same change as v2/microkit-patches/microkit-2.3.1-v2-vm-memory.patch (V2, aarch64),
+used unchanged for x86: the VMM of an x86 VM gets the VM's nested page table root (cap_vm_vspace,
+here an EPT/NPT PML4) and caps to the guest RAM frames (cap_mr_frames), so that it maps guest RAM
+into its VM itself and can restore a snapshot lazily. Applies on top of Spark's cells patch of the
+Microkit 2.3.1 tool (cap_untyped etc.).
+
+diff --git a/tool/microkit/src/capdl/builder.rs b/tool/microkit/src/capdl/builder.rs
+index 735c69e..761af1d 100644
+--- a/tool/microkit/src/capdl/builder.rs
++++ b/tool/microkit/src/capdl/builder.rs
+@@ -673,6 +673,8 @@ pub fn build_capdl_spec(
+     // This object keeps track of object IDs for various 'important' / nameable kernel objects for
+     // each PD so that we can make various references to them at later steps.
+     let mut pd_shadow_cspaces: BTreeMap<Rc<str>, PDShadowCspace> = BTreeMap::new();
++    // Uno VMM V2: stage-2 root of each PD's virtual machine, for CapMapType::VmVSpace.
++    let mut vm_vspace_of_pd: BTreeMap<Rc<str>, ObjectId> = BTreeMap::new();
+ 
+     // Keep track of the global count of vCPU objects so we can bind them to the monitor for setting TCB name in debug config.
+     // Only used on ARM and RISC-V as on x86-64 VMs share the same TCB as PD's which will have their TCB name set separately.
+@@ -900,6 +902,7 @@ pub fn build_capdl_spec(
+                 _ => create_vspace(&mut spec_container, kernel_config, &virtual_machine.name),
+             };
+             let vm_vspace_obj_id = vm_address_space.root();
++            vm_vspace_of_pd.insert(pd.name.clone(), vm_vspace_obj_id);
+             let vm_vspace_cap = capdl_util_make_page_table_cap(vm_vspace_obj_id);
+             for map in virtual_machine.maps.iter() {
+                 let frames = &mr_name_to_frames[map.mr.as_str()];
+@@ -1401,6 +1404,52 @@ pub fn build_capdl_spec(
+                     let object = fresh(&mut spec_container, "asid_control", Object::AsidControl);
+                     Cap::AsidControl(cap::AsidControl { object })
+                 }
++                CapMapType::VmVSpace => match vm_vspace_of_pd.get(&pd.name) {
++                    Some(vspace) => capdl_util_make_page_table_cap(*vspace),
++                    None => {
++                        return Err(format!(
++                            "cap_vm_vspace in protection domain '{}', which has no virtual machine",
++                            pd.name
++                        ))
++                    }
++                },
++                CapMapType::MrFrames { size_bits } => {
++                    let mr = cap_map.mr.as_ref().unwrap();
++                    let frames = match mr_name_to_frames.get(mr.as_ref()) {
++                        Some(f) => f.clone(),
++                        None => return Err(format!("cap_mr_frames: no memory region '{mr}'")),
++                    };
++                    if frames.len() + 1 > (1usize << size_bits) {
++                        return Err(format!(
++                            "cap_mr_frames: {} frames of '{mr}' do not fit in 2^{size_bits} slots",
++                            frames.len()
++                        ));
++                    }
++                    let object = fresh(
++                        &mut spec_container,
++                        "mr_frames",
++                        Object::CNode(object::CNode {
++                            size_bits,
++                            slots: Vec::new(),
++                        }),
++                    );
++                    let guard_size =
++                        kernel_config.cap_address_bits - PD_ROOT_CAP_BITS as u64 - size_bits as u64;
++                    if let Object::CNode(cn) = &mut spec_container
++                        .get_root_object_mut(object)
++                        .unwrap()
++                        .object
++                    {
++                        cn.slots.push(capdl_util_make_cte(0, capdl_util_make_cnode_cap(object, 0, 0)));
++                        for (i, frame) in frames.iter().enumerate() {
++                            cn.slots.push(capdl_util_make_cte(
++                                1 + i as u32,
++                                capdl_util_make_frame_cap(*frame, true, true, true, true),
++                            ));
++                        }
++                    }
++                    capdl_util_make_cnode_cap(object, 0, guard_size as u8)
++                }
+             };
+ 
+             // Map this into the destination pd's cspace and the specified slot.
+diff --git a/tool/microkit/src/sdf/cspace.rs b/tool/microkit/src/sdf/cspace.rs
+index 8266296..24be342 100644
+--- a/tool/microkit/src/sdf/cspace.rs
++++ b/tool/microkit/src/sdf/cspace.rs
+@@ -29,6 +29,13 @@ pub enum CapMapType {
+     SchedControl,
+     // The boot-time ASIDControl cap (make more ASID pools from own untyped).
+     AsidControl,
++    // Uno VMM V2: the VSpace (stage-2 translation root) of this PD's virtual machine, so that the
++    // VMM can map and unmap guest RAM itself (lazy restore of a memory snapshot).
++    VmVSpace,
++    // Uno VMM V2: a fresh CNode of 2^size_bits slots (second level, like CNode) holding, at index
++    // 1 + i, a read-write cap to frame i of memory region `mr` (index 0: the CNode itself). The
++    // frames are not mapped anywhere by these caps; the PD maps them (e.g. into its VM).
++    MrFrames { size_bits: u8 },
+ }
+ 
+ #[derive(Debug, PartialEq, Eq)]
+@@ -36,6 +43,8 @@ pub struct CapMap {
+     pub cap_type: CapMapType,
+     /// Source PD for caps to existing PD objects (TCB, SC, VSpace).
+     pub pd: Option<Rc<str>>,
++    /// Memory region for MrFrames.
++    pub mr: Option<Rc<str>>,
+     // The destination "slot" in the CSpace: note that this is "opaque" and
+     // can be shifted depending on the location in the CSpace to work as the CPtr,
+     // but here it is given as the index into the CNode.
+@@ -58,8 +67,9 @@ impl CapMap {
+         let needs_pd = matches!(cap_type, CapMapType::Tcb | CapMapType::Sc | CapMapType::VSpace);
+         let sized = matches!(
+             cap_type,
+-            CapMapType::Untyped { .. } | CapMapType::CNode { .. }
++            CapMapType::Untyped { .. } | CapMapType::CNode { .. } | CapMapType::MrFrames { .. }
+         );
++        let needs_mr = matches!(cap_type, CapMapType::MrFrames { .. });
+         let mut attrs = vec!["slot"];
+         if needs_pd {
+             attrs.push("pd");
+@@ -67,6 +77,9 @@ impl CapMap {
+         if sized {
+             attrs.push("size_bits");
+         }
++        if needs_mr {
++            attrs.push("mr");
++        }
+         check_attributes(xml_sdf, node, &attrs)?;
+ 
+         let pd = if needs_pd {
+@@ -74,7 +87,19 @@ impl CapMap {
+         } else {
+             None
+         };
++        let mr = if needs_mr {
++            Some(Rc::from(checked_lookup(xml_sdf, node, "mr")?))
++        } else {
++            None
++        };
+         let cap_type = match cap_type {
++            CapMapType::MrFrames { .. } => {
++                let size_bits: u64 = sdf_parse_required_attribute(xml_sdf, node, "size_bits")?;
++                if !(4..=20).contains(&size_bits) {
++                    return Err(value_error(xml_sdf, node, "size_bits must be between 4 and 20".to_string()));
++                }
++                CapMapType::MrFrames { size_bits: size_bits as u8 }
++            }
+             CapMapType::Untyped { .. } | CapMapType::CNode { .. } => {
+                 let size_bits: u64 = sdf_parse_required_attribute(xml_sdf, node, "size_bits")?;
+                 let max = if matches!(cap_type, CapMapType::CNode { .. }) { 20 } else { 47 };
+@@ -117,6 +142,7 @@ impl CapMap {
+         Ok(CapMap {
+             cap_type,
+             pd,
++            mr,
+             slot,
+             text_pos: node.range().start,
+         })
+@@ -142,6 +168,8 @@ impl CSpace {
+                 "cap_asid_pool" => CapMap::from_xml(CapMapType::AsidPool, xml_sdf, &*child)?,
+                 "cap_sched_control" => CapMap::from_xml(CapMapType::SchedControl, xml_sdf, &*child)?,
+                 "cap_asid_control" => CapMap::from_xml(CapMapType::AsidControl, xml_sdf, &*child)?,
++                "cap_vm_vspace" => CapMap::from_xml(CapMapType::VmVSpace, xml_sdf, &*child)?,
++                "cap_mr_frames" => CapMap::from_xml(CapMapType::MrFrames { size_bits: 0 }, xml_sdf, &*child)?,
+                 child_name => {
+                     let location = loc_string(xml_sdf, child.range().start);
+                     if let Some(type_name) = child_name.strip_prefix("cap_") {

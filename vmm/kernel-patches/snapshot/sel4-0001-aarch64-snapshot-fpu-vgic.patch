@@ -1,0 +1,608 @@
+From 792951e321bd034c497e8a8b5b62e11e9fe970ef Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 13:08:53 -0300
+Subject: [PATCH 1/2] aarch64: VMM access to guest FPU/SIMD and vGIC state for
+ VM snapshots
+
+TCB_ReadFPU/WriteFPU (TCB cap): Q0-Q31, FPSR, FPCR of a thread, saving a live copy first.
+ARM_VCPU_ReadVGIC/WriteVGIC (VCPU cap): list registers, VMCR, APR, masked vPPIs; list
+registers are sanitised on write (no HW bit, no physical INTID). New labels are appended
+after all existing ones, so the Microkit 2.3.1 SDK binaries stay ABI-compatible.
+---
+ include/arch/arm/arch/object/vcpu.h           |   8 +
+ .../arm/interfaces/object-api-arch.xml        | 120 +++++++++++++
+ .../interfaces/object-api-sel4-arch.xml       |  93 ++++++++++
+ .../aarch64/sel4/sel4_arch/types.h            |  17 ++
+ libsel4/tools/syscall_stub_gen.py             |   4 +-
+ src/arch/arm/object/vcpu.c                    | 161 ++++++++++++++++++
+ src/object/tcb.c                              |  82 +++++++++
+ 7 files changed, 484 insertions(+), 1 deletion(-)
+
+diff --git a/include/arch/arm/arch/object/vcpu.h b/include/arch/arm/arch/object/vcpu.h
+index 63044d4..d057c83 100644
+--- a/include/arch/arm/arch/object/vcpu.h
++++ b/include/arch/arm/arch/object/vcpu.h
+@@ -140,6 +140,14 @@ exception_t invokeVCPUReadReg(vcpu_t *vcpu, word_t field, bool_t call);
+ exception_t invokeVCPUInjectIRQ(vcpu_t *vcpu, unsigned long index, virq_t virq);
+ exception_t invokeVCPUSetTCB(vcpu_t *vcpu, tcb_t *tcb);
+ exception_t invokeVCPUAckVPPI(vcpu_t *vcpu, VPPIEventIRQ_t vppi);
++#ifdef CONFIG_ARCH_AARCH64
++/* Uno V2 snapshot */
++exception_t decodeVCPUReadVGIC(cap_t cap, bool_t call);
++exception_t decodeVCPUWriteVGIC(cap_t cap, word_t length, word_t *buffer);
++exception_t invokeVCPUReadVGIC(vcpu_t *vcpu, bool_t call);
++exception_t invokeVCPUWriteVGIC(vcpu_t *vcpu, uint32_t vmcr, uint32_t apr, word_t vppi, word_t num_lr,
++                                const word_t *lrs);
++#endif
+ static word_t vcpu_hw_read_reg(word_t reg_index);
+ static void vcpu_hw_write_reg(word_t reg_index, word_t reg);
+ 
+diff --git a/libsel4/arch_include/arm/interfaces/object-api-arch.xml b/libsel4/arch_include/arm/interfaces/object-api-arch.xml
+index cf52870..6ecea7d 100644
+--- a/libsel4/arch_include/arm/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/arm/interfaces/object-api-arch.xml
+@@ -1184,4 +1184,124 @@
+             </error>
+         </method>
+     </interface>
++    <!-- Uno V2 snapshot (memory snapshot / restore of a running VM). Appended at the very end of
++         the arch invocations so that every existing invocation label keeps its number, and the
++         signed Microkit 2.3.1 tool, monitor, loader and capDL initialiser stay ABI-compatible. -->
++    <interface name="seL4_TCB" manual_name="TCB" cap_description="Capability to the TCB which is being operated on.">
++        <method id="TCBReadFPU" name="ReadFPU" manual_name="Read FPU Registers" manual_label="tcb_readfpu">
++            <condition><and><config var="CONFIG_ARCH_AARCH64"/><config var="CONFIG_HAVE_FPU"/></and></condition>
++            <brief>
++                Read the FPU/SIMD registers (Q0-Q31, FPSR, FPCR) of a thread.
++            </brief>
++            <description>
++                Saves the live FPU state of the thread first if it currently owns the FPU (on any core).
++                For a VCPU thread this is the guest's FP/SIMD state. The caller should have suspended the
++                thread (or have it blocked on a fault) to get a consistent value. The caller needs an IPC
++                buffer (66 message registers).
++            </description>
++            <param dir="out" name="regs" type="seL4_ARM_FPUContext"
++                description="Q0-Q31 as 64 words (low, high), then FPSR and FPCR"/>
++            <error name="seL4_IllegalOperation">
++                <description>
++                    The <texttt text="_service"/> is the current thread, or the caller has no IPC buffer.
++                </description>
++            </error>
++            <error name="seL4_InvalidCapability">
++                <description>
++                    The <texttt text="_service"/> is a CPtr to a capability of the wrong type.
++                </description>
++            </error>
++        </method>
++        <method id="TCBWriteFPU" name="WriteFPU" manual_name="Write FPU Registers" manual_label="tcb_writefpu">
++            <condition><and><config var="CONFIG_ARCH_AARCH64"/><config var="CONFIG_HAVE_FPU"/></and></condition>
++            <brief>
++                Write the FPU/SIMD registers (Q0-Q31, FPSR, FPCR) of a thread.
++            </brief>
++            <description>
++                The thread gives up FPU ownership first, so the new values are loaded the next time it
++                uses the FPU. FPSR/FPCR are taken as given: a thread can write them itself at EL0.
++            </description>
++            <param dir="in" name="regs" type="seL4_ARM_FPUContext"
++                description="Q0-Q31 as 64 words (low, high), then FPSR and FPCR"/>
++            <error name="seL4_IllegalOperation">
++                <description>
++                    The <texttt text="_service"/> is the current thread.
++                </description>
++            </error>
++            <error name="seL4_InvalidCapability">
++                <description>
++                    The <texttt text="_service"/> is a CPtr to a capability of the wrong type.
++                </description>
++            </error>
++            <error name="seL4_TruncatedMessage">
++                <description>
++                    The message is shorter than 66 words (no IPC buffer).
++                </description>
++            </error>
++        </method>
++    </interface>
++    <interface name="seL4_ARM_VCPU" manual_name="VCPU"
++        cap_description="Capability to the VCPU being operated on.">
++        <method id="ARMVCPUReadVGIC" name="ReadVGIC" manual_name="Read vGIC state">
++            <condition><and><config var="CONFIG_ARCH_AARCH64"/><config var="CONFIG_ARM_HYPERVISOR_SUPPORT"/></and></condition>
++            <brief>
++                Read the virtual GIC CPU-interface state of a VCPU.
++            </brief>
++            <description>
++                Returns the list registers, VMCR, APR, the hypervisor control register (read-only) and
++                which virtual PPIs are masked waiting for AckVPPI. If the VCPU state is loaded on this
++                core it is saved to the VCPU object first. Not supported on SMP kernels yet.
++            </description>
++            <param dir="out" name="ctx" type="seL4_ARM_VGICContext"
++                description="vGIC CPU-interface state"/>
++            <error name="seL4_IllegalOperation">
++                <description>
++                    The <texttt text="_service"/> is a CPtr to a capability of the wrong type, the kernel is
++                    an SMP kernel, the GIC has more list registers than seL4_ARM_VGIC_MaxLR, or the caller
++                    has no IPC buffer.
++                </description>
++            </error>
++            <error name="seL4_InvalidCapability">
++                <description>
++                    The <texttt text="_service"/> is a CPtr to a capability of the wrong type.
++                </description>
++            </error>
++        </method>
++        <method id="ARMVCPUWriteVGIC" name="WriteVGIC" manual_name="Write vGIC state">
++            <condition><and><config var="CONFIG_ARCH_AARCH64"/><config var="CONFIG_ARM_HYPERVISOR_SUPPORT"/></and></condition>
++            <brief>
++                Write the virtual GIC CPU-interface state of a VCPU.
++            </brief>
++            <description>
++                Writes VMCR, APR, the masked virtual PPIs and num_lr list registers; the remaining list
++                registers become invalid. hcr is ignored. List registers are sanitised: the hardware
++                bit and the physical interrupt field are cleared, so a list register can never be
++                linked to a physical interrupt. Not supported on SMP kernels yet.
++            </description>
++            <param dir="in" name="ctx" type="seL4_ARM_VGICContext"
++                description="vGIC CPU-interface state"/>
++            <error name="seL4_IllegalOperation">
++                <description>
++                    The <texttt text="_service"/> is a CPtr to a capability of the wrong type, or the kernel
++                    is an SMP kernel.
++                </description>
++            </error>
++            <error name="seL4_InvalidCapability">
++                <description>
++                    The <texttt text="_service"/> is a CPtr to a capability of the wrong type.
++                </description>
++            </error>
++            <error name="seL4_RangeError">
++                <description>
++                    num_lr is larger than the number of list registers of the GIC, or a valid list
++                    register names a virtual interrupt ID of 1020 or above.
++                </description>
++            </error>
++            <error name="seL4_TruncatedMessage">
++                <description>
++                    The message is shorter than 21 words (no IPC buffer).
++                </description>
++            </error>
++        </method>
++    </interface>
+ </api>
+diff --git a/libsel4/sel4_arch_include/aarch64/interfaces/object-api-sel4-arch.xml b/libsel4/sel4_arch_include/aarch64/interfaces/object-api-sel4-arch.xml
+index d060e7a..d7337eb 100644
+--- a/libsel4/sel4_arch_include/aarch64/interfaces/object-api-sel4-arch.xml
++++ b/libsel4/sel4_arch_include/aarch64/interfaces/object-api-sel4-arch.xml
+@@ -54,6 +54,99 @@
+         <member name="x6"/>
+         <member name="x7"/>
+     </struct>
++    <!-- Uno V2 snapshot: guest FPU/SIMD context (TCB_ReadFPU/WriteFPU) and vGIC CPU-interface
++         context (ARM_VCPU_ReadVGIC/WriteVGIC). Word layout = struct layout in sel4_arch/types.h. -->
++    <struct name="seL4_ARM_FPUContext">
++        <member name="vregs[0]"/>
++        <member name="vregs[1]"/>
++        <member name="vregs[2]"/>
++        <member name="vregs[3]"/>
++        <member name="vregs[4]"/>
++        <member name="vregs[5]"/>
++        <member name="vregs[6]"/>
++        <member name="vregs[7]"/>
++        <member name="vregs[8]"/>
++        <member name="vregs[9]"/>
++        <member name="vregs[10]"/>
++        <member name="vregs[11]"/>
++        <member name="vregs[12]"/>
++        <member name="vregs[13]"/>
++        <member name="vregs[14]"/>
++        <member name="vregs[15]"/>
++        <member name="vregs[16]"/>
++        <member name="vregs[17]"/>
++        <member name="vregs[18]"/>
++        <member name="vregs[19]"/>
++        <member name="vregs[20]"/>
++        <member name="vregs[21]"/>
++        <member name="vregs[22]"/>
++        <member name="vregs[23]"/>
++        <member name="vregs[24]"/>
++        <member name="vregs[25]"/>
++        <member name="vregs[26]"/>
++        <member name="vregs[27]"/>
++        <member name="vregs[28]"/>
++        <member name="vregs[29]"/>
++        <member name="vregs[30]"/>
++        <member name="vregs[31]"/>
++        <member name="vregs[32]"/>
++        <member name="vregs[33]"/>
++        <member name="vregs[34]"/>
++        <member name="vregs[35]"/>
++        <member name="vregs[36]"/>
++        <member name="vregs[37]"/>
++        <member name="vregs[38]"/>
++        <member name="vregs[39]"/>
++        <member name="vregs[40]"/>
++        <member name="vregs[41]"/>
++        <member name="vregs[42]"/>
++        <member name="vregs[43]"/>
++        <member name="vregs[44]"/>
++        <member name="vregs[45]"/>
++        <member name="vregs[46]"/>
++        <member name="vregs[47]"/>
++        <member name="vregs[48]"/>
++        <member name="vregs[49]"/>
++        <member name="vregs[50]"/>
++        <member name="vregs[51]"/>
++        <member name="vregs[52]"/>
++        <member name="vregs[53]"/>
++        <member name="vregs[54]"/>
++        <member name="vregs[55]"/>
++        <member name="vregs[56]"/>
++        <member name="vregs[57]"/>
++        <member name="vregs[58]"/>
++        <member name="vregs[59]"/>
++        <member name="vregs[60]"/>
++        <member name="vregs[61]"/>
++        <member name="vregs[62]"/>
++        <member name="vregs[63]"/>
++        <member name="fpsr"/>
++        <member name="fpcr"/>
++    </struct>
++    <struct name="seL4_ARM_VGICContext">
++        <member name="hcr"/>
++        <member name="vmcr"/>
++        <member name="apr"/>
++        <member name="vppi_masked"/>
++        <member name="num_lr"/>
++        <member name="lr[0]"/>
++        <member name="lr[1]"/>
++        <member name="lr[2]"/>
++        <member name="lr[3]"/>
++        <member name="lr[4]"/>
++        <member name="lr[5]"/>
++        <member name="lr[6]"/>
++        <member name="lr[7]"/>
++        <member name="lr[8]"/>
++        <member name="lr[9]"/>
++        <member name="lr[10]"/>
++        <member name="lr[11]"/>
++        <member name="lr[12]"/>
++        <member name="lr[13]"/>
++        <member name="lr[14]"/>
++        <member name="lr[15]"/>
++    </struct>
+     <interface name="seL4_ARM_VSpace" manual_name="Page Global Directory"
+         cap_description="Capability to the top level translation table being operated on.">
+         <method id="ARMVSpaceClean_Data" name="Clean_Data" manual_label="vspace_clean"
+diff --git a/libsel4/sel4_arch_include/aarch64/sel4/sel4_arch/types.h b/libsel4/sel4_arch_include/aarch64/sel4/sel4_arch/types.h
+index ef2674f..eca1175 100644
+--- a/libsel4/sel4_arch_include/aarch64/sel4/sel4_arch/types.h
++++ b/libsel4/sel4_arch_include/aarch64/sel4/sel4_arch/types.h
+@@ -23,3 +23,20 @@ typedef struct seL4_ARM_SMCContext_ {
+     /* register arguments */
+     seL4_Word x0, x1, x2, x3, x4, x5, x6, x7;
+ } seL4_ARM_SMCContext;
++
++/* Uno V2 snapshot: FPU/SIMD state of a thread (seL4_TCB_ReadFPU / seL4_TCB_WriteFPU).
++ * vregs[2n] / vregs[2n+1] are the low / high 64 bits of Qn. */
++typedef struct seL4_ARM_FPUContext_ {
++    seL4_Word vregs[64];
++    seL4_Word fpsr, fpcr;
++} seL4_ARM_FPUContext;
++
++/* Uno V2 snapshot: vGIC CPU-interface state of a VCPU (seL4_ARM_VCPU_ReadVGIC / WriteVGIC).
++ * hcr is read-only (kernel-managed, ignored on write); vppi_masked: bit 0 = virtual timer PPI
++ * masked until AckVPPI; lr[] holds the list registers in the hardware format of the GIC
++ * (GICH_LRn for GICv2, ICH_LRn_EL2 for GICv3), num_lr of them are valid. */
++#define seL4_ARM_VGIC_MaxLR 16
++typedef struct seL4_ARM_VGICContext_ {
++    seL4_Word hcr, vmcr, apr, vppi_masked, num_lr;
++    seL4_Word lr[seL4_ARM_VGIC_MaxLR];
++} seL4_ARM_VGICContext;
+diff --git a/libsel4/tools/syscall_stub_gen.py b/libsel4/tools/syscall_stub_gen.py
+index 74fa176..0fe1869 100644
+--- a/libsel4/tools/syscall_stub_gen.py
++++ b/libsel4/tools/syscall_stub_gen.py
+@@ -75,7 +75,7 @@ WORD_CONST_SUFFIX_BITS = {
+ }
+ 
+ # Maximum number of words that will be in a message.
+-MAX_MESSAGE_LENGTH = 64
++MAX_MESSAGE_LENGTH = 120  # = seL4_MsgMaxLength (Uno: FPU context is 66 words)
+ 
+ # Headers to include
+ INCLUDES = [
+@@ -296,6 +296,8 @@ def init_arch_types(wordsize, args):
+             CapType("seL4_ARM_SMC", wordsize),
+             StructType("seL4_UserContext", wordsize * 36, wordsize),
+             StructType("seL4_ARM_SMCContext", wordsize * 8, wordsize),
++            StructType("seL4_ARM_FPUContext", wordsize * 66, wordsize),
++            StructType("seL4_ARM_VGICContext", wordsize * 21, wordsize),
+             Type("seL4_VCPUReg", wordsize, wordsize),
+         ] + arm_smmu,
+ 
+diff --git a/src/arch/arm/object/vcpu.c b/src/arch/arm/object/vcpu.c
+index 0fe1401..9077447 100644
+--- a/src/arch/arm/object/vcpu.c
++++ b/src/arch/arm/object/vcpu.c
+@@ -492,6 +492,161 @@ exception_t decodeVCPUInjectIRQ(cap_t cap, word_t length, word_t *buffer)
+     return invokeVCPUInjectIRQ(vcpu, index, virq);
+ }
+ 
++#ifdef CONFIG_ARCH_AARCH64
++/* Uno V2 snapshot: read/write the vGIC CPU-interface state of a VCPU (list registers, VMCR, APR,
++ * masked virtual PPIs), so that a VMM can save a running guest and restore it exactly. Authority:
++ * the VCPU cap (the same cap already allows InjectIRQ and Read/WriteRegs). The message layout is
++ * seL4_ARM_VGICContext: hcr, vmcr, apr, vppi_masked, num_lr, lr[UNO_VGIC_MAX_LR]. */
++#define UNO_VGIC_MAX_LR 16
++#define UNO_VGIC_CONTEXT_WORDS (5 + UNO_VGIC_MAX_LR)
++#ifdef CONFIG_ARM_GIC_V3_SUPPORT
++/* ICH_LR<n>_EL2: keep State[63:62], Group[60], Priority[55:48], EOI[41], vINTID[31:0];
++ * HW[61] and the rest of pINTID[40:32] are cleared: no link to a physical interrupt. */
++#define UNO_VGIC_LR_KEEP     0xd0ff0200ffffffffull
++#define UNO_VGIC_LR_STATE(w) (((w) >> 62) & 3)
++#define UNO_VGIC_LR_VID(w)   ((w) & 0xffffffffull)
++/* ICH_VMCR_EL2: VPMR, VBPR0, VBPR1, VEOIM, VCBPR, VFIQEn, VAckCtl, VENG1, VENG0 */
++#define UNO_VGIC_VMCR_KEEP   0xfffc021fu
++#else
++/* GICH_LR<n>: keep Grp1[30], State[29:28], Priority[27:23], EOI[19], CPUID[12:10], VirtualID[9:0];
++ * HW[31] is cleared: no link to a physical interrupt. */
++#define UNO_VGIC_LR_KEEP     0x7f881fffull
++#define UNO_VGIC_LR_STATE(w) (((w) >> 28) & 3)
++#define UNO_VGIC_LR_VID(w)   ((w) & 0x3ffull)
++/* GICH_VMCR: VMPriMask, VMBP, VMABP, VEM, VMCBPR, VMFIQEn, VMAckCtl, VMGrp1En, VMGrp0En */
++#define UNO_VGIC_VMCR_KEEP   0xf8fc021fu
++#endif
++
++static exception_t vgicSnapshotPrecheck(void)
++{
++#ifdef ENABLE_SMP_SUPPORT
++    /* The VCPU state may be loaded on another core; a remote flush is not implemented yet. */
++    userError("VCPU Read/WriteVGIC: not supported on SMP kernels yet.");
++    current_syscall_error.type = seL4_IllegalOperation;
++    return EXCEPTION_SYSCALL_ERROR;
++#else
++    if (gic_vcpu_num_list_regs > UNO_VGIC_MAX_LR) {
++        userError("VCPU Read/WriteVGIC: GIC has more list registers than supported.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    return EXCEPTION_NONE;
++#endif
++}
++
++/* Make the VCPU object authoritative: if its state is loaded in this core's hardware, save it
++ * there and unload it; vcpu_switch() loads it again when its thread next runs. */
++static void vgicSnapshotSync(vcpu_t *vcpu)
++{
++    if (vcpu == ARCH_NODE_STATE(armHSCurVCPU)) {
++        vcpu_flush();
++    }
++}
++
++exception_t invokeVCPUReadVGIC(vcpu_t *vcpu, bool_t call)
++{
++    tcb_t *thread = NODE_STATE(ksCurThread);
++
++    vgicSnapshotSync(vcpu);
++    if (call) {
++        word_t *ipcBuffer = lookupIPCBuffer(true, thread);
++        word_t i, vppi = 0, length = 0;
++        for (i = 0; i < n_VPPIEventIRQ; i++) {
++            if (vcpu->vppi_masked[i]) {
++                vppi |= BIT(i);
++            }
++        }
++        setMR(thread, ipcBuffer, 0, vcpu->vgic.hcr);
++        setMR(thread, ipcBuffer, 1, vcpu->vgic.vmcr);
++        setMR(thread, ipcBuffer, 2, vcpu->vgic.apr);
++        setMR(thread, ipcBuffer, 3, vppi);
++        setMR(thread, ipcBuffer, 4, gic_vcpu_num_list_regs);
++        for (i = 0; i < UNO_VGIC_MAX_LR; i++) {
++            length = setMR(thread, ipcBuffer, 5 + i, i < gic_vcpu_num_list_regs ? vcpu->vgic.lr[i].words[0] : 0);
++        }
++        setRegister(thread, badgeRegister, 0);
++        setRegister(thread, msgInfoRegister, wordFromMessageInfo(seL4_MessageInfo_new(0, 0, 0, length)));
++    }
++    setThreadState(thread, ThreadState_Running);
++    return EXCEPTION_NONE;
++}
++
++exception_t decodeVCPUReadVGIC(cap_t cap, bool_t call)
++{
++    exception_t status = vgicSnapshotPrecheck();
++    if (status != EXCEPTION_NONE) {
++        return status;
++    }
++    if (call && lookupIPCBuffer(true, NODE_STATE(ksCurThread)) == NULL) {
++        userError("VCPU ReadVGIC: No IPC buffer to return the state in.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    return invokeVCPUReadVGIC(VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)), call);
++}
++
++exception_t invokeVCPUWriteVGIC(vcpu_t *vcpu, uint32_t vmcr, uint32_t apr, word_t vppi, word_t num_lr,
++                                const word_t *lrs)
++{
++    word_t i;
++
++    vgicSnapshotSync(vcpu);
++    vcpu->vgic.vmcr = vmcr;
++    vcpu->vgic.apr = apr;
++    for (i = 0; i < gic_vcpu_num_list_regs; i++) {
++        vcpu->vgic.lr[i].words[0] = i < num_lr ? lrs[i] : 0;
++    }
++    for (i = 0; i < n_VPPIEventIRQ; i++) {
++        vcpu->vppi_masked[i] = !!(vppi & BIT(i));
++    }
++    return EXCEPTION_NONE;
++}
++
++exception_t decodeVCPUWriteVGIC(cap_t cap, word_t length, word_t *buffer)
++{
++    word_t lrs[UNO_VGIC_MAX_LR];
++    word_t vmcr, apr, vppi, num_lr, i;
++    exception_t status = vgicSnapshotPrecheck();
++    if (status != EXCEPTION_NONE) {
++        return status;
++    }
++    if (length < UNO_VGIC_CONTEXT_WORDS || buffer == NULL) {
++        userError("VCPU WriteVGIC: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    /* word 0 (hcr) is kernel-managed and ignored */
++    vmcr = getSyscallArg(1, buffer);
++    apr = getSyscallArg(2, buffer);
++    vppi = getSyscallArg(3, buffer);
++    num_lr = getSyscallArg(4, buffer);
++    if (num_lr > gic_vcpu_num_list_regs) {
++        userError("VCPU WriteVGIC: num_lr %lu > %lu list registers.", (unsigned long)num_lr,
++                  (unsigned long)gic_vcpu_num_list_regs);
++        current_syscall_error.type = seL4_RangeError;
++        current_syscall_error.rangeErrorMin = 0;
++        current_syscall_error.rangeErrorMax = gic_vcpu_num_list_regs;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    for (i = 0; i < num_lr; i++) {
++        word_t lr = getSyscallArg(5 + i, buffer) & UNO_VGIC_LR_KEEP;
++        if (UNO_VGIC_LR_STATE(lr) != 0 && UNO_VGIC_LR_VID(lr) >= 1020) {
++            userError("VCPU WriteVGIC: list register %lu names virtual IRQ %lu.", (unsigned long)i,
++                      (unsigned long)UNO_VGIC_LR_VID(lr));
++            current_syscall_error.type = seL4_RangeError;
++            current_syscall_error.rangeErrorMin = 0;
++            current_syscall_error.rangeErrorMax = 1019;
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++        lrs[i] = lr;
++    }
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    return invokeVCPUWriteVGIC(VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)), vmcr & UNO_VGIC_VMCR_KEEP,
++                               (uint32_t)apr, vppi, num_lr, lrs);
++}
++#endif /* CONFIG_ARCH_AARCH64 */
++
+ exception_t decodeARMVCPUInvocation(
+     word_t label,
+     word_t length,
+@@ -513,6 +668,12 @@ exception_t decodeARMVCPUInvocation(
+         return decodeVCPUInjectIRQ(cap, length, buffer);
+     case ARMVCPUAckVPPI:
+         return decodeVCPUAckVPPI(cap, length, buffer);
++#ifdef CONFIG_ARCH_AARCH64
++    case ARMVCPUReadVGIC:
++        return decodeVCPUReadVGIC(cap, call);
++    case ARMVCPUWriteVGIC:
++        return decodeVCPUWriteVGIC(cap, length, buffer);
++#endif
+     default:
+         userError("VCPU: Illegal operation.");
+         current_syscall_error.type = seL4_IllegalOperation;
+diff --git a/src/object/tcb.c b/src/object/tcb.c
+index 521e33b..edce6ec 100644
+--- a/src/object/tcb.c
++++ b/src/object/tcb.c
+@@ -26,6 +26,9 @@
+ #include <string.h>
+ #include <stdint.h>
+ #include <arch/smp/ipi_inline.h>
++#if defined(CONFIG_ARCH_AARCH64) && defined(CONFIG_HAVE_FPU)
++#include <machine/fpu.h>
++#endif
+ 
+ #define NULL_PRIO 0
+ 
+@@ -845,6 +848,77 @@ static exception_t decodeSetFlags(cap_t cap, word_t length, bool_t call, word_t
+  * exception cases for the preemptible bottom end, as they call the invoke
+  * functions directly.  This is a significant deviation from the Haskell
+  * spec. */
++#if defined(CONFIG_ARCH_AARCH64) && defined(CONFIG_HAVE_FPU)
++/* Uno V2 snapshot: read/write the FPU/SIMD state of a thread (for a VCPU thread: of the guest).
++ * Message layout (66 words, seL4_ARM_FPUContext): Q0..Q31 as 64 words (low, high), FPSR, FPCR.
++ * Authority: the TCB cap, same as ReadRegisters/WriteRegisters. The live FPU state is saved into
++ * the TCB first (fpuRelease also handles an owner on another core). */
++#define UNO_FPU_CONTEXT_WORDS 66
++
++static exception_t decodeReadFPU(cap_t cap, bool_t call)
++{
++    tcb_t *thread = TCB_PTR(cap_thread_cap_get_capTCBPtr(cap));
++    tcb_t *cur = NODE_STATE(ksCurThread);
++
++    if (thread == cur) {
++        userError("TCB ReadFPU: Attempted to read our own FPU registers.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (call && lookupIPCBuffer(true, cur) == NULL) {
++        userError("TCB ReadFPU: No IPC buffer to return the registers in.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    setThreadState(cur, ThreadState_Restart);
++    fpuRelease(thread);
++    if (call) {
++        word_t *ipcBuffer = lookupIPCBuffer(true, cur);
++        const user_fpu_state_t *fpu = &thread->tcbArch.tcbContext.fpuState;
++        word_t i, length;
++        for (i = 0; i < 64; i++) {
++            setMR(cur, ipcBuffer, i, fpu->vregs[i]);
++        }
++        setMR(cur, ipcBuffer, 64, fpu->fpsr);
++        length = setMR(cur, ipcBuffer, 65, fpu->fpcr);
++        setRegister(cur, badgeRegister, 0);
++        setRegister(cur, msgInfoRegister, wordFromMessageInfo(seL4_MessageInfo_new(0, 0, 0, length)));
++    }
++    setThreadState(cur, ThreadState_Running);
++    return EXCEPTION_NONE;
++}
++
++static exception_t decodeWriteFPU(cap_t cap, word_t length, word_t *buffer)
++{
++    tcb_t *thread = TCB_PTR(cap_thread_cap_get_capTCBPtr(cap));
++    user_fpu_state_t *fpu;
++    word_t i;
++
++    if (length < UNO_FPU_CONTEXT_WORDS || buffer == NULL) {
++        userError("TCB WriteFPU: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (thread == NODE_STATE(ksCurThread)) {
++        userError("TCB WriteFPU: Attempted to write our own FPU registers.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    /* Drop a live copy in the FPU so that it is not saved over the new values later. */
++    fpuRelease(thread);
++    fpu = &thread->tcbArch.tcbContext.fpuState;
++    for (i = 0; i < 64; i++) {
++        fpu->vregs[i] = getSyscallArg(i, buffer);
++    }
++    fpu->fpsr = (uint32_t)getSyscallArg(64, buffer);
++    fpu->fpcr = (uint32_t)getSyscallArg(65, buffer);
++    return EXCEPTION_NONE;
++}
++#endif /* CONFIG_ARCH_AARCH64 && CONFIG_HAVE_FPU */
++
+ exception_t decodeTCBInvocation(word_t invLabel, word_t length, cap_t cap,
+                                 cte_t *slot, bool_t call, word_t *buffer)
+ {
+@@ -937,6 +1011,14 @@ exception_t decodeTCBInvocation(word_t invLabel, word_t length, cap_t cap,
+     case TCBSetFlags:
+         return decodeSetFlags(cap, length, call, buffer);
+ 
++#if defined(CONFIG_ARCH_AARCH64) && defined(CONFIG_HAVE_FPU)
++    case TCBReadFPU:
++        return decodeReadFPU(cap, call);
++
++    case TCBWriteFPU:
++        return decodeWriteFPU(cap, length, buffer);
++#endif
++
+     default:
+         /* Haskell: "throw IllegalOperation" */
+         userError("TCB: Illegal operation.");
+-- 
+2.50.0
+

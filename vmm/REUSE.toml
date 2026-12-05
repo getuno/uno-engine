@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Licences of files that carry no header of their own: patches and diffs (kept byte for byte so
+# that they still apply), JSON test scenarios, lock files, fuzz seeds and other binary inputs.
+# Patches name their upstream authors in their own From: lines.
+version = 1
+
+[[annotations]]
+path = [
+  "b3/patches/**",
+  "cellall/patches/**",
+  "d1/patches/**",
+  "formal/mutants/cbmc/guest_ram_lazy_dead_ignored.patch",
+  "m1v/patches/**",
+  "manager/patches/**",
+  "p1/patches/**",
+  "p2/patches/**",
+  "s1/patches/**",
+  "s2/patches/**",
+  "s3/patches/**",
+  "s4/patches/**",
+  "s5/patches/**",
+  "scripts/linux/spark-patches/microkit-2.3.1-cells.patch",
+  "scripts/linux/spark-patches/microkit-2.3.1-x86-execute-never.patch",
+  "scripts/linux/spark-patches/rust-sel4-capdl-control-caps.patch",
+  "scripts/linux/spark-patches/rust-sel4-x86-execute-never.patch",
+  "u1/patches/**",
+  "v13/patches/**",
+  "v2/microkit-patches/**",
+  "v5/patches/**",
+  "x1/patches/**",
+  "x2/patches/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = [
+  "d1/guest/patches/**",
+  "formal/x64/pristine-vs-spark.norm.diff",
+  "formal/x64/pristine-vs-spark.symbols.diff",
+  "formal/x64/spark-vs-ours.norm.diff",
+  "kernel-patches/amdvi/**",
+  "kernel-patches/mcs/**",
+  "kernel-patches/snapshot/**",
+  "kernel-patches/svm/**",
+  "kernel-patches/vtx/**",
+  "scripts/linux/spark-patches/sel4-0001-pr1729-vtd-invalidate-iommu-caches.patch",
+  "scripts/linux/spark-patches/sel4-0002-pr1729-vtd-register-field-name.patch",
+  "scripts/linux/spark-patches/sel4-0003-vtd-caching-mode-check-fix.patch",
+  "scripts/linux/spark-patches/sel4-0004-x86_64-execute-never.patch",
+  "scripts/linux/spark-patches/sel4-0005-x86-mcs-apic-timer-ratio.patch",
+  "scripts/linux/spark-patches/sel4-0006-mcs-fastpath-dequeue.patch",
+  "scripts/linux/spark-patches/sel4-0007-x86-fastpath-asid-check.patch",
+  "scripts/linux/spark-patches/sel4-0008-x86-iopt-unmap-final-cap.patch",
+  "scripts/linux/spark-patches/sel4-0009-x86-ioapic-ioredtbl-state.patch",
+  "scripts/mc/diag-pause-rewind.patch",
+  "scripts/mc/diag-schedule.patch",
+  "scripts/mc/diag-svm-irq.patch",
+  "tests/svm/count-entries.patch",
+  "tests/vtx/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = [
+  "formal/mutants/cbmc/uno_ctl_drv_mmap_len_unbounded.patch",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "GPL-2.0-only OR BSD-2-Clause"
+
+[[annotations]]
+path = [
+  "tests/vtd/qemu-vtd-test.patch",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "GPL-2.0-or-later AND LGPL-2.1-or-later"
+
+[[annotations]]
+path = [
+  "CONTRIBUTING.md",
+  "NOTICE",
+  "README.md",
+  "SECURITY.md",
+  "boot/efi/Cargo.lock",
+  "cpuprof/profiles/**",
+  "deps.lock",
+  "docs/README.md",
+  "formal/aeneas/lake-manifest.json",
+  "formal/aeneas/lean-toolchain",
+  "formal/aeneas/rtc/crate/Cargo.lock",
+  "formal/aeneas/tsccal/crate/Cargo.lock",
+  "formal/cbmc/summary.tsv",
+  "formal/cbmc/unwindset_dirty_log.txt",
+  "formal/mutants/aeneas/**",
+  "formal/mutants/cbmc/frame_filter_no_src_mac.patch",
+  "formal/mutants/cbmc/i8042_cmd_keeps_pending.patch",
+  "formal/mutants/cbmc/identity_mac_no_colon.patch",
+  "formal/mutants/cbmc/identity_uxi2_prefix33.patch",
+  "formal/mutants/cbmc/tsc_plan_tol_strict.patch",
+  "formal/mutants/cbmc/uxr1_exit_any_length.patch",
+  "formal/mutants/kani/**",
+  "formal/mutants/ring/**",
+  "formal/x64/REPORT-2026-10-30.txt",
+  "hw/demo-node/cmos-index",
+  "image/Cargo.lock",
+  "manager/Cargo.lock",
+  "manager/fuzz/Cargo.lock",
+  "manager/fuzz/regressions/**",
+  "manager/fuzz/seeds/**",
+  "manager/sel4/Cargo.lock",
+  "manager/sys/ram_band.txt",
+  "scripts/g1/steps.json",
+  "scripts/linux/docker/Dockerfile",
+  "scripts/linux/requirements-sdfgen.txt",
+  "scripts/linux/sel4-build-requirements.txt",
+  "scripts/linux/spark-patches/SHA256SUMS",
+  "scripts/m1/steps/**",
+  "scripts/p1/steps/**",
+  "scripts/p2/steps/**",
+  "scripts/p3/steps/**",
+  "scripts/requirements-sdfgen.txt",
+  "scripts/steps/**",
+  "scripts/svm/sel4-build-requirements.txt",
+  "scripts/usb/steps/**",
+  "scripts/v2/sel4-build-requirements.txt",
+  "scripts/v5/steps/**",
+  "scripts/x1/steps/**",
+  "scripts/x2/steps/**",
+  "svm/guest/node-debs.lock",
+  "usb/integration/**",
+  "usbnet/README.md",
+  "v13/fuzz/frame_filter/seeds/**",
+  "v13/fuzz/libvmm/README.md",
+  "v13/fuzz/libvmm/regress/**",
+  "v13/fuzz/libvmm/seeds/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
+path = [
+  "scripts/mc/qemu-svm-vmrun-intr.patch",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+[[annotations]]
+path = [
+  "scripts/s5/qemu-tsc-ratio.patch",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "LGPL-2.1-or-later AND MIT"

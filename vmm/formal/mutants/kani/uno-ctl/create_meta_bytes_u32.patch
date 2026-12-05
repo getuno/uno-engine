@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..405a575 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1628,7 +1628,7 @@ impl Response {
+                 w.u64(h.chunk_bytes); //                     48
+                 w.u64(h.features); //                        56
+             }
+-            Body::Created { meta_bytes } => w.u64(*meta_bytes), // 32
++            Body::Created { meta_bytes } => w.u32(*meta_bytes as u32), // 32
+             Body::VmStats(s) => {
+                 w.u32(STATS_SCOPE_VM); //                    32
+                 w.u8(s.state.wire()); //                     36

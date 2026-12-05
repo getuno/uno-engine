@@ -1,0 +1,85 @@
+From daa3e2cf2f5f1dab4b432fe795b82fb9c494b41f Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 04:09:04 +0000
+Subject: [PATCH] tool: 2 MiB frames in an I/O address space when the kernel
+ has AMD-Vi
+
+uno-vmm's AMD-Vi backend (kernel-patches/amdvi/0002) maps 2 MiB and 1 GiB frames into an
+IOSpace as one entry; upstream VT-d takes 4 KiB frames only, hence the tool's refusal. Keep the
+refusal unless the kernel configuration says AMD_VI. Without it an IOMMU-mapped guest RAM of
+256 MiB is 65 536 frames and the initialiser runs out of CSpace slots copying their caps.
+---
+ tool/microkit/src/sdf.rs               | 2 +-
+ tool/microkit/src/sdf/memory_region.rs | 3 ++-
+ tool/microkit/src/sel4.rs              | 7 +++++++
+ 3 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/tool/microkit/src/sdf.rs b/tool/microkit/src/sdf.rs
+index 3a2f8b4..1a52fbb 100644
+--- a/tool/microkit/src/sdf.rs
++++ b/tool/microkit/src/sdf.rs
+@@ -567,7 +567,7 @@ pub fn parse(
+         }
+     }
+ 
+-    check_io_maps(&xml_sdf, &mrs, &iomaps)?;
++    check_io_maps(&xml_sdf, &mrs, &iomaps, config.iommu_large_pages)?;
+ 
+     // Ensure that there are no overlapping extra cap maps in the user caps region
+     // and we are not mapping in the same cap from the same source more than once
+diff --git a/tool/microkit/src/sdf/memory_region.rs b/tool/microkit/src/sdf/memory_region.rs
+index 0d80d97..e25bf0b 100644
+--- a/tool/microkit/src/sdf/memory_region.rs
++++ b/tool/microkit/src/sdf/memory_region.rs
+@@ -730,6 +730,7 @@ pub fn check_io_maps(
+     xml_sdf: &SystemDescriptionFile,
+     mrs: &[SysMemoryRegion],
+     iomaps: &[SysIOMap],
++    large_pages: bool,
+ ) -> Result<(), String> {
+     let mut by_device: BTreeMap<&str, Vec<&SysIOMap>> = BTreeMap::new();
+ 
+@@ -740,7 +741,7 @@ pub fn check_io_maps(
+             .push(iomap);
+     }
+ 
+-    if iomaps.iter().any(|iomap| {
++    if !large_pages && iomaps.iter().any(|iomap| {
+         mrs.iter()
+             .any(|mr| mr.page_size == PageSize::Large && mr.name == iomap.mr_name())
+     }) {
+diff --git a/tool/microkit/src/sel4.rs b/tool/microkit/src/sel4.rs
+index bf9b3d0..5ef7616 100644
+--- a/tool/microkit/src/sel4.rs
++++ b/tool/microkit/src/sel4.rs
+@@ -361,6 +361,9 @@ pub struct Config {
+     pub fan_out_limit: u64,
+     pub max_num_bootinfo_untypeds: u64,
+     pub iommu: bool,
++    /// x86: the kernel's IOMMU backend is AMD-Vi (uno-vmm kernel-patches/amdvi), which maps 2 MiB
++    /// frames into an I/O address space (upstream VT-d takes 4 KiB frames only)
++    pub iommu_large_pages: bool,
+     pub hypervisor: bool,
+     pub benchmark: bool,
+     pub num_cores: u8,
+@@ -465,6 +468,9 @@ impl Config {
+             Arch::X86_64 => json_str_as_bool(&kernel_config_json, "IOMMU")?,
+             _ => false,
+         };
++        // Absent in kernels without the uno-vmm AMD-Vi backend: no large pages, as upstream.
++        let iommu_large_pages =
++            iommu && json_str_as_bool(&kernel_config_json, "AMD_VI").unwrap_or(false);
+ 
+         let arm_pa_size_bits = match arch {
+             Arch::Aarch64 => {
+@@ -505,6 +511,7 @@ impl Config {
+             )?,
+             hypervisor,
+             iommu,
++            iommu_large_pages,
+             benchmark: args.config == "benchmark",
+             num_cores: if json_str_as_bool(&kernel_config_json, "ENABLE_SMP_SUPPORT")? {
+                 json_str_as_u64(&kernel_config_json, "MAX_NUM_NODES")?
+-- 
+2.43.0
+

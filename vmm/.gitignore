@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# build outputs
+/build/
+/target/
+/out/
+*.img
+*.cpio
+*.cpio.gz
+*.cpio.*
+*.o
+*.a
+*.elf
+*.dtb
+# third-party sources, SDKs, downloads (fetched by scripts/fetch-deps.sh, pinned in deps.lock)
+/vendor/
+vendor/_downloads/
+# secrets never belong here
+.env
+.env.*
+.DS_Store
+__pycache__/
+formal/cbmc/build/
+/image/target/
+# the vendored-crates source replacement, per machine (image/.cargo/config.toml likewise untracked)
+/boot/efi/.cargo/
+/boot/efi/target/

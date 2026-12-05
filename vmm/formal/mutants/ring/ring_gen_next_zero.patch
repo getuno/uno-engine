@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..f31155a 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -275,7 +275,7 @@ pub fn ring_board_offset(window: u32) -> Option<u64> {
+ /// all windows, so a window given again gets a value that window has not had since 2^32 attaches.
+ pub fn ring_gen_next(prev: u32) -> u32 {
+     match prev.wrapping_add(1) {
+-        0 => 1,
++        0 => 0,
+         g => g,
+     }
+ }

@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..592f644 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -398,7 +398,7 @@ pub fn blk_io(len: u32, done: u32, res: i32) -> BlkIo {
+     let Ok(n) = u32::try_from(res) else {
+         return BlkIo::Failed;
+     };
+-    if done >= len || n == 0 || n > len - done {
++    if done >= len || n == 0 || n > len - done + 1 {
+         return if done >= len && n == 0 { BlkIo::Done } else { BlkIo::Failed };
+     }
+     let done = done + n;

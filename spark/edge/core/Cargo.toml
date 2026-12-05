@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-edge-core"
+version = "0.1.0"
+edition = "2021"
+description = "Uno Spark edge PD core: TCP (smoltcp), TLS 1.3 (rustls), HTTP/1.1 on the seL4 node (docs/EDGE_SEL4.md)"
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno"] }
+rustls = { version = "=0.23.45", default-features = false }
+pki-types = { package = "rustls-pki-types", version = "1", default-features = false, features = ["alloc"] }
+spark-tls-spike = { path = "../../spike/tls-nostd" }
+# the node's own TLS key and its certificate request (cert.rs)
+# "pem": ecdsa 0.16 puts the DER encoders of keys (to_pkcs8_der, to_public_key_der) behind it
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "pem", "alloc"] }
+x509-cert = { version = "0.2.5", default-features = false }
+der = { version = "0.7", default-features = false, features = ["alloc", "oid"] }
+rand_core = { version = "0.6.4", default-features = false }
+# the link to the cell manager (cells.rs): its rings and messages, the heads cells take
+spark-bmsg = { path = "../../crates/spark-bmsg" }
+spark-proto = { path = "../../crates/spark-proto" }
+serde_json = { version = "1", default-features = false, features = ["alloc", "raw_value"] }
+# the public demo's entry (demo.rs, docs/DEMO_NODE.md §1): the run body, code hashes, the admin token
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1" }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno", "std"] }
+# tests/cert.rs plays the CA: it signs the node's request
+x509-cert = { version = "0.2.5", features = ["builder"] }
+p256 = { version = "0.13.2", features = ["ecdsa", "pkcs8"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+sha2 = { version = "0.10", features = ["oid"] }
+# tests/cells.rs runs the edge on the PD's own allocator, in a heap of the PD's size
+dlmalloc = { version = "0.2.14", default-features = false }
+
+# smoltcp with a receive buffer that can grow while connected (edge/smoltcp/Cargo.toml)
+[patch.crates-io]
+smoltcp = { path = "../smoltcp" }
+
+[workspace]

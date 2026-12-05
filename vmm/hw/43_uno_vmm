@@ -1,0 +1,134 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm (VM engine) seL4 test entries for GRUB. Installed as /etc/grub.d/43_uno_vmm by
+# 'hw/uno-vmm-hw.sh install', removed by 'uninstall'. grub-mkconfig (update-grub) runs this file
+# and puts its output into grub.cfg: one menuentry 'uno-vmm-<variant>' per directory
+# /boot/uno-vmm/<variant>/ that holds
+#     sel4_32.elf    the kernel (multiboot2)
+#     loader.img     the one boot module (a Microkit image or a root task)
+#     variant.conf   UNO_VIDEO=<W>x<H>x32 (gfxpayload; empty: no framebuffer),
+#                    UNO_KERNEL_ARGS=<seL4 command line>   (written by hw/mkvariant.sh)
+# Ubuntu stays the default: an entry boots once, through 'grub-reboot uno-vmm-<variant>'
+# (hw/uno-vmm-hw.sh once). Spark's /etc/grub.d/42_spark and its entries are not touched; the
+# shape of the entry (one-shot guard, video lines around multiboot2) follows the one 42_spark
+# generates on the test server, which is known to boot seL4 there.
+#
+# No 'set -e' on purpose: a failure here must never break update-grub (kernel updates run it).
+# A broken variant is skipped with a message on stderr. variant.conf is parsed, never sourced:
+# its content comes from an unprivileged build and this script runs as root.
+#
+# For tests without root (make hw-rehearsal-*, hw/test-grub-gen.sh):
+#   UNO_VMM_BOOT_DIR    directory of the variants (default /boot/uno-vmm)
+#   UNO_VMM_TEST_ROOT   a directory that plays the root of the /boot filesystem: paths are made
+#                       relative to it and the entry finds its device with 'search --file'
+#                       instead of grub-probe (which needs the real device)
+#   UNO_VMM_CONF        optional settings file (default /etc/uno-vmm/boot.conf):
+#                       UNO_VMM_FALLBACK_ENTRY=<id or number of the entry to boot if ours fails>
+
+UNO_VMM_BOOT_DIR=${UNO_VMM_BOOT_DIR:-/boot/uno-vmm}
+UNO_VMM_CONF=${UNO_VMM_CONF:-/etc/uno-vmm/boot.conf}
+UNO_VMM_TEST_ROOT=${UNO_VMM_TEST_ROOT:-}
+[ -d "$UNO_VMM_BOOT_DIR" ] || exit 0
+
+conf_get() { # file key -> value of the last "key=value" line, quotes stripped
+	sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n 1 | sed -e "s/^[\"']//" -e "s/[\"']\$//"
+}
+
+fallback=0
+if [ -r "$UNO_VMM_CONF" ]; then
+	v=$(conf_get "$UNO_VMM_CONF" UNO_VMM_FALLBACK_ENTRY)
+	case "$v" in
+		''|*[!A-Za-z0-9._-]*) ;;
+		*) fallback=$v ;;
+	esac
+fi
+
+if [ -z "$UNO_VMM_TEST_ROOT" ]; then
+	# shellcheck disable=SC2034  # read by grub-mkconfig_lib
+	prefix=/usr
+	# shellcheck disable=SC2034
+	exec_prefix=/usr
+	# shellcheck disable=SC2034
+	datarootdir=/usr/share
+	uno_lib="${pkgdatadir:-/usr/share/grub}/grub-mkconfig_lib"
+	[ -r "$uno_lib" ] || { echo "43_uno_vmm: $uno_lib missing - no uno-vmm entries" >&2; exit 0; }
+	# shellcheck disable=SC1090
+	. "$uno_lib"
+fi
+
+for dir in "$UNO_VMM_BOOT_DIR"/*; do
+	[ -d "$dir" ] || continue
+	variant=${dir##*/}
+	case "$variant" in
+		''|.*|*[!A-Za-z0-9._-]*) echo "43_uno_vmm: skipping '$variant' (bad name)" >&2; continue ;;
+	esac
+	if [ ! -f "$dir/sel4_32.elf" ] || [ ! -f "$dir/loader.img" ] || [ ! -f "$dir/variant.conf" ]; then
+		echo "43_uno_vmm: skipping '$variant' (sel4_32.elf, loader.img or variant.conf missing)" >&2
+		continue
+	fi
+	video=$(conf_get "$dir/variant.conf" UNO_VIDEO)
+	case "$video" in
+		'') ;;
+		*[!0-9x]*|x*|*x) echo "43_uno_vmm: skipping '$variant' (bad UNO_VIDEO '$video')" >&2; continue ;;
+	esac
+	args=$(conf_get "$dir/variant.conf" UNO_KERNEL_ARGS)
+	case "$args" in
+		*[!A-Za-z0-9_=,.\ -]*) echo "43_uno_vmm: skipping '$variant' (bad UNO_KERNEL_ARGS)" >&2; continue ;;
+	esac
+
+	if [ -n "$UNO_VMM_TEST_ROOT" ]; then
+		case "$dir" in
+			"$UNO_VMM_TEST_ROOT"/*) rel=${dir#"$UNO_VMM_TEST_ROOT"} ;;
+			*) echo "43_uno_vmm: $dir is not under UNO_VMM_TEST_ROOT" >&2; continue ;;
+		esac
+		kernel=$rel/sel4_32.elf
+		loader=$rel/loader.img
+		# the modules prepare_grub_to_access_device loads for the server's /boot (GPT, ext4)
+		access="		insmod part_gpt
+		insmod ext2
+		search --no-floppy --file --set=root $kernel"
+	else
+		# shellcheck disable=SC2154  # grub_probe comes from grub-mkconfig_lib
+		device=$("$grub_probe" --target=device "$dir") && [ -n "$device" ] \
+			&& kernel=$(make_system_path_relative_to_its_root "$dir/sel4_32.elf") && [ -n "$kernel" ] \
+			&& loader=$(make_system_path_relative_to_its_root "$dir/loader.img") && [ -n "$loader" ] \
+			|| { echo "43_uno_vmm: skipping '$variant' (grub-probe/grub-mkrelpath failed)" >&2; continue; }
+		# shellcheck disable=SC2086  # several devices (RAID members) are separate words, as in 10_linux
+		access=$(prepare_grub_to_access_device $device | sed -e 's/^/		/')
+	fi
+	echo "Found uno-vmm seL4 image: $variant ($kernel${video:+, video $video})" >&2
+
+	# Under EFI GRUB passes a framebuffer to a multiboot2 kernel only if a video driver is loaded
+	# and gfxpayload names a mode (seL4's multiboot2 header does not ask for one).
+	if [ -n "$video" ]; then
+		vid_pre='insmod all_video'
+		vid_post="set gfxpayload=$video"
+	else
+		vid_pre='true'
+		vid_post='true'
+	fi
+	cat <<UNO_VMM_ENTRY
+menuentry 'uno-vmm-$variant' --id 'uno-vmm-$variant' {
+	# If this entry cannot boot, GRUB boots the fallback entry (Ubuntu) instead of stopping.
+	set fallback='$fallback'
+	# One-shot guard: GRUB must already have cleared next_entry in grubenv. If it could not,
+	# seL4 would boot again after every reset and the machine would never return to Ubuntu.
+	if [ -s "\$prefix/grubenv" ]; then
+		load_env next_entry
+	fi
+	if [ -n "\${next_entry}" ]; then
+		echo 'uno-vmm: GRUB could not clear next_entry in grubenv - not booting seL4 (it would loop).'
+		sleep 10
+	else
+$access
+		$vid_pre
+		echo 'uno-vmm: booting seL4 variant $variant'
+		multiboot2 $kernel${args:+ $args}
+		module2 $loader
+		$vid_post
+		boot
+	fi
+}
+UNO_VMM_ENTRY
+done

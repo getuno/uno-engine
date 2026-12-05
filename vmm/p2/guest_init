@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm P2: started by the guest's init scripts once userland is up (libvmm packrootfs --startup), in a
+# VM the manager created through uno-ctl. Like manager/sys/guest_init (reports through /dev/kmsg, which
+# the VMM forwards to the manager's console, and "ready" + heartbeats through port 0x5e0), plus: if the
+# VM was given the passed-through disk, check it first.
+#   - what is at 1 MiB on the disk before this VM writes (the previous VM's tag: the same device);
+#   - 1 MiB written by DMA, page cache dropped, read back by DMA, sha256 compared;
+#   - the interrupts came by MSI-X.
+# Then it keeps the disk busy in the background (so that the device has requests in flight when the
+# manager kills the VM) and sends heartbeats.
+port() { printf "$1" | dd of=/dev/port bs=1 seek=1504 count=1 2>/dev/null; }
+k() { echo "<2>$*" > /dev/kmsg; }
+k "UNO_GUEST shell is up: $(uname -sr), MemTotal $(awk '/MemTotal/{print $2}' /proc/meminfo) kB, $(grep -c ^processor /proc/cpuinfo) cpu, sh pid $$"
+if [ -b /dev/vda ]; then
+    before=$(dd if=/dev/vda bs=65536 skip=16 count=1 2>/dev/null | head -c 15)
+    k "P2G disk before: [${before}]"
+    tag=UNO_P2_$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    yes "$tag" | head -c 1048576 > /tmp/w
+    dd if=/tmp/w of=/dev/vda bs=65536 seek=16 conv=fsync 2>/dev/null
+    sync
+    echo 3 > /proc/sys/vm/drop_caches
+    dd if=/dev/vda of=/tmp/r bs=65536 skip=16 count=16 2>/dev/null
+    a=$(sha256sum < /tmp/w | cut -c1-64)
+    b=$(sha256sum < /tmp/r | cut -c1-64)
+    if [ "$a" = "$b" ]; then k "P2G disk ok: tag [$tag] sha256 $a"; else k "P2G disk BAD: wrote $a read $b"; fi
+    msix=$(grep -c PCI-MSIX /proc/interrupts)
+    q=$(awk '/virtio.-req/ {print $2}' /proc/interrupts)
+    intx=$(awk '/IO-APIC.*virtio/ {print $2}' /proc/interrupts)
+    k "P2G interrupts: ${msix} MSI-X vectors, queue ${q:-0} by MSI-X, ${intx:-0} by INTx"
+    ( while :; do dd if=/dev/vda of=/dev/null bs=65536 count=64 iflag=direct 2>/dev/null || dd if=/dev/vda of=/dev/null bs=65536 count=64 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches; done ) &
+fi
+port R
+( while :; do sleep 1; port H; done ) &

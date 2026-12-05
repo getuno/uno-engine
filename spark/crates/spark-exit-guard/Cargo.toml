@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-exit-guard"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "The guard of Clean exit IP for apps' fetch (docs/EXIT_IP.md): Uno's shared address only reads pages, a daily number per account and per country, two at once, the fan-out watch; the account's own address — a ceiling of requests at once. no_std + alloc, no clock of its own: the seL4 node's manager keeps it (the gateway's spark_gw::exit_ip::ExitGuard is the same rules)."
+
+[dependencies]

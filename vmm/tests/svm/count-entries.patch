@@ -1,0 +1,118 @@
+From 489e759bf18774c805b8f21337e06f38a71230ba Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 05:44:39 +0000
+Subject: [PATCH] measurement only: count kernel entries per core, print them
+ on seL4_DebugDumpScheduler
+
+Not for any product kernel. Applied by scripts/svm/deadline-measure.sh on top of kernel-patches/svm
+to measure kernel entries per guest timer tick (docs/SVM_DEADLINE_REPORT.md).
+---
+ include/api/syscall.h     |  3 +++
+ src/api/syscall.c         |  9 ++++++---
+ src/arch/x86/64/c_traps.c |  1 +
+ src/arch/x86/c_traps.c    | 17 +++++++++++++++++
+ src/arch/x86/object/svm.c |  1 +
+ 5 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/include/api/syscall.h b/include/api/syscall.h
+index 42cb8fb..156aee4 100644
+--- a/include/api/syscall.h
++++ b/include/api/syscall.h
+@@ -47,3 +47,6 @@ static inline word_t PURE getSyscallArg(word_t i, word_t *ipc_buffer)
+ 
+ extern extra_caps_t current_extra_caps;
+ 
++/* uno-vmm measurement only (tests/svm/count-entries.patch): kernel entry counters, src/arch/x86/c_traps.c */
++extern word_t uno_kentry[CONFIG_MAX_NUM_NODES][5];
++extern bool_t uno_kentry_replay[CONFIG_MAX_NUM_NODES];
+diff --git a/src/api/syscall.c b/src/api/syscall.c
+index ec88807..8c70f4d 100644
+--- a/src/api/syscall.c
++++ b/src/api/syscall.c
+@@ -102,9 +102,12 @@ exception_t handleUnknownSyscall(word_t w)
+         return EXCEPTION_NONE;
+     }
+     if (w == SysDebugDumpScheduler) {
+-#ifdef CONFIG_DEBUG_BUILD
+-        debug_dumpScheduler();
+-#endif
++        /* uno-vmm measurement: the kernel entry counters instead of the scheduler dump */
++        for (word_t c = 0; c < CONFIG_MAX_NUM_NODES; c++) {
++            printf("KENTRY cpu %lu syscall %lu vmenter %lu vmexit %lu vmexit_intr %lu irq %lu\n", (unsigned long)c,
++                   (unsigned long)uno_kentry[c][0], (unsigned long)uno_kentry[c][1], (unsigned long)uno_kentry[c][2],
++                   (unsigned long)uno_kentry[c][3], (unsigned long)uno_kentry[c][4]);
++        }
+         return EXCEPTION_NONE;
+     }
+ #endif
+diff --git a/src/arch/x86/64/c_traps.c b/src/arch/x86/64/c_traps.c
+index 34588fb..f923fc6 100644
+--- a/src/arch/x86/64/c_traps.c
++++ b/src/arch/x86/64/c_traps.c
+@@ -285,6 +285,7 @@ void VISIBLE NORETURN restore_user_context(void)
+     /* we've now 'exited' the kernel. If we have a pending interrupt
+      * we should 'enter' it again */
+     if (ARCH_NODE_STATE(x86KSPendingInterrupt) != int_invalid) {
++        uno_kentry_replay[CURRENT_CPU_INDEX()] = true;
+         interrupt_t irq = servicePendingIRQ();
+         /* reset our stack and jmp to the IRQ entry point */
+         asm volatile(
+diff --git a/src/arch/x86/c_traps.c b/src/arch/x86/c_traps.c
+index 2f4682e..8429856 100644
+--- a/src/arch/x86/c_traps.c
++++ b/src/arch/x86/c_traps.c
+@@ -26,8 +26,20 @@ void VISIBLE c_nested_interrupt(int irq)
+     ARCH_NODE_STATE(x86KSPendingInterrupt) = irq;
+ }
+ 
++/* uno-vmm measurement only (tests/svm/count-entries.patch, never in a product kernel): kernel
++ * entries per core: 0 syscalls, 1 of them VMEnter, 2 VM exits, 3 of them INTR (taken by the
++ * kernel, guest resumed or thread switched), 4 interrupts/exceptions from user mode. An interrupt
++ * replayed by restore_user_context() after an INTR exit is not a new entry. */
++word_t uno_kentry[CONFIG_MAX_NUM_NODES][5];
++bool_t uno_kentry_replay[CONFIG_MAX_NUM_NODES];
++
+ void VISIBLE NORETURN c_handle_interrupt(int irq, int syscall)
+ {
++    if (uno_kentry_replay[CURRENT_CPU_INDEX()]) {
++        uno_kentry_replay[CURRENT_CPU_INDEX()] = false;
++    } else {
++        uno_kentry[CURRENT_CPU_INDEX()][4]++;
++    }
+     /* need to run this first as the NODE_LOCK code might end up as a function call
+      * with a return, and we need to make sure returns are not exploitable yet
+      * on x64 this code ran already */
+@@ -164,6 +176,10 @@ void VISIBLE NORETURN c_handle_syscall(word_t cptr, word_t msgInfo, syscall_t sy
+     NODE_LOCK_SYS;
+ 
+     c_entry_hook();
++    uno_kentry[CURRENT_CPU_INDEX()][0]++;
++    if (syscall == (syscall_t)SysVMEnter) {
++        uno_kentry[CURRENT_CPU_INDEX()][1]++;
++    }
+ 
+ #ifdef TRACK_KERNEL_ENTRIES
+     benchmark_debug_syscall_start(cptr, msgInfo, syscall);
+@@ -217,6 +233,7 @@ void VISIBLE NORETURN c_handle_vmexit(void)
+ #endif
+ 
+     c_entry_hook();
++    uno_kentry[CURRENT_CPU_INDEX()][2]++;
+     /* NODE_LOCK will get called in handleVmexit */
+     handleVmexit();
+     restore_user_context();
+diff --git a/src/arch/x86/object/svm.c b/src/arch/x86/object/svm.c
+index 028b55b..b4b8f5c 100644
+--- a/src/arch/x86/object/svm.c
++++ b/src/arch/x86/object/svm.c
+@@ -1019,6 +1019,7 @@ exception_t handleVmexit(void)
+     }
+ 
+     if (code == SEL4_SVM_EXIT_INTR) {
++        uno_kentry[CURRENT_CPU_INDEX()][3]++;
+         NODE_LOCK_IRQ;
+         /* The interrupt is still pending in the local APIC (SVM does not acknowledge it on
+          * exit): open a one-instruction window, the entry stub records it as pending and
+-- 
+2.43.0
+

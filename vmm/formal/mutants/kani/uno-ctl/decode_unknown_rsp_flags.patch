@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..6661e26 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1744,7 +1744,7 @@ impl Response {
+             return Err(DecodeError::Version);
+         }
+         let status = Status::from_wire(status_raw).ok_or(DecodeError::Value)?;
+-        if rflags & !RSP_F_MORE != 0 {
++        if false && rflags & !RSP_F_MORE != 0 {
+             return Err(DecodeError::Value);
+         }
+         let body = if matches!(status, Status::Ok) {

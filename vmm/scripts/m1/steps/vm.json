@@ -1,0 +1,16 @@
+[
+ {"name": "VMM cell asks for RAM", "expect": "VM 1000 \\(incarnation \\d+\\): asking the manager for 256 MiB", "timeout": 120},
+ {"name": "guest starts (AMD SVM)", "expect": "starting guest in long mode at 0x[0-9a-f]+ \\(AMD SVM\\)", "timeout": 120},
+ {"name": "guest kernel prints", "expect": "VM0\\| [^\\n]*Linux version", "timeout": 120},
+ {"name": "guest shell is up", "expect": "VM0\\| [^\\n]*UNO_GUEST shell is up: Linux [^\\n]*MemTotal \\d+ kB", "timeout": 600},
+ {"name": "VM life 0", "expect": "MGR\\|TIME VM life 0: ", "timeout": 120},
+ {"name": "VM life 1", "expect": "MGR\\|TIME VM life 1: ", "timeout": 600},
+ {"name": "VM life 2", "expect": "MGR\\|TIME VM life 2: ", "timeout": 600},
+ {"name": "VM created and destroyed three times", "expect": "MGR\\|TEST a VM cell boots Linux to a shell; destroyed and created again: PASS"},
+ {"name": "VM with shared RAM", "expect": "MGR\\|TEST a VM goes on with its RAM read-only and shared: each write copies: PASS", "timeout": 900},
+ {"name": "second VM shell is up", "expect": "VM1\\| [^\\n]*UNO_GUEST shell is up", "timeout": 900},
+ {"name": "VM result", "expect": "MGR\\|RESULT vm: [^\\n]*kernel check: 0 of \\d+ pool chunks not empty, stray capabilities: Some\\(0\\)", "timeout": 900},
+ {"name": "two VMs, one VMM killed", "expect": "MGR\\|TEST two VMs at once; killing the VMM of one does not affect the other: PASS"},
+ {"name": "VMs leave no trace", "expect": "MGR\\|TEST VM cells leave no trace: PASS"},
+ {"name": "all VM tests", "expect": "MGR\\|RESULT vms: PASS"}
+]

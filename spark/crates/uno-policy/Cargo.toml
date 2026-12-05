@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-policy"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Foundation policy engine: Biscuit tickets + Cedar policies behind uno-guardian-core's Policy trait — natively in-process, or as a wasm32-wasip1 module with a versioned message interface the guardian PD hosts in Wasmtime (M1_SPEC §12 variant (c))"
+
+[features]
+# The wasm module's exports (src/module.rs). Only for the module build:
+#   cargo rustc -p uno-policy --release --target wasm32-wasip1 --features module --crate-type cdylib
+# Off elsewhere, so a cell that links uno-policy does not export them.
+module = []
+# Row predicates from Cedar partial evaluation (residual policies) — the fast row filter. Off in
+# the Spark cell build (size; a cell builds its guardian per call anyway).
+predicates = ["cedar-policy/partial-eval"]
+
+[dependencies]
+uno-guardian-core = { path = "../uno-guardian-core" }
+# Vendored (third_party/biscuit-auth): upstream 6.0.0 assumes a browser on every wasm32 target.
+biscuit-auth = { path = "third_party/biscuit-auth", default-features = false, features = ["datalog-macro"] }
+cedar-policy = { version = "4", default-features = false }
+serde_json = "1"

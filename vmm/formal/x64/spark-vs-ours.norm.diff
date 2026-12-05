@@ -1,0 +1,15 @@
+--- /work/build/x64-proven/out.spark/kernel_all_pp.norm.c	2026-10-30 05:18:23.468836516 +0000
++++ /work/build/x64-proven/out.ours/kernel_all_pp.norm.c	2026-10-30 05:18:26.692855710 +0000
+@@ -8796,7 +8796,11 @@
+         }
+     }
+     mods_end_paddr = (((((mods_end_paddr) - 1ul) >> (12)) + 1ul) << (12));
+-    ;
++    if (mods_end_paddr < boot_state.ki_p_reg.end) {
++        ((void)(0))
++                                                       ;
++        mods_end_paddr = boot_state.ki_p_reg.end;
++    }
+     ((void)(0));
+     load_paddr = mods_end_paddr;
+     load_paddr = load_boot_module(boot_state.boot_module_start, load_paddr);

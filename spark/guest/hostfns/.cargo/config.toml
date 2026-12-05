@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[build]
+target = "wasm32-unknown-unknown"

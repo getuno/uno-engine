@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..cc69f11 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -370,7 +370,7 @@ pub fn blk_take(head: u32, tail: u32, resp_head: u32, resp_tail: u32, owed: u32,
+         return Err(BlkHostile::ReqTail(tail));
+     }
+     let room = blk_resp_room(resp_head, resp_tail).ok_or(BlkHostile::RespHead(resp_head))?;
+-    Ok(queued.min(room.saturating_sub(owed)).min(depth.min(BLK_QUEUE_CAP).saturating_sub(owed)))
++    Ok(queued.min(room).min(depth.min(BLK_QUEUE_CAP).saturating_sub(owed)))
+ }
+ 
+ /// R3, the fence on pause: the VMM has plugged the queues (`plugged`, its header word), and nothing of

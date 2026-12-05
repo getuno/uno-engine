@@ -1,0 +1,102 @@
+--- a/include/plat/pc99/plat/machine/io.h
++++ b/include/plat/pc99/plat/machine/io.h
+@@ -27,3 +27,8 @@
+ void serial_init(uint16_t port);
+ #endif
+ 
++#ifdef CONFIG_PRINTING
++/* Uno debug-log kernel (not part of the product patch set): see io.c */
++void uno_klog_flush(void);
++#endif
++
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -19,6 +19,7 @@
+ #include <smp/lock.h>
+ #include <linker.h>
+ #include <plat/machine/acpi.h>
++#include <plat/machine/io.h>
+ #include <plat/machine/devices.h>
+ #include <plat/machine/pic.h>
+ #include <plat/machine/ioapic.h>
+@@ -502,6 +503,10 @@
+     NODE_LOCK_SYS;
+ 
+     printf("Booting all finished, dropped to user space\n");
++#ifdef CONFIG_PRINTING
++    /* Uno debug-log kernel: from here on the log is in the RAM window (plat/pc99/machine/io.c) */
++    uno_klog_flush();
++#endif
+ 
+     return true;
+ }
+--- a/src/plat/pc99/machine/io.c
++++ b/src/plat/pc99/machine/io.c
+@@ -41,8 +41,67 @@
+     out8(x86KSdebugPort, c);
+ }
+ 
++/* Uno debug-log kernel (not part of the product patch set; cells/patches/debug/).
++ *
++ * On the test server nobody can read the serial port, so everything the kernel prints is also
++ * kept in memory, where user level can show it on the screen. During boot it goes into a buffer
++ * in .bss (the kernel window does not exist yet); uno_klog_flush(), called once boot is
++ * finished, copies that into a fixed window of physical RAM and later output is appended there.
++ * The window must be RAM that the boot loader hides from the kernel (GRUB: cutmem), so that it
++ * is device memory to seL4 and a user-level system can map it read-only by its physical address:
++ *   { u64 magic "UNOKLOG1"; u64 length; char text[] }
++ * The kernel window maps all physical memory with 1 GiB pages (CONFIG_HUGE_PAGE), so no mapping
++ * is needed. Debug builds only: a fixed physical address written by the kernel has no place in a
++ * product kernel. */
++#ifndef UNO_KLOG_PADDR
++#define UNO_KLOG_PADDR 0x801000000ull
++#endif
++#ifndef UNO_KLOG_SIZE
++#define UNO_KLOG_SIZE 0x200000ull
++#endif
++#define UNO_KLOG_MAGIC 0x31474f4c4b4f4e55ull
++#define UNO_KLOG_EARLY 262144
++
++struct uno_klog {
++    uint64_t magic;
++    uint64_t len;
++    char text[];
++};
++
++static char uno_klog_early[UNO_KLOG_EARLY];
++static word_t uno_klog_early_len;
++static bool_t uno_klog_live;
++
++static void uno_klog_putc(char c)
++{
++    if (uno_klog_live) {
++        struct uno_klog *k = (struct uno_klog *)paddr_to_pptr(UNO_KLOG_PADDR);
++        if (k->len < UNO_KLOG_SIZE - sizeof(struct uno_klog)) {
++            k->text[k->len] = c;
++            k->len++;
++        }
++    } else if (uno_klog_early_len < UNO_KLOG_EARLY) {
++        uno_klog_early[uno_klog_early_len++] = c;
++    }
++}
++
++void uno_klog_flush(void)
++{
++    struct uno_klog *k = (struct uno_klog *)paddr_to_pptr(UNO_KLOG_PADDR);
++    word_t i;
++
++    k->magic = 0;
++    for (i = 0; i < uno_klog_early_len; i++) {
++        k->text[i] = uno_klog_early[i];
++    }
++    k->len = uno_klog_early_len;
++    k->magic = UNO_KLOG_MAGIC;
++    uno_klog_live = true;
++}
++
+ void kernel_putDebugChar(unsigned char c)
+ {
++    uno_klog_putc(c);
+     /* this will take care of CR/LF handling and call uart_drv_putchar() */
+     uart_console_putchar(c);
+ }

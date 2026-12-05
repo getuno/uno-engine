@@ -1,0 +1,423 @@
+From 9c0802f2379b4c23e7f725c4ab7f227e7c1faf72 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 12:00:00 +0000
+Subject: [PATCH] x86/VT-x: VCPU state for guest snapshots
+ (KernelX86VTXSnapshot)
+
+A VMM that snapshots a VT-x guest (sleep, wake in place or in a new
+instance) must read and write all of the guest's VCPU state. Most of it
+is already reachable through ReadVMCS/WriteVMCS and the VMEnter message;
+what is not lives inside the kernel's VCPU object:
+
+ - the guest's FPU/SSE/AVX state (vcpu->fpuState, lazily switched);
+ - the guest's IA32_KERNEL_GS_BASE (guest_msr_registers[VCPU_SHADOW_GS],
+   swapped by the kernel on every entry/exit, not in the VMCS);
+ - the guest's CR2 (vcpu->guest_cr2, see the CR2 patch);
+ - the guest's general purpose registers outside of a VM exit (the VMEnter
+   message carries them only at an exit);
+ - the guest's TSC offset (VMX_CONTROL_TSC_OFFSET), so a restored guest
+   continues its own TSC instead of jumping to the host's.
+
+New config option KernelX86VTXSnapshot (default OFF; needs KernelVTX,
+64-bit guests, no SVM, no verification build). With it on:
+
+ - seL4_X86_VCPU_ReadGPRs, ReadFPU, WriteFPU: the same invocations and
+   the same encodings as on SVM (the conditions in the XML become
+   CONFIG_X86_SVM or CONFIG_X86_VTX_SNAPSHOT). The FPU image is the
+   kernel's XSAVE image, in chunks of 8 words; WriteFPU checks MXCSR
+   against the CPU's MXCSR mask and the XSAVE header (XSTATE_BV within
+   XCR0 of the kernel, XCOMP_BV zero, reserved bytes zero), so a damaged
+   image cannot fault XRSTOR in the kernel.
+ - seL4_X86_VCPU_ReadCR2, WriteCR2 (new).
+ - ReadMSR/WriteMSR accept IA32_KERNEL_GS_BASE (WriteMSR: canonical
+   values only).
+ - ReadVMCS/WriteVMCS accept VMX_CONTROL_TSC_OFFSET; ReadVMCS accepts
+   VMX_CONTROL_ENTRY_EXCEPTION_ERROR_CODE.
+
+All of them work only on the VCPU bound to the calling thread (the VMM
+of that guest), like the SVM ones: the state of a VCPU whose thread is
+not running is consistent only for its own VMM.
+
+With the option off nothing is compiled in: kernel.elf is byte for byte
+the same as without this patch (the libsel4 headers change, because the
+XML is installed with them, but not the code generated from them).
+---
+ .../x86/interfaces/object-api-arch.xml        |  38 ++-
+ src/arch/x86/config.cmake                     |   8 +
+ src/arch/x86/object/vcpu.c                    | 224 ++++++++++++++++++
+ 3 files changed, 267 insertions(+), 3 deletions(-)
+
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index 1ad0602..78458d4 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -1298,7 +1298,7 @@
+             </error>
+         </method>
+         <method id="X86VCPUReadFPU" name="ReadFPU" manual_name="Read guest FPU state">
+-            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <condition><or><config var="CONFIG_X86_SVM"/><config var="CONFIG_X86_VTX_SNAPSHOT"/></or></condition>
+             <brief>
+                 Read SEL4_SVM_FPU_CHUNK_WORDS words of the guest FPU (FXSAVE/XSAVE) area
+             </brief>
+@@ -1320,7 +1320,7 @@
+             </error>
+         </method>
+         <method id="X86VCPUWriteFPU" name="WriteFPU" manual_name="Write guest FPU state">
+-            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <condition><or><config var="CONFIG_X86_SVM"/><config var="CONFIG_X86_VTX_SNAPSHOT"/></or></condition>
+             <brief>
+                 Write SEL4_SVM_FPU_CHUNK_WORDS words of the guest FPU (FXSAVE/XSAVE) area
+             </brief>
+@@ -1346,7 +1346,7 @@
+             </error>
+         </method>
+         <method id="X86VCPUReadGPRs" name="ReadGPRs" manual_name="Read guest general-purpose registers">
+-            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <condition><or><config var="CONFIG_X86_SVM"/><config var="CONFIG_X86_VTX_SNAPSHOT"/></or></condition>
+             <brief>
+                 Read the guest general-purpose registers (AMD SVM)
+             </brief>
+@@ -1408,4 +1408,36 @@
+             </error>
+         </method>
+     </interface>
++    <!-- uno-vmm: guest CR2 of a VT-x VCPU (KernelX86VTXSnapshot). VM entry and exit do not switch
++         CR2; the kernel keeps the guest's value in the VCPU (vtx/0010). Last, like DirtyLog. -->
++    <interface name="seL4_X86_VCPU" manual_name="VCPU (VT-x snapshots)" cap_description='VCPU object to operate on'>
++        <method id="X86VCPUReadCR2" name="ReadCR2" manual_name="Read guest CR2">
++            <condition><config var="CONFIG_X86_VTX_SNAPSHOT"/></condition>
++            <brief>
++                Read the guest's CR2 (Intel VT-x)
++            </brief>
++            <description>
++                Returns the guest's CR2 (the address of its last page fault), which is not part of
++                the VMCS. The VCPU must not be running: call it from the thread the VCPU is bound to.
++            </description>
++            <param dir="out" name="cr2" type="seL4_Word" description='The guest CR2.'/>
++            <error name="seL4_IllegalOperation">
++                <description>The VCPU is bound to a thread other than the caller.</description>
++            </error>
++        </method>
++        <method id="X86VCPUWriteCR2" name="WriteCR2" manual_name="Write guest CR2">
++            <condition><config var="CONFIG_X86_VTX_SNAPSHOT"/></condition>
++            <brief>
++                Write the guest's CR2 (Intel VT-x)
++            </brief>
++            <description>
++                Sets the CR2 the guest finds at its next VM entry. The VCPU must not be running:
++                call it from the thread the VCPU is bound to.
++            </description>
++            <param dir="in" name="cr2" type="seL4_Word" description='The guest CR2.'/>
++            <error name="seL4_IllegalOperation">
++                <description>The VCPU is bound to a thread other than the caller.</description>
++            </error>
++        </method>
++    </interface>
+ </api>
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index 02b1f1c..aa20780 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -98,6 +98,14 @@ config_option(KernelX86VTXDeadline X86_VTX_DEADLINE "VMX: VMEnter with a guest d
+ config_option(KernelIOMMU IOMMU "IOMMU support for VT-d enabled chipset" DEFAULT ON
+               DEPENDS "KernelPlatPC99; NOT KernelVerificationBuild" DEFAULT_DISABLED OFF)
+ 
++# uno-vmm: snapshots of a VMX guest. The VCPU owner may read every piece of guest state the
++# kernel keeps outside the VMCS - the GPRs of a VCPU stopped by a notification (ReadGPRs), the FPU
++# image (ReadFPU/WriteFPU), CR2 (ReadCR2/WriteCR2), IA32_KERNEL_GS_BASE (Read/WriteMSR) - and set
++# the TSC offset (Read/WriteVMCS VMX_CONTROL_TSC_OFFSET), so that a guest can be saved and resumed
++# later or elsewhere with its clocks continuing. Off: the kernel is byte for byte the one without.
++config_option(KernelX86VTXSnapshot X86_VTX_SNAPSHOT "VT-x: VCPU state for guest snapshots" DEFAULT OFF
++              DEPENDS "KernelVTX;KernelX86_64VTX64BitGuests;NOT KernelX86SVM;NOT KernelVerificationBuild")
++
+ config_string(
+   KernelMaxRMRREntries MAX_RMRR_ENTRIES
+   "Setsthe maximum number of Reserved Memory Region Reporting structures we support \
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7c95727..1fc7bd9 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -706,6 +706,178 @@ static exception_t decodeVCPUWriteRegisters(cap_t cap, word_t length, word_t *bu
+     return invokeVCPUWriteRegisters(VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)), buffer);
+ }
+ 
++#ifdef CONFIG_X86_VTX_SNAPSHOT
++/* ---- uno-vmm: VCPU state for snapshots (KernelX86VTXSnapshot) ---- */
++
++/* The state below lives in the VCPU object only while the VCPU is stopped. Only the thread the
++ * VCPU is bound to may touch it: then the VCPU is certainly not running guest code on another
++ * core meanwhile. */
++static bool_t vtx_snapshot_caller_ok(vcpu_t *vcpu, const char *what)
++{
++    if (vcpu->vcpuTCB != NODE_STATE(ksCurThread)) {
++        userError("VCPU %s: VCPU is not bound to the calling thread.", what);
++        current_syscall_error.type = seL4_IllegalOperation;
++        return false;
++    }
++    return true;
++}
++
++static exception_t vtx_reply_words(bool_t call, word_t *buffer, word_t n, const word_t *w)
++{
++    tcb_t *thread = NODE_STATE(ksCurThread);
++    if (call) {
++        word_t len = 0;
++        setRegister(thread, badgeRegister, 0);
++        for (word_t i = 0; i < n; i++) {
++            len = setMR(thread, buffer, i, w[i]);
++        }
++        setRegister(thread, msgInfoRegister, wordFromMessageInfo(seL4_MessageInfo_new(0, 0, 0, len)));
++    }
++    setThreadState(thread, ThreadState_Running);
++    return EXCEPTION_NONE;
++}
++
++static exception_t decodeVCPUReadGPRs(cap_t cap, bool_t call, word_t *buffer)
++{
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    if (!vtx_snapshot_caller_ok(vcpu, "ReadGPRs")) {
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    word_t regs[n_vcpu_gp_register];
++    for (word_t i = 0; i < n_vcpu_gp_register; i++) {
++        regs[i] = vcpu->gp_registers[i];
++    }
++    return vtx_reply_words(call, buffer, n_vcpu_gp_register, regs);
++}
++
++/* seL4_X86_VCPU_ReadFPU / WriteFPU move the FPU image in chunks of this many words (as on SVM) */
++#define VTX_FPU_CHUNK_WORDS 8
++#define VTX_FPU_WORDS (sizeof(user_fpu_state_t) / sizeof(word_t))
++
++/* Make vcpu->fpuState the only copy of the guest FPU state (vcpu_fpu_to_guest loads it again at
++ * the next VM entry). */
++static void vtx_fpu_to_memory(vcpu_t *vcpu)
++{
++    tcb_t *tcb = vcpu->vcpuTCB;
++    if (tcb && vcpu->fpu_active && nativeThreadUsingFPU(tcb)) {
++        /* saveFpuState() picks vcpu->fpuState because fpu_active is set */
++        switchFpuOwner(NULL, SMP_TERNARY(tcb->tcbAffinity, 0));
++    }
++    vcpu->fpu_active = false;
++}
++
++/* Would XRSTOR/FXRSTOR of this word fault (#GP) inside the kernel? */
++static bool_t vtx_fpu_word_ok(vcpu_t *vcpu, word_t idx, word_t w)
++{
++    if (idx == 3) {
++        /* bytes 24..27 MXCSR, 28..31 MXCSR_MASK (ignored on restore); the mask the CPU wrote
++         * into the kernel's initial FPU image at boot, 0 meaning the architectural default */
++        uint32_t mask = ((uint32_t *)&x86KSnullFpuState)[7];
++        if (mask == 0) {
++            mask = 0xffbf;
++        }
++        return ((uint32_t)w & ~mask) == 0;
++    }
++    if (config_set(CONFIG_XSAVE) && idx >= 64 && idx < 72) {
++        uint64_t xcr0 = config_ternary(CONFIG_XSAVE, CONFIG_XSAVE_FEATURE_SET, 1);
++        if (idx == 64) {
++            return (w & ~xcr0) == 0; /* XSTATE_BV */
++        }
++        if (idx == 65) {
++            /* XCOMP_BV: standard format needs 0; compacted formats keep what the CPU wrote */
++            return config_set(CONFIG_XSAVE_XSAVEC) || config_set(CONFIG_XSAVE_XSAVES) ?
++                   w == ((word_t *)&vcpu->fpuState)[65] : w == 0;
++        }
++        return w == 0; /* header bytes 16..63 are reserved */
++    }
++    return true;
++}
++
++static exception_t decodeVCPUReadFPU(cap_t cap, word_t length, bool_t call, word_t *buffer)
++{
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    word_t index = length ? getSyscallArg(0, buffer) : 0;
++    if (!vtx_snapshot_caller_ok(vcpu, "ReadFPU")) {
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (length < 1 || index >= VTX_FPU_WORDS / VTX_FPU_CHUNK_WORDS + !!(VTX_FPU_WORDS % VTX_FPU_CHUNK_WORDS)) {
++        userError("VCPU ReadFPU: chunk %lu outside the FPU image.", (long)index);
++        current_syscall_error.type = seL4_RangeError;
++        current_syscall_error.rangeErrorMin = 0;
++        current_syscall_error.rangeErrorMax = VTX_FPU_WORDS / VTX_FPU_CHUNK_WORDS;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    vtx_fpu_to_memory(vcpu);
++    word_t w[VTX_FPU_CHUNK_WORDS];
++    for (word_t i = 0; i < VTX_FPU_CHUNK_WORDS; i++) {
++        word_t idx = index * VTX_FPU_CHUNK_WORDS + i;
++        w[i] = idx < VTX_FPU_WORDS ? ((word_t *)&vcpu->fpuState)[idx] : 0;
++    }
++    return vtx_reply_words(call, buffer, VTX_FPU_CHUNK_WORDS, w);
++}
++
++static exception_t decodeVCPUWriteFPU(cap_t cap, word_t length, word_t *buffer)
++{
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    word_t index = length ? getSyscallArg(0, buffer) : 0;
++    if (!vtx_snapshot_caller_ok(vcpu, "WriteFPU")) {
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (length < 1 + VTX_FPU_CHUNK_WORDS) {
++        userError("VCPU WriteFPU: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if ((index + 1) * VTX_FPU_CHUNK_WORDS > VTX_FPU_WORDS) {
++        userError("VCPU WriteFPU: chunk %lu outside the FPU image.", (long)index);
++        current_syscall_error.type = seL4_RangeError;
++        current_syscall_error.rangeErrorMin = 0;
++        current_syscall_error.rangeErrorMax = VTX_FPU_WORDS / VTX_FPU_CHUNK_WORDS - 1;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    for (word_t i = 0; i < VTX_FPU_CHUNK_WORDS; i++) {
++        if (!vtx_fpu_word_ok(vcpu, index * VTX_FPU_CHUNK_WORDS + i, getSyscallArg(1 + i, buffer))) {
++            userError("VCPU WriteFPU: word %lu would make XRSTOR fault.", (long)(index * VTX_FPU_CHUNK_WORDS + i));
++            current_syscall_error.type = seL4_InvalidArgument;
++            current_syscall_error.invalidArgumentNumber = 1 + i;
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++    }
++    vtx_fpu_to_memory(vcpu);
++    for (word_t i = 0; i < VTX_FPU_CHUNK_WORDS; i++) {
++        ((word_t *)&vcpu->fpuState)[index * VTX_FPU_CHUNK_WORDS + i] = getSyscallArg(1 + i, buffer);
++    }
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    return EXCEPTION_NONE;
++}
++
++static exception_t decodeVCPUReadCR2(cap_t cap, bool_t call, word_t *buffer)
++{
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    if (!vtx_snapshot_caller_ok(vcpu, "ReadCR2")) {
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    return vtx_reply_words(call, buffer, 1, &vcpu->guest_cr2);
++}
++
++static exception_t decodeVCPUWriteCR2(cap_t cap, word_t length, word_t *buffer)
++{
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    if (!vtx_snapshot_caller_ok(vcpu, "WriteCR2")) {
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (length < 1) {
++        userError("VCPU WriteCR2: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    /* restoreVMCS() puts it into CR2 before the next VM entry (vtx/0010) */
++    vcpu->guest_cr2 = getSyscallArg(0, buffer);
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    return EXCEPTION_NONE;
++}
++#endif /* CONFIG_X86_VTX_SNAPSHOT */
++
+ #ifdef CONFIG_X86_64_VTX_64BIT_GUESTS
+ static exception_t invokeWriteMSR(vcpu_t *vcpu, word_t *buffer, word_t field, word_t value)
+ {
+@@ -727,6 +899,12 @@ static exception_t invokeWriteMSR(vcpu_t *vcpu, word_t *buffer, word_t field, wo
+     case IA32_FMASK_MSR:
+         vcpu->syscall_registers[VCPU_SYSCALL_MASK] = value;
+         break;
++#ifdef CONFIG_X86_VTX_SNAPSHOT
++    case IA32_KERNEL_GS_BASE_MSR:
++        /* uno-vmm: loaded before every VM entry, saved at every exit (c_traps.c, traps.S) */
++        vcpu->guest_msr_registers[VCPU_SHADOW_GS] = value;
++        break;
++#endif
+     }
+     setMR(thread, buffer, 0, value);
+     setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
+@@ -752,6 +930,20 @@ static exception_t decodeVCPUWriteMSR(cap_t cap, word_t length, word_t *buffer)
+     case IA32_CSTAR_MSR:
+     case IA32_FMASK_MSR:
+         break;
++#ifdef CONFIG_X86_VTX_SNAPSHOT
++    case IA32_KERNEL_GS_BASE_MSR:
++        if (!vtx_snapshot_caller_ok(VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)), "WriteMSR")) {
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++        /* WRMSR of a non-canonical address faults (#GP) in the kernel */
++        if ((value >> 47) != 0 && (value >> 47) != 0x1ffff) {
++            userError("VCPU WriteMSR: KERNEL_GS_BASE %lx is not canonical.", (long)value);
++            current_syscall_error.type = seL4_InvalidArgument;
++            current_syscall_error.invalidArgumentNumber = 1;
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++        break;
++#endif
+     default:
+         userError("VCPU WriteMSR: Invalid field %lx.", (long)field);
+         current_syscall_error.type = seL4_IllegalOperation;
+@@ -783,6 +975,11 @@ static exception_t invokeReadMSR(vcpu_t *vcpu, word_t field, word_t *buffer)
+     case IA32_VMX_MISC_MSR:
+         value = x86_rdmsr(field);
+         break;
++#ifdef CONFIG_X86_VTX_SNAPSHOT
++    case IA32_KERNEL_GS_BASE_MSR:
++        value = vcpu->guest_msr_registers[VCPU_SHADOW_GS];
++        break;
++#endif
+     }
+ 
+     setMR(thread, buffer, 0, value);
+@@ -807,6 +1004,13 @@ static exception_t decodeVCPUReadMSR(cap_t cap, word_t length, word_t *buffer)
+     case IA32_FMASK_MSR:
+     case IA32_VMX_MISC_MSR:
+         break;
++#ifdef CONFIG_X86_VTX_SNAPSHOT
++    case IA32_KERNEL_GS_BASE_MSR:
++        if (!vtx_snapshot_caller_ok(VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)), "ReadMSR")) {
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++        break;
++#endif
+     default:
+         userError("VCPU ReadMSR: Invalid field %lx.", (long)field);
+         current_syscall_error.type = seL4_IllegalOperation;
+@@ -1010,6 +1214,10 @@ static exception_t decodeWriteVMCS(cap_t cap, word_t length, bool_t call, word_t
+     case VMX_CONTROL_EXCEPTION_BITMAP:
+     case VMX_CONTROL_ENTRY_INTERRUPTION_INFO:
+     case VMX_CONTROL_ENTRY_EXCEPTION_ERROR_CODE:
++#ifdef CONFIG_X86_VTX_SNAPSHOT
++    /* uno-vmm: the guest TSC continues after a snapshot restore (TSC offsetting is allowed) */
++    case VMX_CONTROL_TSC_OFFSET:
++#endif
+         break;
+     case VMX_CONTROL_PIN_EXECUTION_CONTROLS:
+         value = applyFixedBits(value, pin_control_high, pin_control_low);
+@@ -1169,6 +1377,10 @@ static exception_t decodeReadVMCS(cap_t cap, word_t length, bool_t call, word_t
+     case VMX_GUEST_CR0:
+     case VMX_GUEST_CR3:
+     case VMX_GUEST_CR4:
++#ifdef CONFIG_X86_VTX_SNAPSHOT
++    case VMX_CONTROL_TSC_OFFSET:
++    case VMX_CONTROL_ENTRY_EXCEPTION_ERROR_CODE:
++#endif
+         break;
+     default:
+         userError("VCPU ReadVMCS: Invalid field %lx.", (long)field);
+@@ -1289,6 +1501,18 @@ exception_t decodeX86VCPUInvocation(
+     case X86VCPUReadMSR:
+         return decodeVCPUReadMSR(cap, length, buffer);
+ #endif /* CONFIG_X86_64_VTX_64BIT_GUESTS */
++#ifdef CONFIG_X86_VTX_SNAPSHOT
++    case X86VCPUReadGPRs:
++        return decodeVCPUReadGPRs(cap, call, buffer);
++    case X86VCPUReadFPU:
++        return decodeVCPUReadFPU(cap, length, call, buffer);
++    case X86VCPUWriteFPU:
++        return decodeVCPUWriteFPU(cap, length, buffer);
++    case X86VCPUReadCR2:
++        return decodeVCPUReadCR2(cap, call, buffer);
++    case X86VCPUWriteCR2:
++        return decodeVCPUWriteCR2(cap, length, buffer);
++#endif /* CONFIG_X86_VTX_SNAPSHOT */
+     default:
+         userError("VCPU: Illegal operation.");
+         current_syscall_error.type = seL4_IllegalOperation;
+-- 
+2.43.0
+

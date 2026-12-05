@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A wrapper crate around manager/sel4/mgr/src/tsccal.rs (branch `tsccfg`), copied byte for byte into
+# src/tsccal.rs by ../extract.sh, so Charon sees exactly the product file without the seL4
+# dependencies of uno-mgr. Not a member of the manager workspace.
+[package]
+name = "uno-tsccal-aeneas"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "uno_tsccal"
+path = "src/lib.rs"
+
+[workspace]

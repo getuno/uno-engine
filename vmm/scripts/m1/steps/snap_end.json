@@ -1,0 +1,4 @@
+[
+ {"name": "c5: nothing left", "expect": "CTL\\|TEST c5: every VM and snapshot window is gone, the pool is back: PASS", "timeout": 300},
+ {"name": "C5 result", "expect": "CTL\\|RESULT c5: PASS", "timeout": 60}
+]

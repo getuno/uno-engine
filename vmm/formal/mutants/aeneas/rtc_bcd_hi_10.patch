@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/rtc.rs b/manager/sel4/mgr/src/rtc.rs
+index 3961222..bd14a28 100644
+--- a/manager/sel4/mgr/src/rtc.rs
++++ b/manager/sel4/mgr/src/rtc.rs
+@@ -42,7 +42,7 @@ pub const Y2100: u64 = 4_102_444_800;
+ 
+ fn bcd(v: u8) -> Option<u8> {
+     let (hi, lo) = (v >> 4, v & 0xf);
+-    (hi <= 9 && lo <= 9).then_some(hi * 10 + lo)
++    (hi <= 10 && lo <= 9).then_some(hi * 10 + lo)
+ }
+ 
+ /// Days from 1970-01-01 to `y`-`m`-`d` (proleptic Gregorian; H. Hinnant's `days_from_civil`), for

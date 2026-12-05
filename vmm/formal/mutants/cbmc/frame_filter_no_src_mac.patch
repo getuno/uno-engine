@@ -1,0 +1,13 @@
+diff --git a/v13/frame_filter.c b/v13/frame_filter.c
+index 51f4255..3e952c4 100644
+--- a/v13/frame_filter.c
++++ b/v13/frame_filter.c
+@@ -30,7 +30,7 @@ static enum frame_filter_drop verdict(const struct frame_filter *f, const uint8_
+     if (len < ETH_HLEN) {
+         return FF_SHORT;
+     }
+-    if (f->mac_armed && memcmp(frame + 6, f->mac, 6) != 0) {
++    if (0 && f->mac_armed && memcmp(frame + 6, f->mac, 6) != 0) {
+         return FF_SRC_MAC;
+     }
+     uint16_t type = (uint16_t)frame[12] << 8 | frame[13];

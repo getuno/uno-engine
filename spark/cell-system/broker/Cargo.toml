@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-broker"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark broker PD (docs/NET_PHASE2.md): the only PD that parses bytes from outside - the transport, the channel, the gateway's spark-proto frames - and turns them into fixed-format messages for the cell manager. Holds no rights over cells."
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+# The network transport (src/net.rs, net.c): x86_64 with the netlog PD. Without it: the serial line.
+net = ["dep:spark-link", "spark-bmsg/streams"]
+# TESTS ONLY: the authenticated gateway can make the broker fault or hang (src/net.rs), to check that
+# the manager restarts it. Never in an image for hardware (cell-system/Makefile SPARK_LINK_TEST).
+linktest = ["net"]
+
+[dependencies]
+spark-proto = { path = "../../crates/spark-proto" }
+spark-bmsg = { path = "../../crates/spark-bmsg", features = ["proto"] }
+dlmalloc = { version = "0.2.14", default-features = false }
+spark-link = { path = "../../crates/spark-link", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[workspace]

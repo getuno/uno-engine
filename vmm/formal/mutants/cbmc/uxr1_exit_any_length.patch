@@ -1,0 +1,13 @@
+diff --git a/d1/devices.c b/d1/devices.c
+index b9e9246..cb89d4c 100644
+--- a/d1/devices.c
++++ b/d1/devices.c
+@@ -231,7 +231,7 @@ static void exec_data(struct virtio_vsock_device *vs, int conn, const uint8_t *b
+                 memcpy(&s->flen, &s->fhdr[4], 4);
+                 s->fgot = 0;
+                 if (s->ftype < FRAME_STDOUT || s->ftype > FRAME_EXIT
+-                    || (s->ftype == FRAME_EXIT && s->flen != sizeof(s->exitbuf))) {
++                    || (0 && s->ftype == FRAME_EXIT && s->flen != sizeof(s->exitbuf))) {
+                     s->bad_frames = true;
+                     exec_stats.bad++;
+                     virtio_vsock_reset_conn(vs, conn);

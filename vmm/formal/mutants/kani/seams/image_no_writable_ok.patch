@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/image.rs b/manager/sel4/mgr/src/image.rs
+index 87d038f..925bf98 100644
+--- a/manager/sel4/mgr/src/image.rs
++++ b/manager/sel4/mgr/src/image.rs
+@@ -121,7 +121,7 @@ pub fn parse(elf: &'static [u8], vm: bool) -> Result<Image, ImageError> {
+             Some(Seg { vaddr, pages: pages as u32, writable, file, slot: 0 });
+         n += 1;
+     }
+-    if !writable_seen {
++    if false && !writable_seen {
+         return Err(ImageError::NoWritableSegment);
+     }
+     Ok(Image { entry, segs, vm, smp: false, caps })

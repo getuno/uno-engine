@@ -1,0 +1,16 @@
+[
+ {"name": "CELLALL: HELLO features", "expect": "UCTL\\|TEST CELLALL: the manager offers SET_VCPUS, SET_MEM_MAX and POWER \\(HELLO features\\): PASS", "timeout": 1800},
+ {"name": "CELLALL: boot with disk and network on PCI", "expect": "UCTL\\|TEST CELLALL: one VM with a disk and a network on PCI \\(1 of 2 vCPUs, 192 of 320 MiB\\) boots, writes 8 MiB with a known hash to its disk and pings the service VM: PASS", "timeout": 1500},
+ {"name": "CELLALL: SET_VCPUS 1 -> 2", "expect": "UCTL\\|TEST CELLALL: SET_VCPUS 1 -> 2: VCPUS_DONE, the guest runs on 2 CPUs, its disk and network still work: PASS", "timeout": 900},
+ {"name": "CELLALL: virtio-mem plug", "expect": "UCTL\\|TEST CELLALL: SET_MEM_MAX 192 -> 320 MiB: the guest gets 128 MiB more \\(virtio-mem plug, MEM_DONE\\): PASS", "timeout": 1200},
+ {"name": "CELLALL: SNAPSHOT with 2 vCPUs and 128 MiB plugged", "expect": "UCTL\\|TEST CELLALL: SNAPSHOT of the VM with 2 vCPUs online and 128 MiB plugged into a file in the service VM, DESTROY, the pool is back: PASS", "timeout": 1200},
+ {"name": "CELLALL: RESTORE with plugged memory, 2 vCPUs and a new VM generation ID", "expect": "UCTL\\|TEST CELLALL: RESTORE with 128 MiB plugged \\(CREATE\\{SNAPSHOT\\} \\+ SET_MEM_MAX 320 MiB \\+ RESTORE\\) into a new VM with 2 vCPUs online: the guest runs on 2 CPUs with its MemTotal of the snapshot, reads its disk \\(sha256 equal\\),\\s*pings the service VM, and its kernel reseeded its RNG \\(a new VM generation ID\\): PASS", "timeout": 1500},
+ {"name": "CELLALL: RTC fresh after RESTORE (SKIP before uno-ctl 1.6, branch rtc)", "expect": "UCTL\\|TEST CELLALL: the restored guest's RTC reads the time of the RESTORE, not the snapshot's: (PASS|SKIP \\(the manager is uno-ctl 1\\.[0-5],)", "timeout": 60},
+ {"name": "CELLALL: the restored VM unplugs and gives a vCPU back", "expect": "UCTL\\|TEST CELLALL: the restored VM: SET_MEM_MAX 320 -> 192 MiB unplugs the restored blocks \\(MEM_DONE\\), SET_VCPUS 2 -> 1 takes a CPU away: PASS", "timeout": 1500},
+ {"name": "CELLALL: snapshot with nothing plugged restores at the boot ceiling", "expect": "UCTL\\|TEST CELLALL: a snapshot with nothing plugged restores at the boot RAM's ceiling without SET_MEM_MAX: 1 CPU, MemTotal of the boot RAM, its disk and network: PASS", "timeout": 2400},
+ {"name": "CELLALL: ACPI power-off", "expect": "UCTL\\|TEST CELLALL: POWER \\(the ACPI power button\\): the guest powers itself off \\(stopped, reason 1\\), DESTROY, the backends go, the pool is back: PASS", "timeout": 600},
+ {"name": "CELLALL: SNAPSHOT of a VM with 2 of 3 vCPUs online", "expect": "UCTL\\|TEST CELLALL: a VM with 2 of 3 vCPUs online boots on 2 CPUs; its SNAPSHOT with the 3rd vCPU offline \\(waiting for a SIPI\\) into a file in the service VM, DESTROY, the pool is back: PASS", "timeout": 1800},
+ {"name": "CELLALL: the VMM restores the offline vCPU off", "expect": "UNO_C5 RESTORE vCPU 2: waits for a SIPI, off", "timeout": 900},
+ {"name": "CELLALL: RESTORE with 2 of 3 vCPUs, then the 3rd online", "expect": "UCTL\\|TEST CELLALL: RESTORE of the 2-of-3 snapshot: the guest runs on 2 CPUs \\(the 3rd vCPU stays off\\), its disk and network work; SET_VCPUS 2 -> 3 then brings the 3rd vCPU up \\(3 CPUs\\), DESTROY, the pool is back: PASS", "timeout": 1500},
+ {"name": "CELLALL result", "expect": "UCTL\\|RESULT cellall: PASS", "timeout": 60}
+]

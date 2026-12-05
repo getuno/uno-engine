@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..6619619 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1075,7 +1075,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             Ok(Command::SnapshotDrop { snapshot_handle })
+         }
+         Opcode::SetVcpus => {
+-            no_flags(flags)?;
+             vm_target(hdr)?;
+             let vcpu_online = r.u16()?; //       32
+             if vcpu_online == 0 || vcpu_online > MAX_VCPUS {

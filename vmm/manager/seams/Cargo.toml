@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-seams"
+license = "GPL-3.0-or-later"
+description = "uno-vmm: host build of the manager's seam code (sel4/mgr/src: ucon.rs, image.rs, cfg.rs, vmmcall.rs, snaprep.rs, svm.rs, cellcfg.rs, tsccal.rs) for tests and Kani proofs (docs/FFI_SEAMS_1110.md)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+uno-ring = { path = "../ring" }
+vm-model = { path = "../vm-model" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

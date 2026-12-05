@@ -1,0 +1,241 @@
+From d754870d33f8000ebef91839696388c2e7954eaa Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 08:57:05 +0000
+Subject: [PATCH 1/4] x86 ACPI: guest power-off (S5) and reset register
+ (uno-vmm D1)
+
+PM1a_CNT: SLP_EN with SLP_TYP = 5 (the DSDT's \_S5 package) is a power-off request; SLP_EN is
+write-only and not kept. FADT: RESET_REG_SUP with a byte reset register at I/O port 0x610 (0xCF9,
+the usual one, is inside libvmm's PCI configuration address port 0xCF8..0xCFB), value 0x06.
+A triple fault (SVM SHUTDOWN exit) is a reset request too, as on a real machine.
+The VMM gets the requests through acpi_set_guest_power_handler(); the handler is called inside the
+VM exit and only notes it, the VMM acts after fault_handle(). Without a handler the request is
+logged and dropped (the behaviour before). fadt_build() registers its port handlers once, so a
+reset can build the ACPI tables again.
+---
+ include/libvmm/arch/x86_64/acpi.h | 26 ++++++++++
+ src/arch/x86_64/acpi.c            | 81 ++++++++++++++++++++++++++++---
+ src/arch/x86_64/svm_fault.c       |  4 ++
+ 3 files changed, 105 insertions(+), 6 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/acpi.h b/include/libvmm/arch/x86_64/acpi.h
+index e5d1165..94102ad 100644
+--- a/include/libvmm/arch/x86_64/acpi.h
++++ b/include/libvmm/arch/x86_64/acpi.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include <stdint.h>
++#include <stdbool.h>
+ 
+ /* Documents referenced:
+  * [1] Advanced Configuration and Power Interface (ACPI) Specification Release 6.5 UEFI Forum, Inc. Aug 29, 2022
+@@ -222,6 +223,31 @@ _Static_assert(sizeof(struct facs) == 64, "FACS must be 64 bytes large");
+ #define ACPI_ENABLE 0x12
+ #define ACPI_DISABLE 0x13
+ 
++/* uno-vmm D1: power-off and reset of the guest through ACPI.
++ * Power-off: the guest writes SLP_TYP | SLP_EN to PM1a_CNT. SLP_TYP is what the DSDT's \_S5 package
++ * says (Name (\_S5, Package () { 5, 5, 0, 0 })); without \_S5 Linux has no ACPI power-off at all.
++ * Reset: the FADT reset register (RESET_REG_SUP) is a byte port of its own: 0xCF9, the usual one,
++ * is inside the PCI configuration address port (0xCF8, 4 bytes) of libvmm. */
++#define ACPI_S5_SLP_TYP 5
++#define ACPI_PM1_SLP_EN BIT(13)
++#define ACPI_PM1_SLP_TYP_SHIFT 10
++#define ACPI_PM1_SLP_TYP_MASK 0x7
++#define ACPI_RESET_PIO_ADDR 0x610
++#define ACPI_RESET_VALUE 0x06
++#define ACPI_FADT_RESET_REG_SUP BIT(10)
++
++enum acpi_guest_power_request {
++    ACPI_GUEST_POWER_OFF = 1, /* S5 through PM1a_CNT */
++    ACPI_GUEST_RESET = 2,     /* reset register, or a triple fault (SVM SHUTDOWN exit) */
++};
++/* Called from the VM exit handler (the VCPU is stopped, the exit not finished): the VMM only notes
++ * the request and acts on it after fault_handle() returned (power the VCPU off, or reset the
++ * machine and start the guest again). `source` is a short static string for logs. */
++typedef void (*acpi_guest_power_fn_t)(enum acpi_guest_power_request req, const char *source);
++void acpi_set_guest_power_handler(acpi_guest_power_fn_t fn);
++/* Returns false if no handler is set (the request is logged and dropped, as before D1). */
++bool acpi_guest_power_request(enum acpi_guest_power_request req, const char *source);
++
+ // @billn have a way to detect and warn about collision
+ #define ACPI_SCI_IRQ_PIN 7
+ #define ACPI_PMT_FREQ_HZ 3579545 // [1f]
+diff --git a/src/arch/x86_64/acpi.c b/src/arch/x86_64/acpi.c
+index abe1bde..18306e0 100644
+--- a/src/arch/x86_64/acpi.c
++++ b/src/arch/x86_64/acpi.c
+@@ -184,10 +184,22 @@ bool pm1a_cnt_pio_fault_handle(size_t vcpu_id, uint16_t port_offset, size_t qual
+                 return false;
+             }
+         } else {
+-            if (!pio_get_write_data(qualification, vctx, &pm1_control_reg)) {
++            uint32_t v;
++            if (!pio_get_write_data(qualification, vctx, &v)) {
+                 LOG_VMM_ERR("failed to get write operand\n");
+                 return false;
+             }
++            /* SLP_EN is write-only (reads 0): it starts the sleep, it is not kept */
++            pm1_control_reg = v & ~ACPI_PM1_SLP_EN;
++            if (v & ACPI_PM1_SLP_EN) {
++                uint32_t typ = (v >> ACPI_PM1_SLP_TYP_SHIFT) & ACPI_PM1_SLP_TYP_MASK;
++                if (typ == ACPI_S5_SLP_TYP) {
++                    acpi_guest_power_request(ACPI_GUEST_POWER_OFF, "ACPI S5");
++                } else {
++                    /* The DSDT offers no other sleep state: nothing to enter, the guest goes on */
++                    LOG_ACPI_ERR("guest asked for sleep type %u, only S5 (%u) exists\n", typ, ACPI_S5_SLP_TYP);
++                }
++            }
+         }
+ 
+     } else {
+@@ -302,6 +314,46 @@ bool smi_cmd_pio_fault_handle(size_t vcpu_id, uint16_t port_offset, size_t quali
+     return true;
+ }
+ 
++/* ---- uno-vmm D1: guest power-off and reset ---- */
++static acpi_guest_power_fn_t guest_power_fn;
++
++void acpi_set_guest_power_handler(acpi_guest_power_fn_t fn)
++{
++    guest_power_fn = fn;
++}
++
++bool acpi_guest_power_request(enum acpi_guest_power_request req, const char *source)
++{
++    if (!guest_power_fn) {
++        LOG_ACPI_ERR("guest asked for %s (%s), the VMM handles neither\n",
++                     req == ACPI_GUEST_POWER_OFF ? "power-off" : "reset", source);
++        return false;
++    }
++    guest_power_fn(req, source);
++    return true;
++}
++
++static bool reset_reg_pio_fault_handle(size_t vcpu_id, uint16_t port_offset, size_t qualification,
++                                       seL4_VCPUContext *vctx, void *cookie)
++{
++    if (pio_fault_is_string_op(qualification)) {
++        LOG_VMM_ERR("I/O string op is unsupported for this operation\n");
++        return false;
++    }
++    if (pio_fault_is_read(qualification)) {
++        return pio_emulate_read(qualification, vctx, 0);
++    }
++    uint32_t v;
++    if (!pio_get_write_data(qualification, vctx, &v)) {
++        LOG_VMM_ERR("failed to get write operand\n");
++        return false;
++    }
++    if ((v & 0xff) == ACPI_RESET_VALUE) {
++        acpi_guest_power_request(ACPI_GUEST_RESET, "ACPI reset register");
++    }
++    return true;
++}
++
+ size_t facs_build(struct facs *facs)
+ {
+     // @billn figure out if wake vector is important
+@@ -316,6 +368,8 @@ size_t facs_build(struct facs *facs)
+ 
+ size_t fadt_build(struct fadt *fadt, uint64_t dsdt_gpa, uint64_t facs_gpa)
+ {
++    static bool pio_registered;
++
+     /* Despite the table being called 'FADT', this table was FACP in an earlier ACPI version,
+      * hence the inconsistency. */
+     memset(fadt, 0, sizeof(struct fadt));
+@@ -342,6 +396,14 @@ size_t fadt_build(struct fadt *fadt, uint64_t dsdt_gpa, uint64_t facs_gpa)
+     fadt->FirmwareCtrl = 0;
+     fadt->X_FirmwareControl = facs_gpa;
+     fadt->Flags = 0; // Not hardware reduced, ACPI PM timer 24-bit wide
++    /* uno-vmm D1: reset register */
++    fadt->Flags |= ACPI_FADT_RESET_REG_SUP;
++    fadt->ResetReg.address_space_id = 1;
++    fadt->ResetReg.register_bit_width = 8;
++    fadt->ResetReg.register_bit_offset = 0;
++    fadt->ResetReg.access_size = 1;
++    fadt->ResetReg.address = ACPI_RESET_PIO_ADDR;
++    fadt->ResetValue = ACPI_RESET_VALUE;
+ 
+     fadt->PreferredPowerManagementProfile = 0; /* Unspecified Power Profile */
+ 
+@@ -353,7 +415,7 @@ size_t fadt_build(struct fadt *fadt, uint64_t dsdt_gpa, uint64_t facs_gpa)
+     fadt->SMI_CommandPort = SMI_CMD_PIO_ADDR;
+     fadt->AcpiEnable = ACPI_ENABLE;
+     fadt->AcpiDisable = ACPI_DISABLE;
+-    if (!fault_register_pio_exception_handler(SMI_CMD_PIO_ADDR, 1, smi_cmd_pio_fault_handle, NULL)) {
++    if (!pio_registered && !fault_register_pio_exception_handler(SMI_CMD_PIO_ADDR, 1, smi_cmd_pio_fault_handle, NULL)) {
+         return 0;
+     }
+ 
+@@ -364,7 +426,7 @@ size_t fadt_build(struct fadt *fadt, uint64_t dsdt_gpa, uint64_t facs_gpa)
+     fadt->X_PM1aEventBlock.register_bit_offset = 0;
+     fadt->X_PM1aEventBlock.access_size = 2;
+     fadt->X_PM1aEventBlock.address = PM1A_EVT_BLK_PIO_ADDR;
+-    if (!fault_register_pio_exception_handler(PM1A_EVT_BLK_PIO_ADDR, PM1A_EVT_BLK_PIO_LEN, pm1a_evt_pio_fault_handle,
++    if (!pio_registered && !fault_register_pio_exception_handler(PM1A_EVT_BLK_PIO_ADDR, PM1A_EVT_BLK_PIO_LEN, pm1a_evt_pio_fault_handle,
+                                               NULL)) {
+         return 0;
+     }
+@@ -376,7 +438,7 @@ size_t fadt_build(struct fadt *fadt, uint64_t dsdt_gpa, uint64_t facs_gpa)
+     fadt->X_PM1aControlBlock.register_bit_offset = 0;
+     fadt->X_PM1aControlBlock.access_size = 2;
+     fadt->X_PM1aControlBlock.address = PM1A_CNT_BLK_PIO_ADDR;
+-    if (!fault_register_pio_exception_handler(PM1A_CNT_BLK_PIO_ADDR, PM1A_CNT_BLK_PIO_LEN, pm1a_cnt_pio_fault_handle,
++    if (!pio_registered && !fault_register_pio_exception_handler(PM1A_CNT_BLK_PIO_ADDR, PM1A_CNT_BLK_PIO_LEN, pm1a_cnt_pio_fault_handle,
+                                               NULL)) {
+         return 0;
+     }
+@@ -388,15 +450,22 @@ size_t fadt_build(struct fadt *fadt, uint64_t dsdt_gpa, uint64_t facs_gpa)
+     fadt->X_PMTimerBlock.register_bit_offset = 0;
+     fadt->X_PMTimerBlock.access_size = 3;
+     fadt->X_PMTimerBlock.address = PM_TMR_BLK_PIO_ADDR;
+-    if (!fault_register_pio_exception_handler(PM_TMR_BLK_PIO_ADDR, PM_TMR_BLK_PIO_LEN, pm_timer_pio_fault_handle,
++    if (!pio_registered && !fault_register_pio_exception_handler(PM_TMR_BLK_PIO_ADDR, PM_TMR_BLK_PIO_LEN, pm_timer_pio_fault_handle,
+                                               NULL)) {
+         return 0;
+     }
+     // @billn sus, OVMF always think that its running on Xen, which places the ACPI PM timer is at 0xb008
+     // Not sure if this is it's quirk or our fault somewhwere
+-    if (!fault_register_pio_exception_handler(0xb008, PM_TMR_BLK_PIO_LEN, pm_timer_pio_fault_handle, NULL)) {
++    if (!pio_registered && !fault_register_pio_exception_handler(0xb008, PM_TMR_BLK_PIO_LEN, pm_timer_pio_fault_handle, NULL)) {
++        return 0;
++    }
++
++    if (!pio_registered && !fault_register_pio_exception_handler(ACPI_RESET_PIO_ADDR, 1, reset_reg_pio_fault_handle,
++                                                                 NULL)) {
+         return 0;
+     }
++    /* A reset of the machine builds the tables again (uno-vmm D1); the handlers stay */
++    pio_registered = true;
+ 
+     fadt->h.checksum = acpi_compute_checksum((char *)fadt, fadt->h.length);
+     assert(acpi_checksum_ok((char *)fadt, fadt->h.length));
+diff --git a/src/arch/x86_64/svm_fault.c b/src/arch/x86_64/svm_fault.c
+index 17aab79..295b614 100644
+--- a/src/arch/x86_64/svm_fault.c
++++ b/src/arch/x86_64/svm_fault.c
+@@ -31,6 +31,7 @@
+ #include <sddf/util/util.h>
+ #include <libvmm/guest.h>
+ #include <libvmm/util/util.h>
++#include <libvmm/arch/x86_64/acpi.h>
+ #include <libvmm/arch/x86_64/apic.h>
+ #include <libvmm/arch/x86_64/cpuid.h>
+ #include <libvmm/arch/x86_64/fault.h>
+@@ -454,7 +455,10 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+         break;
+     }
+     case SEL4_SVM_EXIT_SHUTDOWN:
++        /* The VMCB is undefined now: the VCPU must not run again before the VMM has reset it. A
++         * real machine resets itself (and QEMU without -no-reboot does): a reset request. */
+         LOG_VMM_ERR("guest shut down (triple fault)\n");
++        success = acpi_guest_power_request(ACPI_GUEST_RESET, "triple fault");
+         break;
+ #if defined(SVM_DEADLINE)
+     case SEL4_SVM_EXIT_DEADLINE:
+-- 
+2.43.0
+

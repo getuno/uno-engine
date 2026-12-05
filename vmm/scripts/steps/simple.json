@@ -1,0 +1,7 @@
+[
+ {"name": "seL4 kernel starts",        "expect": "Bootstrapping kernel"},
+ {"name": "guest kernel prints",      "expect": "Linux version"},
+ {"name": "login prompt",              "expect": "login: ", "send": "root\n"},
+ {"name": "shell prompt",              "expect": "# ", "send": "uname -a; cat /proc/cpuinfo | head -3; echo SHELL_OK_$((6*7))\n"},
+ {"name": "command ran in guest",      "expect": "SHELL_OK_42", "timeout": 30}
+]

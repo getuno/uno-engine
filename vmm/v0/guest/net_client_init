@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm V0: bring up the virtio-net interface via DHCP (QEMU user-mode network: 10.0.2.0/24).
+# Same as libvmm tools/linux/net/net_client_init, minus the NTP sync to pool.ntp.org, so the test
+# does not depend on the Internet and boot time does not include an NTP round trip.
+ip link set eth0 up
+udhcpc -t 5 -T 2 -n

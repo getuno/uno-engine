@@ -1,0 +1,18 @@
+[
+ {"name": "kernel has SVM", "expect": "svm: rev"},
+ {"name": "manager starts", "expect": "MGR\\|INFO: uno VM manager starting", "timeout": 60},
+ {"name": "virtio-mem VMM image built in", "expect": "MGR\\|RESULT inventory: [^\\n]*mem_vmm_image=[1-9]\\d*", "timeout": 600},
+ {"name": "manager serves uno-ctl", "expect": "MGR\\|INFO: serving uno-ctl on channel", "timeout": 600},
+ {"name": "HELLO: SET_MEM_MAX", "expect": "CTL\\|TEST b3: HELLO announces SET_MEM_MAX: PASS", "timeout": 60},
+ {"name": "VM created, refusals change nothing", "expect": "CTL\\|TEST b3: a VM with virtio-mem is created and boots; SET_MEM_MAX above possible or below the boot RAM is refused and changes nothing: PASS", "timeout": 120},
+ {"name": "guest shell up", "expect": "UNO_GUEST shell is up: Linux [^\\n]*uno_b3=0", "timeout": 1200},
+ {"name": "up and down under load", "expect": "CTL\\|TEST b3: SET_MEM_MAX up and down \\(boot -> half -> possible -> half -> boot\\) under load, each over with MEM_DONE OK and the RAM held = the target: PASS", "timeout": 3600},
+ {"name": "overcommit refused", "expect": "CTL\\|TEST b3: SET_MEM_MAX beyond what the node can give is refused \\(OVERCOMMIT / NO_MEMORY\\) and changes nothing: PASS", "timeout": 300},
+ {"name": "cycles", "expect": "CTL\\|RESULT b3 cycles: (\\d+) of \\1 [^\\n]*accounting unchanged after every cycle", "timeout": 7200},
+ {"name": "cycles checked", "expect": "CTL\\|TEST b3: up/down cycles under load, the accounting back where it was after each: PASS", "timeout": 60},
+ {"name": "destroy during a change", "expect": "CTL\\|TEST b3: a VM destroyed in the middle of SET_MEM_MAX leaves nothing behind: PASS", "timeout": 300},
+ {"name": "stubborn guest", "expect": "CTL\\|TEST b3: a guest that does not give memory back: MEM_DONE STALLED with what it keeps, ceiling and commitment follow, the VM runs on: PASS", "timeout": 3600},
+ {"name": "no driver", "expect": "CTL\\|TEST b3: a guest that never plugs: MEM_DONE STALLED at the boot RAM, the ceiling and the commitment rolled back: PASS", "timeout": 1200},
+ {"name": "nothing left", "expect": "CTL\\|TEST b3: every VM destroyed, the pool whole again: PASS", "timeout": 300},
+ {"name": "B3 result", "expect": "CTL\\|RESULT b3: PASS", "timeout": 60}
+]

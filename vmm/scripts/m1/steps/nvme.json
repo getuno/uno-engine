@@ -1,0 +1,10 @@
+[
+ {"name": "NVMe disk reported", "expect": "MGR\\|INFO: NVMe disk \"UNO-NVME-0001\": \\d+ blocks of 4096 bytes \\(\\d+ MiB\\)[^\\n]*ready true", "timeout": 300},
+ {"name": "identify", "expect": "MGR\\|TEST nvme: the driver reports the disk ready: PASS", "timeout": 60},
+ {"name": "read", "expect": "MGR\\|TEST nvme: read of one block: PASS", "timeout": 60},
+ {"name": "write and read back", "expect": "MGR\\|TEST nvme: write, then read back: PASS", "timeout": 60},
+ {"name": "8 blocks at once", "expect": "MGR\\|TEST nvme: 8 blocks at once: PASS", "timeout": 60},
+ {"name": "two in flight", "expect": "MGR\\|TEST nvme: two requests in flight: PASS", "timeout": 60},
+ {"name": "flush", "expect": "MGR\\|TEST nvme: flush: PASS", "timeout": 60},
+ {"name": "all NVMe tests", "expect": "MGR\\|RESULT nvme: PASS", "timeout": 60}
+]

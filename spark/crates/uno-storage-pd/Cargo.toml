@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-storage-pd"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Foundation Storage PD logic (M1_SPEC §11, §13): uno-store-log over the sDDF blk queues (sDDF 1fb88897), the fnd-log channel to the Guardian (append / flush / replay / checkpoint, LSN watermarks, group commit), and a native harness (mock sDDF driver over any block device). no_std + alloc; no Microkit glue here (GLUE.md)."
+
+[features]
+default = []
+# The Guardian-side JournalSink over the fnd-log channel (uno-guardian-core).
+guardian = ["dep:uno-guardian-core"]
+std = ["uno-store-log/std"]
+
+[dependencies]
+uno-store-log = { path = "../uno-store-log" }
+uno-guardian-core = { path = "../uno-guardian-core", optional = true }
+
+[[example]]
+name = "pdbench"
+required-features = ["std"]

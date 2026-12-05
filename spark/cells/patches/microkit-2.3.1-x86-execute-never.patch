@@ -1,0 +1,14 @@
+--- a/tool/microkit/src/capdl/util.rs
++++ b/tool/microkit/src/capdl/util.rs
+@@ -60,8 +60,9 @@
+         },
+         // This is not used on RISC-V, PTEs have no cached bit, see seL4_RISCV_VMAttributes.
+         cached,
+-        // This is ignored on x86 by seL4. As the NX/XD bit that marks page as non-executable
+-        // is unsupported on old hardware.
++        // Upstream seL4 ignores this on x86 (every user page is executable). Uno's patched
++        // seL4 adds seL4_X86_ExecuteNever and the patched capDL initialiser sets it on
++        // x86_64 for every frame mapped without "x" (cells/patches/).
+         executable,
+     })
+ }

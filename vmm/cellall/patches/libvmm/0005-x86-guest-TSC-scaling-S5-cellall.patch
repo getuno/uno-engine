@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 11 Nov 2026 14:37:38 +0000
+Subject: [PATCH] x86: guest TSC scaling for snapshots restored on another TSC
+ rate (uno-vmm S5, cellall)
+
+uno-vmm s5/patches/libvmm/s1/0001 on the cellall tree (AMD X2 + S3 snapshot layer): the same
+change; the one hunk in svm_arm_soonest() goes into the SMP version of it (the deadline of the
+VMEnter of the calling VCPU thread, X2 + S3), where S1 had the single-VCPU one.
+
+guest TSC = ((host TSC * ratio) >> frac) + offset (VT-x TSC multiplier 16.48, AMD TSC_RATIO 8.32).
+guest_time_tsc_now() scales; the deadline of a VMEnter and the VMX-preemption timer, which the
+kernel compares with its own TSC, are turned back into host ticks (rounded up, never early); the
+offset of a restore is computed with the ratio. The snapshot VMM sets the ratio with
+guest_time_set_tsc_ratio() before guest_time_state_restore() and writes it into every VCPU.
+guest_time_host_tsc_hz(): this host's rate measured at boot (guest.tsc_hz is the guest's).
+No ratio set (0): exactly the behaviour before. Test-only mutant:
+LIBVMM_MUTANT_TSC_DEADLINE_NO_RATIO (the deadline ignores the ratio).
+---
+ include/libvmm/arch/x86_64/snapshot.h | 10 ++++
+ src/arch/x86_64/guest_time.c          | 80 +++++++++++++++++++++++++--
+ 2 files changed, 86 insertions(+), 4 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/snapshot.h b/include/libvmm/arch/x86_64/snapshot.h
+index 657ab2c..db24191 100644
+--- a/include/libvmm/arch/x86_64/snapshot.h
++++ b/include/libvmm/arch/x86_64/snapshot.h
+@@ -64,6 +64,16 @@ bool guest_time_state_restore(const struct s1_guest_time_state *s);
+ int64_t guest_time_tsc_offset(void);
+ /* The host's TSC (for the VMM's own measurements; guest_time_tsc_now() is the guest's). */
+ uint64_t guest_time_host_tsc_now(void);
++/* uno-vmm S5: guest TSC scaling. This host's TSC rate as measured at boot (guest_time_tsc_hz() is the
++ * guest's, the snapshot's after a restore). */
++uint64_t guest_time_host_tsc_hz(void);
++/* guest TSC = ((host TSC * ratio) >> frac_bits) + guest_time_tsc_offset() from now on; ratio
++ * 1 << frac_bits: no scaling. Call before guest_time_state_restore() (which computes the offset with
++ * it); the caller writes the same ratio into every VCPU (VT-x: frac_bits 48, VMCS TSC multiplier;
++ * SVM: 32, SEL4_SVM_TSC_RATIO). false: bad arguments. */
++bool guest_time_set_tsc_ratio(uint64_t ratio, unsigned frac_bits);
++/* The ratio in use; 0: none (1.0). */
++uint64_t guest_time_tsc_ratio(void);
+ 
+ /* ---- local APIC (apic.c) ---- */
+ struct s1_lapic_state {
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index e4cad73..fe6e5a5 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -84,6 +84,55 @@ static struct guest_timekeeping guest_timekeeping;
+  * it). 0 from boot; a snapshot restore sets it so that the guest's TSC continues. */
+ static int64_t guest_tsc_offset;
+ 
++/* uno-vmm S5: guest TSC scaling (docs/SNAPSHOT_CPU_PROFILE.md, step 3). A guest restored on a host whose
++ * TSC runs at another rate keeps its own: the kernel scales the TSC in guest mode (VT-x TSC multiplier,
++ * 16.48 fixed point, KernelX86VTXTSCScaling; AMD TSC_RATIO MSR, 8.32, KernelX86SVMTSCRatio), and
++ *     guest TSC = ((host TSC * tsc_ratio) >> tsc_ratio_frac) + guest_tsc_offset.
++ * tsc_ratio 0: no scaling (1.0, as before S5). All expiries stay in guest TSC; what the kernel compares
++ * with its own TSC (the deadline of a VMEnter, the VMX-preemption timer) is turned back into host ticks.
++ * host_tsc_hz: this host's TSC rate, measured at boot (guest.tsc_hz is the guest's: the snapshot's after
++ * a restore). The snapshot VMM sets the ratio (guest_time_set_tsc_ratio()) before
++ * guest_time_state_restore() and writes the same ratio into every VCPU. */
++static uint64_t host_tsc_hz;
++static uint64_t tsc_ratio;
++static unsigned tsc_ratio_frac;
++
++static inline uint64_t tsc_scale(uint64_t host_ticks)
++{
++    if (!tsc_ratio) {
++        return host_ticks;
++    }
++    return (uint64_t)(((unsigned __int128)host_ticks * tsc_ratio) >> tsc_ratio_frac);
++}
++
++/* The host ticks by which `guest_ticks` scaled ticks have passed: the least h with
++ * (h * ratio) >> frac >= guest_ticks (never early); UINT64_MAX if that does not fit. No 128-bit
++ * division in the freestanding VMM: one DIV, with the high half below the divisor. */
++static inline uint64_t tsc_unscale(uint64_t guest_ticks)
++{
++    if (!tsc_ratio) {
++        return guest_ticks;
++    }
++    unsigned __int128 n = ((unsigned __int128)guest_ticks << tsc_ratio_frac) + (tsc_ratio - 1);
++    uint64_t hi = (uint64_t)(n >> 64), lo = (uint64_t)n, q, r;
++    if (hi >= tsc_ratio) {
++        return UINT64_MAX;
++    }
++    __asm__("divq %4" : "=a"(q), "=d"(r) : "a"(lo), "d"(hi), "rm"(tsc_ratio));
++    (void)r;
++    return q;
++}
++
++/* A deadline the kernel compares with the host's TSC, from guest TSC less the TSC offset */
++static inline uint64_t tsc_deadline_to_host(uint64_t scaled)
++{
++#if defined(LIBVMM_MUTANT_TSC_DEADLINE_NO_RATIO) /* test only (uno-vmm make s5-svm mutants) */
++    return scaled;
++#else
++    return tsc_unscale(scaled);
++#endif
++}
++
+ /* Timeout callbacks a snapshot may name (by index): local APIC, HPET, then the VMM's own. */
+ static guest_timeout_callback_t time_callbacks[S1_TIME_MAX_CALLBACKS];
+ static int num_time_callbacks;
+@@ -98,6 +147,7 @@ bool initialise_guest_time(microkit_channel timer_ch)
+ {
+     guest_timekeeping.timer_ch = timer_ch;
+     guest.tsc_hz = get_host_tsc_hz(timer_ch);
++    host_tsc_hz = guest.tsc_hz; /* uno-vmm S5 */
+     for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
+         guest_timekeeping.timeouts[i].valid = false;
+     }
+@@ -145,7 +195,7 @@ unsigned guest_time_crystal_div(void)
+ uint64_t guest_time_tsc_now(void)
+ {
+     guest_time_user_error_check();
+-    return rdtsc() + (uint64_t)guest_tsc_offset;
++    return tsc_scale(rdtsc()) + (uint64_t)guest_tsc_offset;
+ }
+ 
+ uint64_t guest_time_host_tsc_now(void)
+@@ -158,6 +208,26 @@ int64_t guest_time_tsc_offset(void)
+     return guest_tsc_offset;
+ }
+ 
++uint64_t guest_time_host_tsc_hz(void)
++{
++    return host_tsc_hz;
++}
++
++bool guest_time_set_tsc_ratio(uint64_t ratio, unsigned frac_bits)
++{
++    if (frac_bits == 0 || frac_bits > 63 || ratio == 0) {
++        return false;
++    }
++    tsc_ratio = ratio == (1ull << frac_bits) ? 0 : ratio;
++    tsc_ratio_frac = frac_bits;
++    return true;
++}
++
++uint64_t guest_time_tsc_ratio(void)
++{
++    return tsc_ratio;
++}
++
+ static int guest_time_get_soonest_absolute_expiry_tsc(void)
+ {
+     guest_time_user_error_check();
+@@ -280,6 +350,7 @@ static void svm_arm_soonest(void)
+         svm_deadline_tsc = svm_soonest_of(self);
+         if (svm_deadline_tsc) {
+             svm_deadline_tsc -= (uint64_t)guest_tsc_offset;
++            svm_deadline_tsc = tsc_deadline_to_host(svm_deadline_tsc); /* uno-vmm S5 */
+             svm_deadline_tsc += svm_deadline_tsc == 0;
+         }
+         seL4_SetMR(SEL4_VMENTER_CALL_SVM_DEADLINE_MR, svm_deadline_tsc);
+@@ -428,10 +499,11 @@ static void guest_time_set_timeout(uint64_t tsc_delta)
+     guest_timekeeping.timer_primed = true;
+     guest_timekeeping.tsc_at_timer_prime = guest_time_tsc_now();
+ 
+-    uint64_t vmx_timer_value = guest_timekeeping.tsc_ticks_to_timeout >> guest_timekeeping.vmx_timer_shift;
++    /* uno-vmm S5: the timer counts the host's TSC */
++    uint64_t vmx_timer_value = tsc_unscale(guest_timekeeping.tsc_ticks_to_timeout) >> guest_timekeeping.vmx_timer_shift;
+     if (vmx_timer_value > UINT32_MAX) {
+         vmx_timer_value = UINT32_MAX;
+-        guest_timekeeping.tsc_ticks_to_timeout = (uint64_t)UINT32_MAX << guest_timekeeping.vmx_timer_shift;
++        guest_timekeeping.tsc_ticks_to_timeout = tsc_scale((uint64_t)UINT32_MAX << guest_timekeeping.vmx_timer_shift);
+     }
+ 
+     microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_PREEMPTION_TIMER_VALUE, vmx_timer_value);
+@@ -635,7 +707,7 @@ bool guest_time_state_restore(const struct s1_guest_time_state *s)
+         }
+     }
+     guest.tsc_hz = s->tsc_hz;
+-    guest_tsc_offset = (int64_t)(s->guest_tsc - rdtsc());
++    guest_tsc_offset = (int64_t)(s->guest_tsc - tsc_scale(rdtsc()));
+     for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
+         virtual_timer_time_out_t *t = &guest_timekeeping.timeouts[i];
+         t->valid = s->timeouts[i].valid;
+-- 
+2.43.0
+

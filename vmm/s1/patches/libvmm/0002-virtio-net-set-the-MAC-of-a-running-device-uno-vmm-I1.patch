@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 21 Oct 2026 15:49:32 +0000
+Subject: [PATCH] virtio-net: set the MAC of a running device (uno-vmm I1)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+virtio_net_set_mac(): a clone restored from a snapshot gets its own MAC. The configuration space shows
+it from now on, config_generation moves, a configuration-change interrupt is raised when the driver is up.
+Linux's virtio_net does not re-read the MAC on that interrupt (the live change is the guest agent's, over
+vsock); a re-probe of the driver sees the new address. The sDDF network virtualiser is not told: its RX
+table is static system configuration (docs/CLONE_IDENTITY.md §6.1 item 3).
+---
+ include/libvmm/virtio/net.h |  4 ++++
+ src/virtio/net.c            | 20 ++++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/include/libvmm/virtio/net.h b/include/libvmm/virtio/net.h
+index 96dd379..2efe113 100644
+--- a/include/libvmm/virtio/net.h
++++ b/include/libvmm/virtio/net.h
+@@ -227,6 +227,10 @@ struct virtio_net_device {
+     bool dev_csum_offload;
+ };
+ 
++/* uno-vmm I1: give the running device a new MAC (clone with a fresh identity, docs/CLONE_IDENTITY.md §6.1):
++ * configuration space, config_generation, configuration-change interrupt. Not sent to the network virtualiser. */
++void virtio_net_set_mac(struct virtio_net_device *net, const uint8_t mac[VIRTIO_NET_CONFIG_MAC_SZ]);
++
+ /* Initialise the virtIO Network device and connect it to the sDDF Net queues. If the backing network device
+  * supports checksum offloading, then set `csum_offload` to true. In this case the virtIO device
+  * will ensure that all packets have their checksums cleared before being enqueued. Otherwise, you will
+diff --git a/src/virtio/net.c b/src/virtio/net.c
+index 299c84c..d85e24b 100644
+--- a/src/virtio/net.c
++++ b/src/virtio/net.c
+@@ -151,6 +151,26 @@ static bool virtio_net_set_device_config(struct virtio_device *dev, uint32_t off
+     return false;
+ }
+ 
++/* uno-vmm I1 (docs/CLONE_IDENTITY.md §6.1): the device's MAC changes while the guest runs — a clone restored
++ * from a snapshot gets its own address. From now on the configuration space shows the new MAC, the configuration
++ * generation moves on and (with a driver up) a configuration-change interrupt is raised. Linux's virtio_net
++ * reads only `status` on that interrupt and keeps the MAC the driver already has, so the live change is the
++ * guest agent's (`ip link set address`); a driver re-probe (reboot, modprobe -r / -a) and `ethtool -P` see the
++ * new one. Nothing is told to the network virtualiser: its RX routing table is the system's (sDDF meta). */
++void virtio_net_set_mac(struct virtio_net_device *net, const uint8_t mac[VIRTIO_NET_CONFIG_MAC_SZ])
++{
++    struct virtio_device *dev = &net->virtio_device;
++    memcpy(net->config.mac, mac, VIRTIO_NET_CONFIG_MAC_SZ);
++    dev->regs.config_generation++;
++    if (driver_ok(dev)) {
++        /* bit 1 (configuration change) on top of a used-buffer interrupt the guest has not taken yet */
++        virtio_set_interrupt_status(dev, (dev->regs.interrupt_status & 0x1) != 0, true);
++        if (!virtio_inject_interrupt(dev)) {
++            LOG_NET_ERR("uno-vmm: could not inject the configuration-change interrupt\n");
++        }
++    }
++}
++
+ static bool virtio_net_respond(struct virtio_device *dev)
+ {
+     virtio_set_interrupt_status(dev, true, false);
+-- 
+2.43.0
+

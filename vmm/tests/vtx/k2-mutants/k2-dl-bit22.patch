@@ -1,0 +1,17 @@
+Mutant of kernel-patches/vtx/0016 (scripts/vtx/k2-mutants.sh): k2-dl-bit22
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index b046945..93a6b21 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -471,9 +471,7 @@ static bool_t BOOT_CODE init_vtx_fixed_values(bool_t useTrueMsrs)
+      * with it (SDM vol. 3, "VM-Exit Control Fields" checks): a VMM that set it got a failed VM
+      * entry (error 7) on every VMEnter without a deadline. The kernel loads the timer before
+      * each entry and never needs the saved value: the bit is not offered. */
+-    if (!(exit_control_high & BIT(22))) {
+-        exit_control_low &= ~BIT(22);
+-    }
++    /* MUTANT: bit 22 still offered */
+ #endif
+ 
+     return true;

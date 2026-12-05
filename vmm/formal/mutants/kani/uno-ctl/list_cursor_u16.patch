@@ -1,0 +1,14 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..ae27c3b 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1689,7 +1689,8 @@ impl Response {
+                 w.u64(s.iommu_events); //                   120 (1.2)
+             }
+             Body::List(p) => {
+-                w.u32(p.next_cursor); //                     32
++                w.u16(p.next_cursor as u16); //              32
++                w.skip(2);
+                 w.u16(p.count); //                           36
+                 w.skip(2); //                                38
+                 for e in p.as_slice() {

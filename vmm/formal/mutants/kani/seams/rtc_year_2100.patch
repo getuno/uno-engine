@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/rtc.rs b/manager/sel4/mgr/src/rtc.rs
+index 3961222..f24b0b2 100644
+--- a/manager/sel4/mgr/src/rtc.rs
++++ b/manager/sel4/mgr/src/rtc.rs
+@@ -85,7 +85,7 @@ pub fn unix_seconds(r: RtcRegs) -> Option<u64> {
+     let day = u64::from(conv(r.day)?);
+     let month = u64::from(conv(r.month)?);
+     let year = 2000 + u64::from(conv(r.year)?);
+-    if sec > 59 || min > 59 || hour > 23 || year > 2099 || !(1..=12).contains(&month) {
++    if sec > 59 || min > 59 || hour > 23 || year > 2100 || !(1..=12).contains(&month) {
+         return None;
+     }
+     if day == 0 || day > days_in_month(year, month) {

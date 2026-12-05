@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 02:00:00 +0000
+Subject: [PATCH] x86 VMX: deliver a guest deadline that is already due with the
+ VM exit being handled
+
+Guest timeouts were serviced in one place only: the handler of a
+VMX-preemption-timer exit. A deadline that passed while the kernel or the VMM
+was busy with another exit (console output, an APIC or HPET register, CPUID)
+was therefore not delivered at the end of that exit: guest_time_maintenance()
+armed the timer with 0, the guest was entered and left again before its first
+instruction, and only that second exit ran the callback.
+
+That costs one exit per late deadline, and it turns into no delivery at all
+as soon as something keeps the timer from being 0. The X1 hardware VMM
+(uno-vmm x1/hw) raises a timer below 50 us to 50 us, so that a guest whose
+deadlines are always late still executes; during a burst of exits less than
+50 us apart (the guest printing its boot log, one exit per character) the
+late deadline then stayed late for the whole burst. On the test server
+(Xeon E5-2640 v4) that was 33 000 raised timers in the first 9 s of a guest,
+with under 2 000 timer exits where the guest's 1 kHz tick asked for 9 000.
+
+fault_handle() now runs the callbacks of all timeouts that are due at the end
+of every exit it handled, before it re-arms the timer; a timer exit is as
+before. It does not do so when the exit ends with an exception injected into
+the guest (unknown MSR, XSETBV): an interrupt injected by a timeout callback
+would be overwritten by the exception while its vector is already marked in
+service.
+
+guest_time_service_due_enabled (default true) switches the new call off, to
+compare; guest_time_due_at_exit_count counts what it delivered. VMX only: the
+SVM branch already services due timeouts in guest_time_maintenance().
+---
+ include/libvmm/arch/x86_64/guest_time.h | 13 +++++++++++++
+ src/arch/x86_64/fault.c                 |  7 +++++++
+ src/arch/x86_64/guest_time.c            | 23 +++++++++++++++++++++++
+ 3 files changed, 43 insertions(+)
+
+diff --git a/include/libvmm/arch/x86_64/guest_time.h b/include/libvmm/arch/x86_64/guest_time.h
+index 1f3bb7a..93dac8c 100644
+--- a/include/libvmm/arch/x86_64/guest_time.h
++++ b/include/libvmm/arch/x86_64/guest_time.h
+@@ -42,4 +42,17 @@
+  * channel given to initialise_guest_time(). Call this from notified(); returns true if `ch` was
+  * that channel (and the due timeouts have been serviced). */
+ bool guest_time_handle_notification(microkit_channel ch);
++#else
++/* Intel VT-x: run the callbacks of the timeouts that are due right now. fault_handle() calls this
++ * at the end of every VM exit it handled that was not a VMX-preemption-timer exit: a deadline
++ * that passed while the kernel or the VMM was busy is delivered with that exit. Without it such a
++ * deadline is only serviced by a timer exit of its own, for which guest_time_maintenance() arms
++ * the timer with 0: one more exit, taken before the guest executes an instruction.
++ * Returns how many timeouts were due. Not to be called from a timeout callback. */
++unsigned guest_time_service_due(void);
++
++/* false: guest_time_service_due() does nothing (the behaviour before it existed). */
++extern bool guest_time_service_due_enabled;
++/* How many timeouts guest_time_service_due() has serviced so far. */
++extern uint64_t guest_time_due_at_exit_count;
+ #endif
+\ No newline at end of file
+diff --git a/src/arch/x86_64/fault.c b/src/arch/x86_64/fault.c
+index 0a8592b..5482a09 100644
+--- a/src/arch/x86_64/fault.c
++++ b/src/arch/x86_64/fault.c
+@@ -537,6 +537,13 @@
+     }
+ #endif
+ 
++    /* A guest deadline that passed while the kernel or the VMM was handling this exit: deliver it
++     * now rather than through a timer exit of its own (see guest_time.h). Not when the exit ends
++     * with an exception injected below: an interrupt injected here would be overwritten. */
++    if (success && f_reason != VMX_PREEMPTION_TIMER) {
++        guest_time_service_due();
++    }
++
+     /* The VMX preemption timer doesn't count down while the VMM is running.
+      * So we must correct for the time that the VMM stole away from the VM. */
+     guest_time_maintenance();
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index f6c24a7..8214f22 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -290,6 +290,29 @@
+     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_EXIT_CONTROLS, VMCS_VEXC_DEFAULT);
+ }
+ 
++bool guest_time_service_due_enabled = true;
++uint64_t guest_time_due_at_exit_count;
++
++unsigned guest_time_service_due(void)
++{
++    guest_time_user_error_check();
++
++    unsigned serviced = 0;
++    if (!guest_time_service_due_enabled) {
++        return 0;
++    }
++    uint64_t tsc_now = guest_time_tsc_now();
++    for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++        if (guest_timekeeping.timeouts[i].valid && guest_timekeeping.timeouts[i].absolute_expiry_tsc <= tsc_now) {
++            guest_timekeeping.timeouts[i].valid = false;
++            guest_timekeeping.timeouts[i].callback_fn(guest_timekeeping.timeouts[i].cookie);
++            serviced += 1;
++        }
++    }
++    guest_time_due_at_exit_count += serviced;
++    return serviced;
++}
++
+ void guest_time_maintenance(void)
+ {
+     guest_time_user_error_check();
+-- 
+2.43.0
+

@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[package]
+name = "spark-guest-http"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+description = "Spark S0 HTTP guest: builds an HTTP response for a request, logs via spark.log"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1
+strip = true
+
+[workspace]

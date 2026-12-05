@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-timers"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "The rules of env.TIMERS (docs/TIMERS_NODE.md): what a timer is, the API's checks and answers, the plans' ceilings, cron, at-least-once firing with retries. no_std + alloc: kept and fired by spark-serve on the VPS (with a file) and by the seL4 node's manager (with the guardian's journal)."
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

@@ -1,0 +1,85 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# cargo-fuzz (libFuzzer) targets for the manager and the surfaces untrusted input reaches (gap 8.1).
+#
+# Not part of the workspace and not built by `make m1-test`: it needs nightly and cargo-fuzz (both on
+# the dev machine under ~/.cargo/bin) and libfuzzer-sys from the local cargo registry. The fuzzing that runs on
+# stable is the seeded one in uno-ctl/tests/fuzz_parse.rs and vm-model/tests/fuzz_model.rs.
+#
+#   parse     uno-ctl request parser / response decoder on raw bytes (first run 30.10.2026)
+#   manager   the manager model driven by a byte stream (first run 30.10.2026)
+#   ring      uno-ring pure functions against reference models; net_frame_is_from also against the
+#             VMM's C filter v13/frame_filter.c (build.rs links it)            (8.1)
+#   ring_blk  the disk backend (uno_ring_blk::Server) on a fake window with a hostile VMM  (8.1)
+#   ring_net  the network backend (uno_ring_blk::net::NetServer), hostile VMM and tap      (8.1)
+#   ctl_rsp   uno-ctl structured: valid requests of every kind with patched fields, responses (8.1)
+#
+#   PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=~/.cache/uno-vmm-build/fuzz81/target \
+#     cargo fuzz build -O -a ring_blk          # -a: debug assertions and overflow checks on
+#   cargo fuzz run -O -a ring_blk CORPUS_DIR seeds/ring_blk -- -rss_limit_mb=2048
+#   ./replay.sh                                # every target over its seeds/ and regressions/
+#   cargo test --test sink_alias               # finding F-SINK of the 8.1 report (asserts the fix)
+[package]
+name = "uno-manager-fuzz"
+license = "GPL-3.0-or-later"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+uno-ctl = { path = "../uno-ctl", features = ["testkit"] }
+vm-model = { path = "../vm-model" }
+uno-ring = { path = "../ring" }
+uno-ring-blk = { path = "../ring-blk" }
+
+[build-dependencies]
+cc = "1"
+
+# Keep this crate out of the parent workspace.
+[workspace]
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manager"
+path = "fuzz_targets/manager.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ring"
+path = "fuzz_targets/ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ring_blk"
+path = "fuzz_targets/ring_blk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ring_net"
+path = "fuzz_targets/ring_net.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ctl_rsp"
+path = "fuzz_targets/ctl_rsp.rs"
+test = false
+doc = false
+bench = false

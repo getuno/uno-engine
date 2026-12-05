@@ -1,0 +1,53 @@
+From 29cd7c7d3dc33679f45ae7e4eed51cda6fb3eadd Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 05:40:00 +0000
+Subject: [PATCH] x86/EPT,NPT: flush cached guest translations when a frame is
+ unmapped
+
+unmapEPTPage() cleared the entry and returned without invept(). The guest
+kept the translation: it went on reading and writing the frame after
+seL4_X86_Page_Unmap, and after the frame capability was deleted or revoked
+(finaliseCap calls the same function), i.e. after the memory could have been
+retyped and handed to another protection domain or another VM. Every other
+EPT/NPT operation that removes or replaces an entry already ends with
+invept(); this one was missed.
+
+The code is shared by both backends:
+ - SVM (NPT): invept() requests TLB_CONTROL = flush all ASIDs at the next
+   VMRUN on every core. Without this call the VCPU kept its hardware ASID
+   and nothing was flushed: the same hole. QEMU TCG drops guest translations
+   at every VMRUN, so the emulator never showed it; tests/svm checks that the
+   VMRUN after the unmap carries TLB_CONTROL = 1.
+ - VMX (EPT): single-context INVEPT on the calling core. This is the change
+   that was kernel-patches/vtx/0003 (found by the G1 benchmark under nested
+   VT-x); it moves here because every kernel of uno-vmm (SVM, X1, G1)
+   applies kernel-patches/svm, and the SVM kernel applies only those.
+
+A remapping or a change of rights is an unmap followed by a map
+(Page_MapEPT refuses a mapped frame), so it is covered by this too.
+
+On a multi-core host the cores where VCPUs of the guest are running at that
+moment are a separate change.
+---
+ src/arch/x86/kernel/ept.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/arch/x86/kernel/ept.c b/src/arch/x86/kernel/ept.c
+index 1cabc46..d97c5f8 100644
+--- a/src/arch/x86/kernel/ept.c
++++ b/src/arch/x86/kernel/ept.c
+@@ -1245,6 +1245,11 @@ void unmapEPTPage(vm_page_size_t page_size, asid_t asid, vptr_t vptr, void *pptr
+          * all we can do is assert */
+         assert(!"Invalid page size for unmap");
+     }
++    /* uno-vmm: an entry was cleared (every other path above returns). The guest may still
++     * have the translation cached: without this it keeps reading and writing the frame after
++     * the unmap, and after the frame capability is deleted or revoked and the memory is
++     * given to someone else. Every other EPT map and unmap operation already does this. */
++    invept(find_ret.ept);
+ }
+ 
+ #endif /* CONFIG_VTX */
+-- 
+2.43.0
+

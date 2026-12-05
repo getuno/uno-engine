@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..6af2e24 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -706,7 +706,7 @@ pub fn snap_save_len(head: &[u8; S1_TOTAL_SIZE_OFF + 8], chunks: u32) -> Option<
+     let mut b = [0u8; 8];
+     b.copy_from_slice(&head[S1_TOTAL_SIZE_OFF..]);
+     let total = u64::from_le_bytes(b);
+-    (head[..8] == S1_MAGIC && total >= S1_HEADER && total <= u64::from(chunks.min(SNAP_CHUNKS_MAX)) * SNAP_CHUNK)
++    (head[..8] == S1_MAGIC && total <= u64::from(chunks.min(SNAP_CHUNKS_MAX)) * SNAP_CHUNK)
+         .then_some(total)
+ }
+ 

@@ -1,0 +1,101 @@
+[
+ {
+  "name": "seL4 boot finished",
+  "expect": "Booting all finished"
+ },
+ {
+  "name": "the files layer looks for the partition",
+  "expect": "FILES\\|looking for the UNO-FILES partition [0-9a-f-]{36} on the boot stick",
+  "timeout": 20
+ },
+ {
+  "name": "UFL1 ring: attached at start (magic, v1, state off: no stick yet)",
+  "expect": "USBT\\|files: ring attached magic 0x314c4655 v1 state 0x0 off 1 notifies 1",
+  "timeout": 5
+ },
+ {
+  "name": "xHCI reset, rings up, running (polled)",
+  "expect": "XHCI\\|running: ",
+  "timeout": 20
+ },
+ {
+  "name": "usb-storage taken by the msc class driver (BOT, SCSI transparent)",
+  "expect": "MSC\\|dev [0-9]+ 46f4:0001: Bulk-Only mass storage \\(SCSI transparent\\), config 1 iface 0 alt 0, ep in 0x8[0-9a-f] out 0x0[0-9a-f], speed 4",
+  "timeout": 20
+ },
+ {
+  "name": "INQUIRY over BOT: QEMU HARDDISK",
+  "expect": "MSC\\|dev [0-9]+: INQUIRY type 0 vendor \"QEMU\" product \"QEMU HARDDISK\"",
+  "timeout": 20
+ },
+ {
+  "name": "TEST UNIT READY + READ CAPACITY(10): 96 MiB of 512-byte sectors",
+  "expect": "MSC\\|dev [0-9]+: ready: 196608 sectors of 512 \\(96 MiB\\)",
+  "timeout": 20
+ },
+ {
+  "name": "the LBA guard armed on the partition and the FAT32 mounted",
+  "expect": "FILES\\|ready: UNO-FILES LBA [0-9]+\\.\\.[0-9]+, 6[34] MiB, cluster [0-9]+ sectors, free [0-9]+ KiB",
+  "timeout": 20
+ },
+ {
+  "name": "the guard refuses every write outside the partition (-3), none reached the disk",
+  "expect": "USBT\\|files: guard LBA [0-9]+\\.\\.[0-9]+ refused outside writes -3 -3 -3 -3 -3 \\(refused 5, allowed 0\\)",
+  "timeout": 20
+ },
+ {
+  "name": "stand.txt written (100000 bytes)",
+  "expect": "USBT\\|files: write 1 stand.txt 100000 bytes: 0 as \"stand.txt\"",
+  "timeout": 30
+ },
+ {
+  "name": "the same name again becomes stand-2.txt",
+  "expect": "USBT\\|files: write 2 stand.txt 4096 bytes: 0 as \"stand-2.txt\"",
+  "timeout": 20
+ },
+ {
+  "name": "report.html written",
+  "expect": "USBT\\|files: write 3 report.html [0-9]+ bytes: 0 as \"report.html\"",
+  "timeout": 20
+ },
+ {
+  "name": "bad name, bad extension, too big: refused with the codes 4, 4, 3",
+  "expect": "USBT\\|files: refusals name 4 ext 4 size 3; msc commands [0-9]+ reads [0-9]+ writes [0-9]+ flushes [0-9]+ sectors read [0-9]+ written [0-9]+ stalls 0 resets 0",
+  "timeout": 20
+ },
+ {
+  "name": "UFL1 ring: the stick's state published and the broker notified",
+  "expect": "USBT\\|files: ring published state 0x1 free [0-9]+ KiB off 0 \\(notifies so far [2-9][0-9]*\\)",
+  "timeout": 20
+ },
+ {
+  "name": "UFL1 ring: request 1 ring.txt (30000 bytes) answered OK with the name",
+  "expect": "USBT\\|files: ring request 1 ring.txt 30000 bytes -> answered 1 status 0 as \"ring.txt\" \\(served 1, notifies [0-9]+\\)",
+  "timeout": 20
+ },
+ {
+  "name": "UFL1 ring: a bad name is refused (4)",
+  "expect": "USBT\\|files: ring request 2 bad name -> answered 1 status 4",
+  "timeout": 10
+ },
+ {
+  "name": "UFL1 ring: an extension that disagrees with the type is refused (4)",
+  "expect": "USBT\\|files: ring request 3 type/extension mismatch -> answered 1 status 4",
+  "timeout": 10
+ },
+ {
+  "name": "UFL1 ring: a length over the ring's data is refused (3)",
+  "expect": "USBT\\|files: ring request 4 over the ring's data -> answered 1 status 3",
+  "timeout": 10
+ },
+ {
+  "name": "UFL1 ring: an unknown type is refused (4); five requests served",
+  "expect": "USBT\\|files: ring request 5 unknown type -> answered 1 status 4; ring served 5, state 0x1 free [0-9]+ KiB",
+  "timeout": 10
+ },
+ {
+  "name": "files checks done",
+  "expect": "USBT\\|files: checks done",
+  "timeout": 10
+ }
+]

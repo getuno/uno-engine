@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-arena"
+license = "GPL-3.0-or-later"
+description = "Arena allocator for seL4 cells: 2 MiB untyped chunks, bump allocation of objects and cap slots, reclaim by Revoke only"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

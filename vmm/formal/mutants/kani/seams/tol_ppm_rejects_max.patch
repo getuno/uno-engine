@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/tsccal.rs b/manager/sel4/mgr/src/tsccal.rs
+index 9850d49..41d4f4d 100644
+--- a/manager/sel4/mgr/src/tsccal.rs
++++ b/manager/sel4/mgr/src/tsccal.rs
+@@ -85,7 +85,7 @@ pub const fn tol_ppm(setting: Option<&str>) -> u64 {
+         let d = b[i];
+         assert!(d.is_ascii_digit(), "UNO_TSC_TOL_PPM: decimal ppm (e.g. 10000 for 1 %)");
+         v = v * 10 + (d - b'0') as u64;
+-        assert!(v <= TOL_PPM_MAX, "UNO_TSC_TOL_PPM: at most 100000 ppm (10 %)");
++        assert!(v < TOL_PPM_MAX, "UNO_TSC_TOL_PPM: at most 100000 ppm (10 %)");
+         i += 1;
+     }
+     v

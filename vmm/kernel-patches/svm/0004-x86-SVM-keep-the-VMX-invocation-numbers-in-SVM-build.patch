@@ -1,0 +1,207 @@
+From 45cbc5042e7a3968f5f96906bfb4cfda81e2bdc2 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 13:47:29 -0300
+Subject: [PATCH 4/5] x86/SVM: keep the VMX invocation numbers in SVM builds
+
+The SVM VCPU invocations (ReadVMCB, WriteVMCB, ReadFPU, WriteFPU) were
+inserted into the seL4_X86_VCPU interface, before the EPT interfaces, so
+in a KernelX86SVM build the invocation numbers of X86EPTPDPTMap/Unmap,
+X86EPTPDMap/Unmap and X86EPTPTMap/Unmap moved by four. Tools built
+against a VMX libsel4 (the Microkit 2.3.1 capDL initialiser maps guest
+RAM with exactly these invocations) then call the wrong method.
+
+Move the four methods into a second seL4_X86_VCPU interface element at
+the end of the x86 arch XML. Invocation labels are generated in document
+order, so every VMX-era label keeps its number and the SVM ones are
+appended; the generated stubs are unchanged (they are per method).
+Configurations without KernelX86SVM are not affected (the methods are
+conditional on CONFIG_X86_SVM).
+---
+ .../x86/interfaces/object-api-arch.xml        | 166 +++++++++---------
+ 1 file changed, 86 insertions(+), 80 deletions(-)
+
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index e75267d..78f9c82 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -1056,86 +1056,6 @@
+                 </description>
+             </error>
+         </method>
+-        <method id="X86VCPUReadVMCB" name="ReadVMCB" manual_name="Read VMCB">
+-            <condition><config var="CONFIG_X86_SVM"/></condition>
+-            <brief>
+-                Read a VMCB field (AMD SVM)
+-            </brief>
+-            <description>
+-                Reads a field of the VCPU's VMCB. The field is identified by its byte offset in
+-                the VMCB (see sel4/arch/svm.h); only offsets known to the kernel are accepted.
+-            </description>
+-            <param dir="in" name="field" type="seL4_Word" description='VMCB byte offset'/>
+-            <param dir="out" name="value" type="seL4_Word" description='Field value (zero-extended)'/>
+-            <error name="seL4_IllegalOperation">
+-                <description>The field is invalid or not readable.</description>
+-            </error>
+-        </method>
+-        <method id="X86VCPUWriteVMCB" name="WriteVMCB" manual_name="Write VMCB">
+-            <condition><config var="CONFIG_X86_SVM"/></condition>
+-            <brief>
+-                Write a VMCB field (AMD SVM)
+-            </brief>
+-            <description>
+-                Writes a field of the VCPU's VMCB. Kernel-owned fields cannot be written; for
+-                intercept and interrupt-control fields the kernel forces the bits it relies on.
+-                The value that will be used is returned.
+-            </description>
+-            <param dir="in" name="field" type="seL4_Word" description='VMCB byte offset'/>
+-            <param dir="in" name="value" type="seL4_Word" description='Value to write'/>
+-            <param dir="out" name="written" type="seL4_Word" description='Value after kernel validation'/>
+-            <error name="seL4_IllegalOperation">
+-                <description>The field is invalid or not writable.</description>
+-            </error>
+-        </method>
+-        <method id="X86VCPUReadFPU" name="ReadFPU" manual_name="Read guest FPU state">
+-            <condition><config var="CONFIG_X86_SVM"/></condition>
+-            <brief>
+-                Read SEL4_SVM_FPU_CHUNK_WORDS words of the guest FPU (FXSAVE/XSAVE) area
+-            </brief>
+-            <description>
+-                Returns words [index*8, index*8+8) of the guest's FPU state image, in the format the
+-                kernel uses (CONFIG_XSAVE_SIZE bytes). Words beyond the image read as 0.
+-            </description>
+-            <param dir="in" name="index" type="seL4_Word" description='Chunk index'/>
+-            <param dir="out" name="w0" type="seL4_Word" description='word 0'/>
+-            <param dir="out" name="w1" type="seL4_Word" description='word 1'/>
+-            <param dir="out" name="w2" type="seL4_Word" description='word 2'/>
+-            <param dir="out" name="w3" type="seL4_Word" description='word 3'/>
+-            <param dir="out" name="w4" type="seL4_Word" description='word 4'/>
+-            <param dir="out" name="w5" type="seL4_Word" description='word 5'/>
+-            <param dir="out" name="w6" type="seL4_Word" description='word 6'/>
+-            <param dir="out" name="w7" type="seL4_Word" description='word 7'/>
+-            <error name="seL4_RangeError">
+-                <description>The chunk lies outside the FPU state image.</description>
+-            </error>
+-        </method>
+-        <method id="X86VCPUWriteFPU" name="WriteFPU" manual_name="Write guest FPU state">
+-            <condition><config var="CONFIG_X86_SVM"/></condition>
+-            <brief>
+-                Write SEL4_SVM_FPU_CHUNK_WORDS words of the guest FPU (FXSAVE/XSAVE) area
+-            </brief>
+-            <description>
+-                Writes words [index*8, index*8+8) of the guest's FPU state image. Values the CPU
+-                would refuse to restore (reserved MXCSR bits, XSAVE header bits outside the
+-                kernel's feature set, non-zero reserved header bytes) are rejected.
+-            </description>
+-            <param dir="in" name="index" type="seL4_Word" description='Chunk index'/>
+-            <param dir="in" name="w0" type="seL4_Word" description='word 0'/>
+-            <param dir="in" name="w1" type="seL4_Word" description='word 1'/>
+-            <param dir="in" name="w2" type="seL4_Word" description='word 2'/>
+-            <param dir="in" name="w3" type="seL4_Word" description='word 3'/>
+-            <param dir="in" name="w4" type="seL4_Word" description='word 4'/>
+-            <param dir="in" name="w5" type="seL4_Word" description='word 5'/>
+-            <param dir="in" name="w6" type="seL4_Word" description='word 6'/>
+-            <param dir="in" name="w7" type="seL4_Word" description='word 7'/>
+-            <error name="seL4_RangeError">
+-                <description>The chunk lies outside the FPU state image.</description>
+-            </error>
+-            <error name="seL4_InvalidArgument">
+-                <description>The chunk contains state the CPU would refuse to restore.</description>
+-            </error>
+-        </method>
+     </interface>
+     <interface name="seL4_X86_EPTPDPT" manual_name="Extended Page Table Page-Directory Pointers Table"
+         cap_description="Capability to the EPT PDPT being operated on.">
+@@ -1340,4 +1260,90 @@
+             </error>
+         </method>
+     </interface>
++    <!-- uno-vmm: AMD SVM invocations of the VCPU object. They are kept after every other x86
++         invocation so that an SVM build (KernelX86SVM) has exactly the invocation numbers of the
++         VMX build for all VMX-era invocations (EPT maps in particular): tools built against a
++         VMX libsel4, such as the Microkit capDL initialiser, keep working. -->
++    <interface name="seL4_X86_VCPU" manual_name="VCPU (AMD SVM)" cap_description='VCPU object to operate on'>
++        <method id="X86VCPUReadVMCB" name="ReadVMCB" manual_name="Read VMCB">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Read a VMCB field (AMD SVM)
++            </brief>
++            <description>
++                Reads a field of the VCPU's VMCB. The field is identified by its byte offset in
++                the VMCB (see sel4/arch/svm.h); only offsets known to the kernel are accepted.
++            </description>
++            <param dir="in" name="field" type="seL4_Word" description='VMCB byte offset'/>
++            <param dir="out" name="value" type="seL4_Word" description='Field value (zero-extended)'/>
++            <error name="seL4_IllegalOperation">
++                <description>The field is invalid or not readable.</description>
++            </error>
++        </method>
++        <method id="X86VCPUWriteVMCB" name="WriteVMCB" manual_name="Write VMCB">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Write a VMCB field (AMD SVM)
++            </brief>
++            <description>
++                Writes a field of the VCPU's VMCB. Kernel-owned fields cannot be written; for
++                intercept and interrupt-control fields the kernel forces the bits it relies on.
++                The value that will be used is returned.
++            </description>
++            <param dir="in" name="field" type="seL4_Word" description='VMCB byte offset'/>
++            <param dir="in" name="value" type="seL4_Word" description='Value to write'/>
++            <param dir="out" name="written" type="seL4_Word" description='Value after kernel validation'/>
++            <error name="seL4_IllegalOperation">
++                <description>The field is invalid or not writable.</description>
++            </error>
++        </method>
++        <method id="X86VCPUReadFPU" name="ReadFPU" manual_name="Read guest FPU state">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Read SEL4_SVM_FPU_CHUNK_WORDS words of the guest FPU (FXSAVE/XSAVE) area
++            </brief>
++            <description>
++                Returns words [index*8, index*8+8) of the guest's FPU state image, in the format the
++                kernel uses (CONFIG_XSAVE_SIZE bytes). Words beyond the image read as 0.
++            </description>
++            <param dir="in" name="index" type="seL4_Word" description='Chunk index'/>
++            <param dir="out" name="w0" type="seL4_Word" description='word 0'/>
++            <param dir="out" name="w1" type="seL4_Word" description='word 1'/>
++            <param dir="out" name="w2" type="seL4_Word" description='word 2'/>
++            <param dir="out" name="w3" type="seL4_Word" description='word 3'/>
++            <param dir="out" name="w4" type="seL4_Word" description='word 4'/>
++            <param dir="out" name="w5" type="seL4_Word" description='word 5'/>
++            <param dir="out" name="w6" type="seL4_Word" description='word 6'/>
++            <param dir="out" name="w7" type="seL4_Word" description='word 7'/>
++            <error name="seL4_RangeError">
++                <description>The chunk lies outside the FPU state image.</description>
++            </error>
++        </method>
++        <method id="X86VCPUWriteFPU" name="WriteFPU" manual_name="Write guest FPU state">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Write SEL4_SVM_FPU_CHUNK_WORDS words of the guest FPU (FXSAVE/XSAVE) area
++            </brief>
++            <description>
++                Writes words [index*8, index*8+8) of the guest's FPU state image. Values the CPU
++                would refuse to restore (reserved MXCSR bits, XSAVE header bits outside the
++                kernel's feature set, non-zero reserved header bytes) are rejected.
++            </description>
++            <param dir="in" name="index" type="seL4_Word" description='Chunk index'/>
++            <param dir="in" name="w0" type="seL4_Word" description='word 0'/>
++            <param dir="in" name="w1" type="seL4_Word" description='word 1'/>
++            <param dir="in" name="w2" type="seL4_Word" description='word 2'/>
++            <param dir="in" name="w3" type="seL4_Word" description='word 3'/>
++            <param dir="in" name="w4" type="seL4_Word" description='word 4'/>
++            <param dir="in" name="w5" type="seL4_Word" description='word 5'/>
++            <param dir="in" name="w6" type="seL4_Word" description='word 6'/>
++            <param dir="in" name="w7" type="seL4_Word" description='word 7'/>
++            <error name="seL4_RangeError">
++                <description>The chunk lies outside the FPU state image.</description>
++            </error>
++            <error name="seL4_InvalidArgument">
++                <description>The chunk contains state the CPU would refuse to restore.</description>
++            </error>
++        </method>
++    </interface>
+ </api>
+-- 
+2.50.0
+

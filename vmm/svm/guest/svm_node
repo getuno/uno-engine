@@ -1,0 +1,141 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Gap 2.1, first piece (docs/SVM_NODE.md): the service VM as a basic node. Run by svm_init at its end when
+# /root/node is 1 (the stand's M1S_NODE=1: the image then carries the node bundle, scripts/svm/node-bundle.sh).
+#   (a) XFS with reflink: mkfs.xfs -m reflink=1 on a disk for VM images, a VM image cloned with cp --reflink=always
+#       (the used space does not grow by the image), a VM whose disk is the clone boots, writes it and powers off
+#       (unoctl disk, as R2 of gap 2.3), the base image is unchanged and still shares the rest with the clone;
+#   (c) sshd: its host keys made at boot (Buildroot's S50sshd, ssh-keygen -A), it listens on port 22, password
+#       logins are off, it answers ssh-keyscan with its host key;
+#   (b) a bridge and nft: a bridge up (ip link), an nft table with a counted drop of TCP port 22 (nft list ruleset):
+#       ssh-keyscan no longer gets through, the counter counts its packets; the table deleted, it does again.
+# The disk is a file on this VM's tmpfs behind a loop device: stand 64 gives the service VM no disk of its own
+# (no NVMe in passthrough, no virtio disk; docs/SVM_NODE.md §2). Each check prints UCTL|TEST svm-node …: PASS|FAIL,
+# then UCTL|RESULT svm-node: PASS|FAIL (…).
+say() { while IFS= read -r l; do echo "<2>$l" > /dev/kmsg; done; }
+info() { echo "UCTL|INFO: svm-node: $*" | say; }
+fails=0 n=0
+check() { # check NAME OK(0|1)
+  n=$((n + 1))
+  if [ "$2" = 0 ]; then r=PASS; else r=FAIL; fails=$((fails + 1)); fi
+  echo "UCTL|TEST svm-node $1: $r" | say
+}
+ms() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
+used_k() { df -k "$1" | awk 'NR == 2 { print $3 }'; }
+info "start at $(ms) ms of uptime; /tmp $(df -k /tmp | awk 'NR == 2 { print $4 }') kB free; $(uname -r)"
+
+# ---- (a) XFS with reflink
+img=/tmp/node-xfs.img mnt=/mnt/node-xfs
+ok=1
+grep -qw xfs /proc/filesystems && dd if=/dev/zero of="$img" bs=1M count=0 seek=512 2>/dev/null \
+  && mkfs.xfs -q -f -m reflink=1 "$img" > /tmp/node-mkfs.log 2>&1 \
+  && loop=$(losetup -f) && losetup "$loop" "$img" && mkdir -p "$mnt" && mount -t xfs "$loop" "$mnt" 2> /tmp/node-mount.log \
+  && ok=0
+[ $ok = 0 ] || { say < /tmp/node-mkfs.log; say < /tmp/node-mount.log 2>/dev/null; }
+info "xfs: $(grep " $mnt " /proc/mounts); $(df -k "$mnt" | awk 'NR == 2 { print $2 " kB, " $3 " kB used" }')"
+check "xfs: mkfs.xfs -m reflink=1 formats a 512 MiB disk for VM images and it mounts (loop on tmpfs)" $ok
+
+# a VM's base image (32 MiB, a line that is no disk task of the guest) and its clone
+ok=1
+if [ -d "$mnt" ] && grep -q " $mnt xfs " /proc/mounts; then
+  yes "uno-node base image of a VM disk" | head -c 33554432 > "$mnt/base.img" && sync
+  base_sha=$(sha256sum < "$mnt/base.img" | cut -d' ' -f1)
+  u0=$(used_k "$mnt")
+  t0=$(ms)
+  /usr/local/bin/cp --reflink=always "$mnt/base.img" "$mnt/vm800.img" > /tmp/node-cp.log 2>&1
+  rc=$?
+  say < /tmp/node-cp.log
+  sync
+  t1=$(ms)
+  u1=$(used_k "$mnt")
+  cmp -s "$mnt/base.img" "$mnt/vm800.img"; same=$?
+  info "reflink: cp --reflink=always of 32768 kB in $((t1 - t0)) ms; used $u0 -> $u1 kB (+$((u1 - u0)) kB); same bytes $same"
+  [ "$rc" = 0 ] && [ $same = 0 ] && [ $((u1 - u0)) -lt 1024 ] && ok=0
+fi
+check "xfs: cp --reflink=always clones a 32 MiB VM image without its space (used grows < 1 MiB)" $ok
+
+# a VM whose disk is the clone: it boots, writes 8 MiB of its pattern and powers off (window 7, as svm_init's disk)
+ok=1
+if [ -f "$mnt/vm800.img" ]; then
+  /root/unoctl disk 800 7 /root/uno-ring-blk "$mnt/vm800.img" > /tmp/node-disk.log 2>&1
+  rc=$?
+  say < /tmp/node-disk.log
+  [ $rc = 0 ] && grep 'UCTL|TEST a VM.s disk is a file in the service VM' /tmp/node-disk.log | grep -q ': PASS' && ok=0
+fi
+check "xfs: a VM whose disk is the reflink clone boots, writes it and powers off (unoctl disk on the clone)" $ok
+
+ok=1
+if [ -f "$mnt/vm800.img" ]; then
+  sync
+  u2=$(used_k "$mnt")
+  b2=$(sha256sum < "$mnt/base.img" | cut -d' ' -f1)
+  tb=$(dd if="$mnt/base.img" bs=65536 skip=128 2>/dev/null | sha256sum | cut -d' ' -f1)
+  tc=$(dd if="$mnt/vm800.img" bs=65536 skip=128 2>/dev/null | sha256sum | cut -d' ' -f1)
+  cmp -s "$mnt/base.img" "$mnt/vm800.img"; differ=$?
+  info "after the VM: used $u1 -> $u2 kB (+$((u2 - u1)) kB for its 8 MiB); base sha256 ${b2%"${b2#????????????????}"} (was ${base_sha%"${base_sha#????????????????}"}); clone differs $differ; 8..32 MiB equal $([ "$tb" = "$tc" ] && echo 1 || echo 0)"
+  [ "$b2" = "$base_sha" ] && [ $differ = 1 ] && [ "$tb" = "$tc" ] && [ $((u2 - u1)) -ge 8000 ] && [ $((u2 - u1)) -lt 24576 ] && ok=0
+fi
+check "xfs: the VM's writes went to its clone only (copy on write): the base image is unchanged, the rest still equal" $ok
+umount "$mnt" 2>/dev/null; [ -n "${loop:-}" ] && losetup -d "$loop" 2>/dev/null; rm -f "$img"
+
+# ---- (c) sshd (before nft: the drop below is of its port)
+k=/etc/ssh/ssh_host_ed25519_key
+boot=0; pidof sshd > /dev/null && boot=1
+ok=1
+[ -s "$k" ] && [ -s "$k.pub" ] && ssh-keygen -l -f "$k.pub" > /tmp/node-fp 2>&1 && ok=0
+info "sshd: running since boot $boot; host key $(cat /tmp/node-fp)"
+check "sshd: host keys made at boot (ssh-keygen -A), ssh-keygen reads the ed25519 one" $ok
+# keys only: password and keyboard-interactive logins off (sshd keeps the first value it reads: none is set above)
+printf '\n# uno-node (docs/SVM_NODE.md): keys only\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' >> /etc/ssh/sshd_config
+/etc/init.d/S50sshd restart 2>&1 | say
+sleep 1
+listen() { awk 'NR > 1 && $4 == "0A" && $2 ~ /:0016$/ { f = 1 } END { exit !f }' /proc/net/tcp /proc/net/tcp6; }
+ok=1
+pidof sshd > /dev/null && listen && sshd -T 2>/dev/null | grep -qx 'passwordauthentication no' \
+  && sshd -T 2>/dev/null | grep -qx 'kbdinteractiveauthentication no' && ok=0
+info "sshd: pid $(pidof sshd); $(sshd -T 2>/dev/null | grep -E '^(port|passwordauthentication|permitrootlogin|pubkeyauthentication) ' | tr '\n' ' ')"
+check "sshd: listens on port 22 (/proc/net/tcp), password and keyboard-interactive logins off (sshd -T)" $ok
+keyscan() { ssh-keyscan -T 3 -t ed25519 127.0.0.1 2>/dev/null | awk '$2 == "ssh-ed25519" { print $3 }'; }
+want=$(awk '{ print $2 }' "$k.pub" 2>/dev/null)
+got=$(keyscan)
+ok=1; [ -n "$want" ] && [ "$got" = "$want" ] && ok=0
+check "sshd: answers ssh-keyscan on 127.0.0.1:22 with its ed25519 host key" $ok
+
+# ---- (b) a bridge and nft
+ok=1
+ip link add name unonode0 type bridge 2>&1 | say
+ip link set unonode0 up 2>&1 | say
+ip link show unonode0 > /tmp/node-br 2>&1 && [ -d /sys/class/net/unonode0/bridge ] && grep -q 'unonode0:' /tmp/node-br && ok=0
+info "bridge: $(head -1 /tmp/node-br)"
+check "bridge: ip link add type bridge makes unonode0, it is up and seen by ip link" $ok
+cat > /tmp/node.nft << 'EOF'
+table inet uno_node {
+  chain input {
+    type filter hook input priority filter; policy accept;
+    tcp dport 22 counter drop
+  }
+}
+EOF
+ok=1
+nft -f /tmp/node.nft 2>&1 | say
+nft list ruleset > /tmp/node-rules 2>&1
+grep -q 'table inet uno_node' /tmp/node-rules && grep -Eq 'tcp dport 22 counter packets [0-9]+ bytes [0-9]+ drop' /tmp/node-rules && ok=0
+say < /tmp/node-rules
+check "nft: a table with a counted drop of TCP port 22 applies (nft list ruleset shows it)" $ok
+ok=1
+blocked=$(keyscan)
+nft list ruleset > /tmp/node-rules 2>&1
+pk=$(sed -n 's/.*tcp dport 22 counter packets \([0-9]*\) bytes.*/\1/p' /tmp/node-rules)
+info "nft: ssh-keyscan with the drop: '${blocked:+got a key}${blocked:-nothing}', the counter: ${pk:-?} packets"
+[ -z "$blocked" ] && [ "${pk:-0}" -ge 1 ] && ok=0
+check "nft: the rule drops TCP to port 22 (ssh-keyscan gets nothing) and its counter counts the packets" $ok
+ok=1
+nft delete table inet uno_node 2>&1 | say
+again=$(keyscan)
+[ "$again" = "$want" ] && ! nft list ruleset 2>/dev/null | grep -q uno_node && ok=0
+check "nft: the table deleted, sshd answers again" $ok
+ip link del unonode0 2>/dev/null
+
+if [ $fails = 0 ]; then r=PASS; else r=FAIL; fi
+echo "UCTL|RESULT svm-node: $r ($((n - fails)) of $n checks: xfs reflink, sshd, bridge, nft; $(ms) ms of uptime)" | say

@@ -1,0 +1,12 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..9d78fc0 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -234,6 +234,7 @@ pub fn header_check(raw: &[u8; HDR_SIZE], kind: u32, window: u32) -> Option<(u64
+         b.copy_from_slice(&raw[o..o + 8]);
+         u64::from_le_bytes(b)
+     };
++    let _ = raw[usize::from(raw[0])];
+     if raw[0..8] != MAGIC || u32_at(8) != VERSION || u32_at(12) != kind || u32_at(20) != window {
+         return None;
+     }

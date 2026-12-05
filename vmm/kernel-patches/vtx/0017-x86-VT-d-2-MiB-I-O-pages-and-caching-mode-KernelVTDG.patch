@@ -1,0 +1,291 @@
+From d67b0ece8f4e06cb223742b1fd130d3200c3562c Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Sat, 10 Oct 2026 09:31:13 +0200
+Subject: [PATCH] x86/VT-d: 2 MiB I/O pages and caching mode
+ (KernelVTDGuestDMA)
+
+A guest that is given a PCI device gets an IOMMU domain over its RAM:
+the device reaches guest memory only, at I/O address = guest physical
+address. The manager maps guest RAM into the EPT in 2 MiB frames; the
+VT-d backend maps 4 KiB frames only, which would need 512 times the
+capabilities and build the EPT and the domain differently. With
+KernelVTDGuestDMA (default off, needs KernelIOMMU):
+
+- a 2 MiB frame maps with seL4_X86_Page_MapIO as one entry with the
+  page size bit in the I/O page table one level above the last, when
+  every VT-d unit supports second-level 2 MiB pages (CAP.SLLPS bit 0;
+  otherwise it is refused). The I/O address must be 2 MiB aligned.
+  A table of small pages in the way is seL4_FailedLookup; an I/O page
+  table or a 4 KiB frame where a 2 MiB frame is mapped is
+  seL4_DeleteFirst. Lookups stop at a 2 MiB entry: without that a
+  later map would read the frame as an I/O page table and write into
+  it. Unmapping a 2 MiB frame clears its entry;
+- an I/O page table is not installed in a last-level slot: the stock
+  code would install it as a 4 KiB page the device can read and write
+  (seL4_DeleteFirst instead);
+- caching mode 1 (CAP.CM, set only by emulated IOMMUs such as QEMU's
+  intel-iommu with caching-mode=on) is accepted instead of failing the
+  boot: the unit may then cache not-present entries, so making a
+  context entry, an I/O page table or a frame present is followed by a
+  context cache and IOTLB invalidation.
+
+Other configurations are not changed: the original functions get one
+macro each on an empty line or at the end of a line, which is empty
+without the option; the new code is appended to intel-vtd.c.
+---
+ include/arch/x86/arch/object/iospace.h     | 32 +++++++++++
+ include/plat/pc99/plat/machine/intel-vtd.h | 11 ++++
+ src/arch/x86/config.cmake                  |  8 +++
+ src/arch/x86/object/iospace.c              | 18 +++---
+ src/plat/pc99/machine/intel-vtd.c          | 64 +++++++++++++++++++++-
+ 5 files changed, 122 insertions(+), 11 deletions(-)
+
+diff --git a/include/arch/x86/arch/object/iospace.h b/include/arch/x86/arch/object/iospace.h
+index d22837f..11a5d8c 100644
+--- a/include/arch/x86/arch/object/iospace.h
++++ b/include/arch/x86/arch/object/iospace.h
+@@ -54,3 +54,35 @@ exception_t vtd_ir_decode_get_event(cap_t cap);
+ #else
+ #define VTD_IR_DECODE_IOSPACE(invLabel, cap)
+ #endif
++
++/* uno-vmm: VT-d domains for guest memory (KernelVTDGuestDMA). The original functions of iospace.c
++ * get one macro each, on an empty line or at the end of a line, which is empty without the option
++ * (no line moves); the code is in intel-vtd.c after the original code.
++ *
++ * - a 2 MiB frame (X86_LargePage) maps with seL4_X86_Page_MapIO as one entry (PS) in the I/O page
++ *   table one level above the last, when every VT-d unit can (CAP.SLLPS bit 0); the I/O address
++ *   must be 2 MiB aligned. A table of small pages in the way is seL4_FailedLookup, a page table
++ *   or a 4 KiB frame where a 2 MiB frame is mapped is seL4_DeleteFirst; lookups stop at a 2 MiB
++ *   entry instead of reading the frame as a table;
++ * - an I/O page table is never installed in a last-level slot (as a page the device could write;
++ *   seL4_DeleteFirst);
++ * - caching mode (CAP.CM = 1, emulated IOMMUs) is accepted: every entry made present (context
++ *   entry, page table, frame) is followed by the invalidations the hardware then needs. */
++#ifdef CONFIG_VTD_GUEST_DMA
++#define VTD_GD_PTE_PS BIT(7)
++bool_t vtd_gd_large_page_ok(cap_t cap, word_t io_address);
++void vtd_gd_mapped(bool_t context);
++#define VTD_GD_STOP_AT_PAGE(slot) || ((slot)->words[0] & VTD_GD_PTE_PS)
++#define VTD_GD_MAPPED(context) vtd_gd_mapped(context);
++#define VTD_GD_IOPT_IN_LAST_LEVEL(level) || (word_t)(level) >= x86KSnumIOPTLevels
++#define VTD_GD_LARGE_PAGE_OK(cap, io_address) && !vtd_gd_large_page_ok(cap, io_address)
++#define VTD_GD_PAGE_LEVEL(cap) (cap_frame_cap_get_capFSize(cap) == X86_LargePage ? 1 : 0)
++#define VTD_GD_SET_PAGE(iopte, cap) if (cap_frame_cap_get_capFSize(cap) == X86_LargePage) { (iopte).words[0] |= VTD_GD_PTE_PS; }
++#else
++#define VTD_GD_STOP_AT_PAGE(slot)
++#define VTD_GD_MAPPED(context)
++#define VTD_GD_IOPT_IN_LAST_LEVEL(level)
++#define VTD_GD_LARGE_PAGE_OK(cap, io_address)
++#define VTD_GD_PAGE_LEVEL(cap) 0
++#define VTD_GD_SET_PAGE(iopte, cap)
++#endif
+diff --git a/include/plat/pc99/plat/machine/intel-vtd.h b/include/plat/pc99/plat/machine/intel-vtd.h
+index 3d7293c..c3ddc64 100644
+--- a/include/plat/pc99/plat/machine/intel-vtd.h
++++ b/include/plat/pc99/plat/machine/intel-vtd.h
+@@ -56,3 +56,14 @@ void vtd_ir_masked(word_t irq);
+ #define VTD_IR_N_PAGING(size)
+ #define VTD_IR_ENABLE(cpu_id) true
+ #endif
++
++#ifdef CONFIG_VTD_GUEST_DMA
++/* uno-vmm: VT-d domains for guest memory (KernelVTDGuestDMA, see arch/object/iospace.h): vtd_init
++ * records what each unit can (2 MiB pages, caching mode) and accepts caching mode 1. */
++void vtd_gd_unit_caps(uint32_t i);
++#define VTD_GD_UNIT_CAPS(i) vtd_gd_unit_caps(i);
++#define VTD_GD_CM_REFUSED && false
++#else
++#define VTD_GD_UNIT_CAPS(i)
++#define VTD_GD_CM_REFUSED
++#endif
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index 28b9e2e..5ff52b1 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -105,6 +105,14 @@ config_option(KernelIOMMU IOMMU "IOMMU support for VT-d enabled chipset" DEFAULT
+ config_option(KernelVTDIntRemap VTD_INTREMAP "VT-d interrupt remapping" DEFAULT OFF
+               DEPENDS "KernelSel4ArchX86_64;KernelIOMMU;NOT KernelVerificationBuild")
+ 
++# uno-vmm: VT-d domains for guest memory. A 2 MiB frame maps into an IOSpace as one entry (as it
++# maps into an EPT), so the device of a guest can be given the guest's RAM frame for frame; I/O
++# page tables are never installed as last-level pages; caching mode 1 (emulated IOMMUs) is
++# accepted, with an invalidation after every entry made present. Off: the kernel is byte for byte
++# the one without it.
++config_option(KernelVTDGuestDMA VTD_GUEST_DMA "VT-d: 2 MiB I/O pages, caching mode" DEFAULT OFF
++              DEPENDS "KernelSel4ArchX86_64;KernelIOMMU;NOT KernelVerificationBuild")
++
+ # uno-vmm: snapshots of a VMX guest. The VCPU owner may read every piece of guest state the
+ # kernel keeps outside the VMCS - the GPRs of a VCPU stopped by a notification (ReadGPRs), the FPU
+ # image (ReadFPU/WriteFPU), CR2 (ReadCR2/WriteCR2), IA32_KERNEL_GS_BASE (Read/WriteMSR) - and set
+diff --git a/src/arch/x86/object/iospace.c b/src/arch/x86/object/iospace.c
+index db2d9c4..4b0aa52 100644
+--- a/src/arch/x86/object/iospace.c
++++ b/src/arch/x86/object/iospace.c
+@@ -93,7 +93,7 @@ static lookupIOPTSlot_ret_t lookupIOPTSlot_resolve_levels(vtd_pte_t *iopt, word_
+                  MASK(VTD_PT_INDEX_BITS);
+     iopt_slot = iopt + iopt_index;
+ 
+-    if (!vtd_pte_ptr_get_write(iopt_slot) || levels_remaining == 0) {
++    if (!vtd_pte_ptr_get_write(iopt_slot) || levels_remaining == 0 VTD_GD_STOP_AT_PAGE(iopt_slot)) {
+         ret.ioptSlot = iopt_slot;
+         ret.level = levels_remaining;
+         ret.status = EXCEPTION_NONE;
+@@ -155,7 +155,7 @@ static exception_t performX86IOPTInvocationMapContextRoot(cap_t cap, cte_t *ctSl
+     *vtd_context_slot = vtd_cte;
+     flushCacheRange(vtd_context_slot, VTD_CTE_SIZE_BITS);
+     ctSlot->cap = cap;
+-
++    VTD_GD_MAPPED(true)
+     return EXCEPTION_NONE;
+ }
+ 
+@@ -164,7 +164,7 @@ static exception_t performX86IOPTInvocationMapPT(cap_t cap, cte_t *ctSlot, vtd_p
+     *ioptSlot = iopte;
+     flushCacheRange(ioptSlot, VTD_PTE_SIZE_BITS);
+     ctSlot->cap = cap;
+-
++    VTD_GD_MAPPED(false)
+     return EXCEPTION_NONE;
+ }
+ 
+@@ -263,7 +263,7 @@ exception_t decodeX86IOPTInvocation(
+         }
+ 
+         lu_ret.level = x86KSnumIOPTLevels - lu_ret.level;
+-        if (vtd_pte_ptr_get_addr(lu_ret.ioptSlot) != 0) {
++        if (vtd_pte_ptr_get_addr(lu_ret.ioptSlot) != 0 VTD_GD_IOPT_IN_LAST_LEVEL(lu_ret.level)) {
+             current_syscall_error.type = seL4_DeleteFirst;
+ 
+             return EXCEPTION_SYSCALL_ERROR;
+@@ -290,7 +290,7 @@ static exception_t performX86IOInvocationMap(cap_t cap, cte_t *ctSlot, vtd_pte_t
+     ctSlot->cap = cap;
+     *ioptSlot = iopte;
+     flushCacheRange(ioptSlot, VTD_PTE_SIZE_BITS);
+-
++    VTD_GD_MAPPED(false)
+     return EXCEPTION_NONE;
+ }
+ 
+@@ -319,7 +319,7 @@ exception_t decodeX86IOMapInvocation(
+         return EXCEPTION_SYSCALL_ERROR;
+     }
+ 
+-    if (cap_frame_cap_get_capFSize(cap) != X86_SmallPage) {
++    if (cap_frame_cap_get_capFSize(cap) != X86_SmallPage VTD_GD_LARGE_PAGE_OK(cap, getSyscallArg(1, buffer))) {
+         userError("X86PageMapIO: Invalid page size.");
+         current_syscall_error.type = seL4_InvalidCapability;
+         current_syscall_error.invalidCapNumber = 0;
+@@ -364,7 +364,7 @@ exception_t decodeX86IOMapInvocation(
+ 
+     vtd_pte = (vtd_pte_t *)paddr_to_pptr(vtd_cte_ptr_get_asr(vtd_context_slot));
+     lu_ret  = lookupIOPTSlot(vtd_pte, io_address);
+-    if (lu_ret.status != EXCEPTION_NONE || lu_ret.level != 0) {
++    if (lu_ret.status != EXCEPTION_NONE || lu_ret.level != VTD_GD_PAGE_LEVEL(cap)) {
+         current_syscall_error.type = seL4_FailedLookup;
+         current_syscall_error.failedLookupWasSource = false;
+         return EXCEPTION_SYSCALL_ERROR;
+@@ -381,7 +381,7 @@ exception_t decodeX86IOMapInvocation(
+     bool_t write = seL4_CapRights_get_capAllowWrite(dma_cap_rights_mask) && (frame_cap_rights == VMReadWrite);
+     bool_t read = seL4_CapRights_get_capAllowRead(dma_cap_rights_mask) && (frame_cap_rights != VMKernelOnly);
+     if (write || read) {
+-        iopte = vtd_pte_new(paddr, !!write, !!read);
++        iopte = vtd_pte_new(paddr, !!write, !!read); VTD_GD_SET_PAGE(iopte, cap)
+     } else {
+         current_syscall_error.type = seL4_InvalidArgument;
+         current_syscall_error.invalidArgumentNumber = 0;
+@@ -475,7 +475,7 @@ void unmapIOPage(cap_t cap)
+     vtd_pte = (vtd_pte_t *)paddr_to_pptr(vtd_cte_ptr_get_asr(vtd_context_slot));
+ 
+     lu_ret  = lookupIOPTSlot(vtd_pte, io_address);
+-    if (lu_ret.status != EXCEPTION_NONE || lu_ret.level != 0) {
++    if (lu_ret.status != EXCEPTION_NONE || lu_ret.level != VTD_GD_PAGE_LEVEL(cap)) {
+         return;
+     }
+ 
+diff --git a/src/plat/pc99/machine/intel-vtd.c b/src/plat/pc99/machine/intel-vtd.c
+index 93074bd..08b0b76 100644
+--- a/src/plat/pc99/machine/intel-vtd.c
++++ b/src/plat/pc99/machine/intel-vtd.c
+@@ -525,12 +525,12 @@ BOOT_CODE bool_t vtd_init(cpu_id_t  cpu_id, acpi_rmrr_list_t *rmrr_list)
+     }
+ 
+     for (drhu_id_t i = 0; i < x86KSnumDrhu; i++) {
+-        /* Do not support caching mode.
++        VTD_GD_UNIT_CAPS(i) /* Do not support caching mode.
+         * Caching Mode can only be set when hardware is being emulated.
+         * By default QEMU doesn't set Caching Mode so we disallow it altogether.
+         */
+         uint64_t caching_mode = (vtd_read64(i, CAP_REG) >> CM) & CM_MASK;
+-        if (caching_mode == 1) {
++        if (caching_mode == 1 VTD_GD_CM_REFUSED) {
+             printf("IOMMU 0x%x: A Caching Mode of 1 is unsupported\n", i);
+             return false;
+         }
+@@ -949,3 +949,63 @@ exception_t vtd_ir_decode_get_event(cap_t cap)
+     return EXCEPTION_NONE;
+ }
+ #endif /* CONFIG_VTD_INTREMAP */
++
++#ifdef CONFIG_VTD_GUEST_DMA
++/* uno-vmm: VT-d domains for guest memory (KernelVTDGuestDMA), see arch/object/iospace.h. Kept
++ * after the original code so that no line of it moves. */
++#include <api/syscall.h>
++#include <api/types.h>
++#include <arch/object/iospace.h>
++
++#define VTD_CAP_SLLPS_2M 34 /* CAP_REG: second-level 2 MiB pages */
++
++static bool_t vtdGdLargePages;  /* every unit maps 2 MiB pages */
++static bool_t vtdGdCachingMode; /* some unit caches not-present entries (CAP.CM = 1) */
++
++BOOT_CODE void vtd_gd_unit_caps(uint32_t i)
++{
++    uint64_t cap = vtd_read64(i, CAP_REG);
++
++    if (i == 0) {
++        vtdGdLargePages = true;
++        vtdGdCachingMode = false;
++    }
++    if (!((cap >> VTD_CAP_SLLPS_2M) & 1)) {
++        vtdGdLargePages = false;
++    }
++    if ((cap >> CM) & CM_MASK) {
++        vtdGdCachingMode = true;
++    }
++    if (i == x86KSnumDrhu - 1) {
++        printf("IOMMU: 2 MiB I/O pages %s, caching mode %d\n", vtdGdLargePages ? "on" : "off (not every unit)",
++               (int)vtdGdCachingMode);
++    }
++}
++
++bool_t vtd_gd_large_page_ok(cap_t cap, word_t io_address)
++{
++    if (cap_frame_cap_get_capFSize(cap) != X86_LargePage) {
++        return false;
++    }
++    if (!vtdGdLargePages) {
++        userError("X86PageMapIO: a VT-d unit cannot map 2 MiB pages.");
++        return false;
++    }
++    if (io_address & MASK(seL4_LargePageBits)) {
++        userError("X86PageMapIO: a 2 MiB frame needs a 2 MiB aligned I/O address.");
++        return false;
++    }
++    return true;
++}
++
++void vtd_gd_mapped(bool_t context)
++{
++    if (!vtdGdCachingMode) {
++        return;
++    }
++    if (context) {
++        invalidate_context_cache();
++    }
++    invalidate_iotlb();
++}
++#endif /* CONFIG_VTD_GUEST_DMA */
+-- 
+2.43.0
+

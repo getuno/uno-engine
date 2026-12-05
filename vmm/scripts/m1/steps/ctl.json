@@ -1,0 +1,11 @@
+[
+ {"name": "manager serves uno-ctl", "expect": "MGR\\|INFO: serving uno-ctl on channel", "timeout": 60},
+ {"name": "controller connected", "expect": "CTL\\|TEST HELLO, STATS and LIST of an empty node: PASS", "timeout": 60},
+ {"name": "lifecycle over uno-ctl", "expect": "CTL\\|TEST CREATE, RESUME, STATS, LIST, PAUSE, DESTROY of a cell over uno-ctl: PASS", "timeout": 60},
+ {"name": "crash reported as event", "expect": "CTL\\|TEST a crashed cell is stopped and reported as an event; its neighbour runs on: PASS", "timeout": 60},
+ {"name": "churn over uno-ctl", "expect": "CTL\\|TEST create/destroy cycles over uno-ctl leave the pool as it was: PASS", "timeout": 300},
+ {"name": "garbage", "expect": "CTL\\|TEST garbage does not stop the manager and leaks nothing: PASS", "timeout": 900},
+ {"name": "flood", "expect": "CTL\\|TEST a flooding channel is refused, then muted, and works again afterwards: PASS", "timeout": 300},
+ {"name": "VM over uno-ctl", "expect": "CTL\\|TEST a VM created over uno-ctl boots Linux, reports the guest's shutdown as an event, is destroyed: PASS", "timeout": 900},
+ {"name": "uno-ctl result", "expect": "CTL\\|RESULT uno-ctl: PASS"}
+]

@@ -1,0 +1,170 @@
+From 6a7af18dc829a6e0bd177a8bdabee4f69a0f7c61 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 05:46:20 +0000
+Subject: [PATCH] x86/SVM: guest deadlines on VMEnter instead of the timer
+ driver
+
+With a seL4 kernel built with KernelX86SVMDeadline (uno-vmm
+kernel-patches/svm/0012) and -DLIBVMM_SVM_DEADLINE, the soonest guest
+timeout (local APIC timer, HPET comparators, VMM timers) is passed with
+every VMEnter as an absolute TSC deadline: the intercept word carries
+SEL4_SVM_VMENTER_DEADLINE (the kernel echoes it back), the deadline is
+the message register SEL4_VMENTER_CALL_SVM_DEADLINE_MR, rewritten
+whenever the soonest timeout changes. When it has passed, VMEnter ends
+with SEL4_SVM_EXIT_DEADLINE and guest_time_maintenance() runs the due
+timeouts and passes the next deadline.
+
+The sDDF timer driver is armed only while the VCPU is halted (HLT): then
+no VMEnter carries the deadline. A cancelled timeout re-computes the
+deadline. Statistics: deadline exits, mean lateness, driver arms.
+Without the kernel option or the define nothing changes.
+---
+ include/libvmm/arch/x86_64/svm.h |  9 +++++++++
+ src/arch/x86_64/guest_time.c     | 26 ++++++++++++++++++++++++++
+ src/arch/x86_64/svm_fault.c      | 26 ++++++++++++++++++++++++++
+ 3 files changed, 61 insertions(+)
+
+diff --git a/include/libvmm/arch/x86_64/svm.h b/include/libvmm/arch/x86_64/svm.h
+index 20cec2f..f05ccfd 100644
+--- a/include/libvmm/arch/x86_64/svm.h
++++ b/include/libvmm/arch/x86_64/svm.h
+@@ -34,7 +34,16 @@
+ /* Instruction intercepts the VMM always asks for (MISC1). The kernel adds its mandatory ones
+  * (INTR, NMI, INIT, SHUTDOWN, IOIO/MSR maps, ...). VINTR is added while an interrupt window is
+  * open. */
++#if defined(CONFIG_X86_SVM_DEADLINE) && defined(LIBVMM_SVM_DEADLINE)
++/* uno-vmm: guest deadlines ride on VMEnter (kernel KernelX86SVMDeadline, uno-vmm
++ * kernel-patches/svm/0012; the VMM opts in with -DLIBVMM_SVM_DEADLINE). The flag is part of every
++ * intercept word passed to VMEnter, and the kernel echoes it back; the deadline itself is the
++ * message register SEL4_VMENTER_CALL_SVM_DEADLINE_MR, kept up to date by guest_time.c. */
++#define SVM_DEADLINE 1
++#define SVM_VMM_INTERCEPTS (SEL4_SVM_INTERCEPT_CPUID | SEL4_SVM_INTERCEPT_HLT | SEL4_SVM_VMENTER_DEADLINE)
++#else
+ #define SVM_VMM_INTERCEPTS (SEL4_SVM_INTERCEPT_CPUID | SEL4_SVM_INTERCEPT_HLT)
++#endif
+ /* CR8 reads and writes trap so that the TPR of the virtual local APIC is the only one. */
+ #define SVM_VMM_CR_INTERCEPTS ((1u << 8) | (1u << (16 + 8)))
+ 
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index c18f840..f28d082 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -11,6 +11,10 @@
+ #include <sddf/timer/client.h>
+ #if defined(CONFIG_X86_SVM)
+ #include <sddf/util/si_units.h>
++#if defined(LIBVMM_SVM_DEADLINE)
++#include <libvmm/arch/x86_64/svm.h>
++#include <sel4/arch/vmenter.h>
++#endif
+ #endif
+ #include <libvmm/guest.h>
+ #include <libvmm/util/util.h>
+@@ -162,10 +166,28 @@ static void guest_time_service_timeouts(void)
+  * (guest_time_maintenance() after every VM exit), so this only delays an idle guest a bit. */
+ #define SVM_MIN_TIMEOUT_NS 20000
+ 
++#if defined(SVM_DEADLINE)
++/* The deadline passed with the next VMEnter (0: none), and how often the driver was asked anyway */
++uint64_t svm_deadline_tsc;
++uint64_t svm_driver_arms;
++#endif
++
+ /* Make sure the timer driver will notify us no later than the soonest guest deadline. */
+ static void svm_arm_soonest(void)
+ {
+     int idx = guest_time_get_soonest_absolute_expiry_tsc();
++#if defined(SVM_DEADLINE)
++    /* uno-vmm: the next VMEnter carries the soonest deadline (TSC_OFFSET is 0: guest TSC = host
++     * TSC, which the kernel's deadline is in); the kernel ends the VMEnter with
++     * SEL4_SVM_EXIT_DEADLINE when it has passed and svm_fault.c calls guest_time_maintenance().
++     * Only a halted VCPU (no VMEnter until something wakes it) needs the timer driver. */
++    svm_deadline_tsc = idx == -1 ? 0 : guest_timekeeping.timeouts[idx].absolute_expiry_tsc;
++    seL4_SetMR(SEL4_VMENTER_CALL_SVM_DEADLINE_MR, svm_deadline_tsc);
++    if (!svm_vcpu_is_halted()) {
++        return;
++    }
++    svm_driver_arms++;
++#endif
+     if (idx == -1) {
+         /* Nothing to wait for; a pending driver timeout just produces a spurious notification. */
+         return;
+@@ -242,6 +264,10 @@ bool guest_time_cancel_timeout(guest_timeout_handle_t handle)
+         return false;
+     }
+     guest_timekeeping.timeouts[handle].valid = false;
++#if defined(SVM_DEADLINE)
++    /* a cancelled timeout must not stay the deadline of the next VMEnter (one useless exit) */
++    svm_arm_soonest();
++#endif
+     return true;
+ }
+ 
+diff --git a/src/arch/x86_64/svm_fault.c b/src/arch/x86_64/svm_fault.c
+index bd195e2..63afab0 100644
+--- a/src/arch/x86_64/svm_fault.c
++++ b/src/arch/x86_64/svm_fault.c
+@@ -64,6 +64,11 @@
+ #define SVM_STAT_SLOTS 0x100
+ static uint64_t svm_exit_count[SVM_STAT_SLOTS + 3];
+ static uint64_t svm_exit_total;
++#if defined(SVM_DEADLINE)
++uint64_t svm_deadline_exits;
++uint64_t svm_deadline_late_tsc; /* sum of (TSC when the kernel saw it - deadline) */
++extern uint64_t svm_driver_arms;
++#endif
+ 
+ static size_t svm_stat_slot(uint64_t code)
+ {
+@@ -100,6 +105,9 @@ char *fault_to_string(int exit_reason)
+     case SEL4_SVM_EXIT_XSETBV: return "XSETBV";
+     case SEL4_SVM_EXIT_WBINVD: return "WBINVD";
+     case SEL4_SVM_EXIT_NPF: return "NPF (nested page fault)";
++#if defined(SVM_DEADLINE)
++    case SEL4_SVM_EXIT_DEADLINE: return "DEADLINE (VMEnter deadline)";
++#endif
+     case SEL4_SVM_EXIT_INVALID: return "VMEXIT_INVALID (VMRUN refused the VMCB state)";
+     default: return "other";
+     }
+@@ -116,6 +124,10 @@ void svm_exit_stats_print(void)
+         }
+     }
+     printf("\n");
++#if defined(SVM_DEADLINE)
++    LOG_VMM("  deadline exits %lu (mean lateness %lu TSC ticks), timer driver armed %lu times (VCPU halted)\n",
++            svm_deadline_exits, svm_deadline_exits ? svm_deadline_late_tsc / svm_deadline_exits : 0, svm_driver_arms);
++#endif
+     for (size_t i = 0; i < SVM_STAT_SLOTS + 3; i++) {
+         if (svm_exit_count[i]) {
+             uint64_t code = i < SVM_STAT_SLOTS ? i : (i == SVM_STAT_SLOTS ? SEL4_SVM_EXIT_NPF : SEL4_SVM_EXIT_INVALID);
+@@ -434,6 +446,16 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+     case SEL4_SVM_EXIT_SHUTDOWN:
+         LOG_VMM_ERR("guest shut down (triple fault)\n");
+         break;
++#if defined(SVM_DEADLINE)
++    case SEL4_SVM_EXIT_DEADLINE:
++        /* The deadline passed with VMEnter has passed (EXITINFO1: TSC when the kernel saw it,
++         * EXITINFO2: the deadline). guest_time_maintenance() below runs the due timeouts and
++         * passes the next deadline; no instruction completed. */
++        svm_deadline_exits++;
++        svm_deadline_late_tsc += info1 - svm_exit_info2();
++        success = true;
++        break;
++#endif
+     case SEL4_SVM_EXIT_INVALID:
+         LOG_VMM_ERR("VMRUN refused the guest state (VMEXIT_INVALID)\n");
+         break;
+@@ -457,6 +479,10 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+         vcpu_exit_prepare_resume(len);
+         if (halt) {
+             svm_vcpu_halt();
++#if defined(SVM_DEADLINE)
++            /* No VMEnter carries the deadline while the VCPU is halted: arm the timer driver */
++            guest_time_maintenance();
++#endif
+         }
+         return true;
+     }
+-- 
+2.43.0
+

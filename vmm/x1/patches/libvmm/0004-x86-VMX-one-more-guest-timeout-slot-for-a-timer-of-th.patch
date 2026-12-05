@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 21:12:49 +0000
+Subject: [PATCH] x86 VMX: one more guest timeout slot, for a timer of the VMM
+ itself
+
+guest_time keeps one slot per timer device of the guest (local APIC timer, three
+HPET comparators). The X1 hardware VMM (uno-vmm x1/hw) needs a timeout of its own:
+a one-second tick that draws a heartbeat on the screen and stops a guest that
+hangs, driven by the VMX preemption timer like the guest's timeouts, because that
+system has no host timer driver. Same change as the SVM branch already has.
+---
+ src/arch/x86_64/guest_time.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index c18f840..f6c24a7 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -32,7 +32,8 @@
+ /* + 1 for a timer of the VMM itself (uno-vmm V5 debug heartbeat) */
+ #define MAX_CONCURRENT_TIMEOUT 5
+ #else
+-#define MAX_CONCURRENT_TIMEOUT 4
++/* + 1 for a timer of the VMM itself (uno-vmm X1 on hardware: heartbeat and guest watchdog) */
++#define MAX_CONCURRENT_TIMEOUT 5
+ #endif
+ 
+ typedef struct virtual_timer_time_out {
+-- 
+2.43.0
+

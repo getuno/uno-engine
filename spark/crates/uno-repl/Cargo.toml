@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-repl"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Foundation journal replication (M1_SPEC §14): REPL_APPEND / REPL_ACK frames with a hash chain and ed25519 node signatures, sender window with catch-up after a break, receiver acceptor; no_std core. With `std`: the Noise link (spark-link), the on-disk copy, the blocking Replicator for host N and the `uno-repl-recv` receiver."
+
+[features]
+default = []
+# The transport, the copy file, the Replicator and the receiver binary — and the keeper's
+# per-space history (docs/M6.md), which reads the guardian's batches and snapshots.
+std = ["spark-link/std", "dep:getrandom", "dep:crc32fast", "dep:uno-space", "dep:uno-guardian-core", "dep:serde_json"]
+
+[[bin]]
+name = "uno-repl-recv"
+path = "src/bin/uno-repl-recv.rs"
+required-features = ["std"]
+
+[dependencies]
+spark-link = { path = "../spark-link" }
+sha2 = { version = "0.10", default-features = false }
+ed25519-dalek = { version = "2", default-features = false }
+getrandom = { version = "0.2", optional = true }
+crc32fast = { version = "1", default-features = false, optional = true }
+# `history` (std only): the entry's hash (uno-space) and the batch encoding (uno-guardian-core).
+uno-space = { path = "../uno-space", optional = true }
+uno-guardian-core = { path = "../uno-guardian-core", optional = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+# Tests need the transport and the copy file.
+uno-repl = { path = ".", features = ["std"] }

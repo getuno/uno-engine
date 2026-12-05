@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/cellcfg.rs b/manager/sel4/mgr/src/cellcfg.rs
+index c40ab91..9080395 100644
+--- a/manager/sel4/mgr/src/cellcfg.rs
++++ b/manager/sel4/mgr/src/cellcfg.rs
+@@ -137,7 +137,7 @@ pub unsafe fn put_config(base: *mut u8, config: CellConfig) {
+ pub unsafe fn put_words(base: *mut u8, words: &[(u64, u64)]) {
+     for &(off, val) in words {
+         // SAFETY: the caller's.
+-        unsafe { core::ptr::write_volatile(base.wrapping_add(off as usize).cast::<u64>(), val) };
++        unsafe { core::ptr::write_volatile(base.wrapping_add(off as usize + 8).cast::<u64>(), val) };
+         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+     }
+ }

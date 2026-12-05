@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/ucon.rs b/manager/sel4/mgr/src/ucon.rs
+index 75b540e..e9d96dd 100644
+--- a/manager/sel4/mgr/src/ucon.rs
++++ b/manager/sel4/mgr/src/ucon.rs
+@@ -25,7 +25,7 @@ pub fn plan(size: u32, head: u64, tail: u64, out_len: usize, window: u64) -> Opt
+         return None;
+     }
+     // a new VMM in the slot writes from 0 again (the slot's generation changed): start over
+-    let mut from = if head < tail { 0 } else { tail };
++    let mut from = tail;
+     let mut lost = 0;
+     if head - from > size {
+         lost = head - from - size;

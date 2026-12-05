@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Sat, 10 Oct 2026 12:00:00 +0000
+Subject: [PATCH] x86/VT-x: a failed VM entry leaves the kernel in a sane state
+
+When VMLAUNCH/VMRESUME fails before the guest runs (VMfail: the VMM
+wrote control fields the processor rejects), restore_vmx() goes to
+vmlaunch_failed(). With KernelX86_64VTX64BitGuests that path
+
+ - restored the host GS base and wrote the user GS base into GS but did
+   not swap back (handle_vmexit does): the C code ran with the user GS
+   base in GS and node_info in KernelGSBase. On an SMP kernel the core
+   index, NODE_STATE() and the node lock came from a wrong address:
+   another core state or memory outside it - kernel objects of other
+   protection domains were corrupted, or the system hung (a unicore
+   kernel does not use GS and reloads the thread's GS base on exit);
+ - did not take the kernel stack: the C code ran with RSP inside the
+   VCPU object (end of host_msr_registers), on its FPU state and I/O
+   bitmap;
+ - left the guest SYSCALL MSRs (STAR, LSTAR, CSTAR, FMASK) on the core:
+   handleVmEntryFail() did not call vcpu_restore_host_msrs() as
+   handleVmexit() does, so the next SYSRET/SYSCALL on that core used
+   the guest values.
+
+Any VMM - any holder of a VCPU capability - could reach this path.
+
+Now the path swaps GS back and loads the kernel stack exactly as
+handle_vmexit does, handleVmEntryFail() restores the host SYSCALL MSRs,
+and the VMM gets a fault with reason -1 and the VM-instruction error
+number as qualification (-1 if there is none) instead of -1. Debug
+kernels assert that vmlaunch_failed() runs on the kernel stack.
+
+With KernelX86VTXDeadline the kernel owns the VMX-preemption timer and
+clears pin-based bit 6 when a VMEnter has no deadline; exit control
+bit 22 (save the timer value) is only valid with it, so a VMM that set
+22 got a VMfail on every such VMEnter. Bit 22 is no longer offered in
+that configuration.
+
+Kernels without VT-x (Spark) and the SVM kernel are not changed.
+---
+ include/arch/x86/arch/object/vcpu.h |  2 +-
+ src/arch/x86/32/c_traps.c           |  2 +-
+ src/arch/x86/64/c_traps.c           | 31 +++++++++++++++++++++++++++++--
+ src/arch/x86/object/vcpu.c          | 23 +++++++++++++++++++++--
+ 4 files changed, 52 insertions(+), 6 deletions(-)
+
+diff --git a/include/arch/x86/arch/object/vcpu.h b/include/arch/x86/arch/object/vcpu.h
+index 1ed8f07..cdf6b78 100644
+--- a/include/arch/x86/arch/object/vcpu.h
++++ b/include/arch/x86/arch/object/vcpu.h
+@@ -400,7 +400,7 @@ void vcpu_sysvmenter_reply_to_user(tcb_t *tcb);
+ bool_t vtx_init(void);
+ #endif
+ exception_t handleVmexit(void);
+-exception_t handleVmEntryFail(void);
++exception_t handleVmEntryFail(word_t error);
+ void vcpu_fpu_to_guest(tcb_t *tcb, vcpu_t *vcpu);
+ void vcpu_fpu_to_host(tcb_t *tcb, vcpu_t *vcpu);
+ void restoreVMCS(void);
+diff --git a/src/arch/x86/32/c_traps.c b/src/arch/x86/32/c_traps.c
+index 7d27325..f6ed00f 100644
+--- a/src/arch/x86/32/c_traps.c
++++ b/src/arch/x86/32/c_traps.c
+@@ -25,7 +25,7 @@ USED static void NORETURN vmlaunch_failed(void)
+ 
+     c_entry_hook();
+ 
+-    handleVmEntryFail();
++    handleVmEntryFail(-1);
+     restore_user_context();
+ }
+ 
+diff --git a/src/arch/x86/64/c_traps.c b/src/arch/x86/64/c_traps.c
+index 685761b..73d3c2d 100644
+--- a/src/arch/x86/64/c_traps.c
++++ b/src/arch/x86/64/c_traps.c
+@@ -94,18 +94,28 @@ static void NORETURN restore_svm(tcb_t *cur_thread, vcpu_t *vcpu)
+ #if defined(CONFIG_VTX) && !defined(CONFIG_X86_SVM)
+ static void NORETURN USED vmlaunch_failed(word_t failInvalid, word_t failValid)
+ {
++    /* uno-vmm: the VMM learns why (handleVmEntryFail): the VM-instruction error number, or -1 */
++    word_t error = -1;
++    char here;
++
+     NODE_LOCK_SYS;
+ 
+     c_entry_hook();
+ 
++    /* uno-vmm: on this core's kernel stack, not inside the VCPU object (restore_vmx, "done:") */
++    assert(&here > kernel_stack_alloc[CURRENT_CPU_INDEX()] &&
++           &here < kernel_stack_alloc[CURRENT_CPU_INDEX()] + BIT(CONFIG_KERNEL_STACK_BITS));
++    (void)here;
++
+     if (failInvalid) {
+         userError("current VMCS pointer is not valid");
+     }
+     if (failValid) {
+-        userError("vmlaunch/vmresume error %d", (int)vmread(VMX_DATA_INSTRUCTION_ERROR));
++        error = vmread(VMX_DATA_INSTRUCTION_ERROR);
++        userError("vmlaunch/vmresume error %d", (int)error);
+     }
+ 
+-    handleVmEntryFail();
++    handleVmEntryFail(error);
+     restore_user_context();
+ }
+ 
+@@ -242,11 +252,25 @@ static void NORETURN restore_vmx(tcb_t *cur_thread, vcpu_t *vcpu)
+         "movq %%rax, %%rdx\n"
+         "shr $0x20, %%rdx\n"
+         "wrmsr\n" // Shadow GS
++        /* uno-vmm: the second swapgs of handle_vmexit (traps.S) was missing here: the C code
++         * below ran with the user's GS base in GS and the kernel's per-core data (node_info:
++         * the core index, the stack top) in KernelGSBase. On an SMP kernel every NODE_STATE()
++         * then used a wrong core index - another core's state and lock, or memory outside them.
++         * (A unicore kernel does not use GS, and c_exit_hook() loads the thread's own GS base.) */
++        "swapgs\n"
+         "mov $0xC0000100, %%ecx\n"
+         "pop %%rax\n"
+         "movq %%rax, %%rdx\n"
+         "shr $0x20, %%rdx\n"
+         "wrmsr\n" // FS
++        /* uno-vmm: and the kernel stack, as handle_vmexit and the path without 64-bit guests
++         * take it. RSP pointed into the VCPU object (the end of host_msr_registers): the C code
++         * below used the VCPU's FPU state and I/O bitmap in front of it as its stack. */
++#ifdef ENABLE_SMP_SUPPORT
++        "movq %%gs:%c[stack_offset], %%rsp\n"
++#else
++        "leaq kernel_stack_alloc + %c[stack_size], %%rsp\n"
++#endif
+ 
+ #else /* not CONFIG_X86_64_VTX_64BIT_GUESTS */
+ #ifdef ENABLE_SMP_SUPPORT
+@@ -265,6 +289,9 @@ static void NORETURN restore_vmx(tcb_t *cur_thread, vcpu_t *vcpu)
+         [stack_size]"i"(BIT(CONFIG_KERNEL_STACK_BITS)),
+         [guest_msr]"r"(vcpu->guest_msr_registers),
+         [host_msr]"r"(vcpu->host_msr_registers + n_vcpu_msr_register)
++#ifdef ENABLE_SMP_SUPPORT
++        , [stack_offset]"i"(OFFSETOF(nodeInfo_t, stackTop))
++#endif
+ #else /* not CONFIG_X86_64_VTX_64BIT_GUESTS */
+         [stack_size]"i"(BIT(CONFIG_KERNEL_STACK_BITS))
+ #ifdef ENABLE_SMP_SUPPORT
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 1fc7bd9..b046945 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -464,6 +464,17 @@ static bool_t BOOT_CODE init_vtx_fixed_values(bool_t useTrueMsrs)
+     secondary_control_low &= VTX_SECONDARY_ALLOWED | secondary_control_high;
+     exit_control_low &= VTX_EXIT_ALLOWED | exit_control_high;
+     entry_control_low &= VTX_ENTRY_ALLOWED | entry_control_high;
++#ifdef CONFIG_X86_VTX_DEADLINE
++    /* uno-vmm: with deadlines on VMEnter the kernel owns the VMX-preemption timer and turns
++     * "activate VMX-preemption timer" (pin bit 6) off whenever there is no deadline
++     * (vtx_deadline_arm). "Save VMX-preemption timer value" (exit bit 22) is only valid together
++     * with it (SDM vol. 3, "VM-Exit Control Fields" checks): a VMM that set it got a failed VM
++     * entry (error 7) on every VMEnter without a deadline. The kernel loads the timer before
++     * each entry and never needs the saved value: the bit is not offered. */
++    if (!(exit_control_high & BIT(22))) {
++        exit_control_low &= ~BIT(22);
++    }
++#endif
+ 
+     return true;
+ }
+@@ -1891,12 +1902,20 @@ exception_t handleVmexit(void)
+     return EXCEPTION_NONE;
+ }
+ 
+-exception_t handleVmEntryFail(void)
++/* VMLAUNCH/VMRESUME failed before the guest ran (VMfail; restore_vmx). As handleVmexit(): the
++ * host's SYSCALL MSRs come back - the guest's, loaded for the entry, stayed on the core and the
++ * next SYSCALL or SYSRET of any thread on it would have used them. The VMM gets a fault with
++ * reason -1 and, as qualification, the VM-instruction error number (SDM vol. 3, "VM-Instruction
++ * Error Numbers"; 7: invalid control fields) or -1 if there is none (no current VMCS). */
++exception_t handleVmEntryFail(word_t error)
+ {
+ #ifdef ENABLE_SMP_SUPPORT
+     vmx_left_guest();
+ #endif
+-    handleVmxFault(-1, -1);
++#ifdef CONFIG_X86_64_VTX_64BIT_GUESTS
++    vcpu_restore_host_msrs();
++#endif
++    handleVmxFault(-1, error);
+ 
+     return EXCEPTION_NONE;
+ }
+-- 
+2.43.0
+

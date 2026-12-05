@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..eb1e3bb 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1093,7 +1093,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             Ok(Command::SetMemMax { mem_max_bytes })
+         }
+         Opcode::Power => {
+-            no_flags(flags)?;
+             vm_target(hdr)?;
+             let action_raw = r.u8()?; //         32
+             if !r.zeros(3)? {

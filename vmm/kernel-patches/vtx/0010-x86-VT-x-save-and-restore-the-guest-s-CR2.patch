@@ -1,0 +1,94 @@
+From efec939b110820d63a9f20510e60c71e078ccb92 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 06:50:00 +0000
+Subject: [PATCH] x86/VT-x: save and restore the guest's CR2
+
+VM entry does not load CR2 and VM exit does not save it (Intel SDM: CR2 is
+not part of the guest-state area). The kernel did not switch it either, so
+a guest found in CR2 whatever the last page fault on its core had left
+there. Between a VM exit and the next VM entry of the same VCPU any thread
+may run on that core and take a page fault: another VMM, another protection
+domain. The guest then saw that thread's fault address instead of its own
+CR2:
+ - wrong for the guest: if the exit came while the guest was in its page
+   fault handler before it read CR2 (a VM exit can happen at any
+   instruction: an interrupt, an EPT violation on the handler's stack), it
+   handles the wrong address;
+ - a leak across domains: a guest learns the addresses another domain
+   faults on.
+Linux/KVM switch CR2 for the same reason (vmx_vcpu_run).
+
+Now CR2 is saved at the start of every VM-exit handling (before anything in
+the kernel runs that could change it) into the VCPU object and written back
+before VM entry when the processor's CR2 differs. A VCPU that moves to
+another core takes its value along. The VCPU owner cannot read or write it
+(as before: the VMCS has no such field); a snapshot of a VMX guest will need
+that later.
+
+Checked with the G1 benchmark's self-check (g1/bench.c, selfcheck_k1)
+under QEMU+KVM with nested VT-x: the guest writes CR2, exits, a second thread
+of the VMM on the same core takes a page fault at another address, the guest
+reads CR2 again and finds its own value; on a kernel without this patch
+(scripts/vtx/mutants.sh) it finds the other thread's fault address
+(0x7fffdead0000 instead of 0xc0ffe000).
+---
+ include/arch/x86/arch/object/vcpu.h |  4 ++++
+ src/arch/x86/object/vcpu.c          | 13 +++++++++++++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/include/arch/x86/arch/object/vcpu.h b/include/arch/x86/arch/object/vcpu.h
+index dc6e641..143cd18 100644
+--- a/include/arch/x86/arch/object/vcpu.h
++++ b/include/arch/x86/arch/object/vcpu.h
+@@ -340,6 +340,10 @@ struct vcpu {
+     /* Last used EPT root */
+     word_t last_ept_root;
+ 
++    /* uno-vmm: the guest's CR2. VM entry and VM exit do not switch CR2: it is saved at every VM
++     * exit and put back before the next VM entry (vcpu.c, finishVmexitSaving/restoreVMCS). */
++    word_t guest_cr2;
++
+ #ifndef CONFIG_KERNEL_SKIM_WINDOW
+     /* Last set host cr3 */
+     word_t last_host_cr3;
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index ed8f56a..7123dec 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -540,6 +540,7 @@ void vcpu_init(vcpu_t *vcpu)
+     vcpu->cr0 = (cr0_high & cr0_low) & ~VTX_CR0_HOST_OWNED;
+     vcpu->cr0_shadow = 0;
+     vcpu->cr0_mask = VTX_CR0_HOST_OWNED;
++    vcpu->guest_cr2 = 0;
+     vcpu->exception_bitmap = 0;
+     vcpu->vpid = VPID_INVALID;
+ #ifdef ENABLE_SMP_SUPPORT
+@@ -1412,6 +1413,8 @@ static inline void finishVmexitSaving(void)
+     vcpu_t *vcpu = ARCH_NODE_STATE(x86KSCurrentVCPU);
+     assert(vcpu == NODE_STATE(ksCurThread)->tcbArch.tcbVCPU);
+     vcpu->launched = true;
++    /* uno-vmm: CR2 first, before anything in the kernel could change it */
++    vcpu->guest_cr2 = read_cr2();
+     /* Update our cache of what is in the vmcs. This is the only value
+      * that we cache that can be modified by the guest during execution */
+     vcpu->cached_cr0 = vmread(VMX_GUEST_CR0);
+@@ -1705,6 +1708,16 @@ void restoreVMCS(void)
+         }
+     }
+     setEPTRoot(TCB_PTR_CTE_PTR(cur_thread, tcbArchEPTRoot)->cap, expected_vmcs);
++    /* uno-vmm: VM entry does not load CR2 and VM exit does not save it: the guest finds in CR2
++     * whatever the last page fault on this core left there. Between a VM exit and the next entry
++     * that can be a fault of any thread that ran on the core meanwhile (another VMM, another
++     * protection domain): the guest got a foreign fault address instead of its own CR2 - wrong
++     * if it was inside its page-fault handler, and a leak of another domain's addresses. The
++     * value saved at the exit goes back here; nothing in the kernel faults between this point
++     * and VMRESUME/VMLAUNCH. */
++    if (read_cr2() != expected_vmcs->guest_cr2) {
++        asm volatile("movq %0, %%cr2" :: "r"(expected_vmcs->guest_cr2) : "memory");
++    }
+ }
+ 
+ void invept(ept_pml4e_t *ept_pml4)
+-- 
+2.43.0
+

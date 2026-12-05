@@ -1,0 +1,35 @@
+From e2fb5fc389dbda642a1f735256d75aec67f3a48a Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 10 Nov 2026 02:00:00 +0000
+Subject: [PATCH] guest_ram: refuse a region whose end wraps past 2^64
+ (uno-vmm)
+
+guest_ram_add_region() computed gpa_start + size without an overflow
+check. A region ending past 2^64 was accepted; gpa_to_hva() never finds
+anything in it, but the overlap test with its wrapped end was wrong, so
+a second region lying inside it was accepted too. Found by the formal
+scout (docs/FORMAL_SCOUT_1109.md): CBMC, Aeneas and CLean agree.
+Regions come from the VMM's own configuration, not from the guest.
+---
+ src/guest_ram.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/guest_ram.c b/src/guest_ram.c
+index fe148fc..764f51b 100644
+--- a/src/guest_ram.c
++++ b/src/guest_ram.c
+@@ -29,6 +29,11 @@ bool guest_ram_add_region(struct guest_ram_region guest_ram_region)
+         LOG_VMM_ERR("vmm_vaddr is NULL\n");
+         return false;
+     }
++    if (guest_ram_region.size > UINT64_MAX - guest_ram_region.gpa_start) {
++        LOG_VMM_ERR("region [0x%lx, +0x%lx) wraps past the end of the address space\n", guest_ram_region.gpa_start,
++                    guest_ram_region.size);
++        return false;
++    }
+ 
+     uint64_t this_gpa_start = guest_ram_region.gpa_start;
+     uint64_t this_gpa_end = this_gpa_start + guest_ram_region.size;
+-- 
+2.43.0
+

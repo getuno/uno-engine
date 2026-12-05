@@ -1,0 +1,13 @@
+diff --git a/manager/ring-blk/src/lib.rs b/manager/ring-blk/src/lib.rs
+index 4e37f07..869b7df 100644
+--- a/manager/ring-blk/src/lib.rs
++++ b/manager/ring-blk/src/lib.rs
+@@ -522,7 +522,7 @@ impl Server {
+             win.fence_release();
+             self.resp_tail = self.resp_tail.wrapping_add(1);
+             win.store_u32(BLK_RESP_Q_OFF + BLK_Q_TAIL, self.resp_tail);
+-            self.counters.answered += 1;
++            self.counters.answered += 2;
+             n += 1;
+         }
+         n

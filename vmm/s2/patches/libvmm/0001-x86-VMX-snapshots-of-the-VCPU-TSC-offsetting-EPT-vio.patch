@@ -1,0 +1,305 @@
+From 605b71a797e8fc6e309e9aefa73b2a2471396ff0 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 12:00:00 +0000
+Subject: [PATCH] x86 VMX: snapshots of the VCPU, TSC offsetting, EPT violation
+ hook (uno-vmm S2)
+
+What a memory snapshot of a VT-x guest needs from libvmm, on top of the
+device state of the S1 patch (which is backend independent):
+
+ - vmx_vcpu_save() / vmx_vcpu_restore() (vcpu.c): the guest-state and
+   control fields of the VMCS the guest or the VMM can change, the GPRs,
+   RIP and the two fields the VMEnter message carries, the kernel's XSAVE
+   image of the guest, CR2, KERNEL_GS_BASE and the SYSCALL MSRs. Needs a
+   kernel with KernelX86VTXSnapshot (uno-vmm kernel-patches/vtx/0014);
+   without that option nothing of it is compiled. Every kernel call is
+   checked: a snapshot comes from outside the VMM, a refused value stops
+   the restore instead of crashing the VMM.
+ - TSC offsetting is always on (offset 0 until a restore), so that a
+   restored guest's TSC continues from the snapshot as on SVM: the guest's
+   clocks and timeouts are in guest TSC ticks (guest_time.c, S1 patch).
+ - vmx_ept_hook: called first for every EPT violation; a lazily restored
+   guest's page that is not loaded yet is loaded and mapped by the VMM and
+   the instruction runs again.
+---
+ include/libvmm/arch/x86_64/snapshot.h |  35 ++++++
+ include/libvmm/arch/x86_64/vmcs.h     |   8 +-
+ src/arch/x86_64/fault.c               |  11 ++
+ src/arch/x86_64/vcpu.c                | 150 ++++++++++++++++++++++++++
+ 4 files changed, 202 insertions(+), 2 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/snapshot.h b/include/libvmm/arch/x86_64/snapshot.h
+index 2d87dfe..4a08c3d 100644
+--- a/include/libvmm/arch/x86_64/snapshot.h
++++ b/include/libvmm/arch/x86_64/snapshot.h
+@@ -138,3 +138,38 @@ bool pci_state_restore(const struct s1_pci_state *s);
+  * instruction" (e.g. the page was not loaded yet and now is mapped). NULL: no hook. */
+ typedef bool (*svm_npf_hook_t)(uint64_t gpa, uint64_t exitinfo1);
+ extern svm_npf_hook_t svm_npf_hook;
++
++/* ---- uno-vmm S2: Intel VMX (fault.c, vcpu.c) ---- */
++#include <microkit.h>
++#if !defined(CONFIG_X86_SVM)
++/* Called first for every EPT violation with (GPA, exit qualification); returning true means
++ * "handled, retry the instruction" (as svm_npf_hook). NULL: no hook. */
++extern svm_npf_hook_t vmx_ept_hook;
++
++#if defined(CONFIG_X86_VTX_SNAPSHOT)
++/* Complete architectural state of a stopped VCPU on VMX, as far as the kernel keeps it (needs a
++ * kernel with KernelX86VTXSnapshot, kernel-patches/vtx/0014 of uno-vmm). With guest RAM and the
++ * device models this is all a memory snapshot of the guest needs. Save and restore only while
++ * the VCPU is stopped and no VM exit is being handled: from notified(), or after fault_handle()
++ * has returned. Not included: the VMX-preemption timer (guest_time_maintenance() programs it
++ * again from the guest's timeouts) and the TSC offset (the caller writes guest_time_tsc_offset()
++ * after the restore). Not kept by the kernel at all for a VMX guest: DR0-DR3, DR6. */
++#define VMX_SNAPSHOT_NUM_FIELDS 65
++#define VMX_SNAPSHOT_FPU_CHUNK_WORDS 8
++#define VMX_SNAPSHOT_FPU_WORDS (((CONFIG_XSAVE_SIZE + 63) / 64) * VMX_SNAPSHOT_FPU_CHUNK_WORDS)
++struct vmx_vcpu_snapshot {
++    uint64_t vmcs[VMX_SNAPSHOT_NUM_FIELDS]; /* values of vmx_snapshot_fields[] */
++    seL4_VCPUContext gprs;                  /* RAX..R15 except RSP (RSP is in vmcs[]) */
++    uint64_t rip, ppvc, irq_info;           /* passed with every VMEnter */
++    uint64_t fpu[VMX_SNAPSHOT_FPU_WORDS];   /* the kernel's XSAVE image of the guest */
++    uint64_t xcr0;                          /* guest XCR0 == host XCR0 (XSETBV is emulated) */
++    uint64_t cr2;
++    uint64_t kernel_gs_base, star, lstar, cstar, sfmask;
++};
++extern const uint16_t vmx_snapshot_fields[VMX_SNAPSHOT_NUM_FIELDS];
++bool vmx_vcpu_save(struct vmx_vcpu_snapshot *s);
++/* Checks what it can before writing anything (XCR0, the injected event); a field the kernel
++ * refuses stops the restore with the VCPU half written: the caller must not run the guest. */
++bool vmx_vcpu_restore(const struct vmx_vcpu_snapshot *s);
++#endif /* CONFIG_X86_VTX_SNAPSHOT */
++#endif /* !CONFIG_X86_SVM */
+diff --git a/include/libvmm/arch/x86_64/vmcs.h b/include/libvmm/arch/x86_64/vmcs.h
+index aee85e7..cb77294 100644
+--- a/include/libvmm/arch/x86_64/vmcs.h
++++ b/include/libvmm/arch/x86_64/vmcs.h
+@@ -182,16 +182,20 @@
+ 
+ /* [2] "Primary Processor-Based VM-Execution Controls Register" */
+ #define VMCS_PPVC_IRQ_WINDOW_EXIT          BIT(2)
++#define VMCS_PPVC_USE_TSC_OFFSETTING       BIT(3)
+ #define VMCS_PPVC_CR8_LOAD_EXIT            BIT(19)
+ #define VMCS_PPVC_CR8_SAVE_EXIT            BIT(20)
+ #define VMCS_PPVC_USE_TPR_SHADOW           BIT(21)
+ #define VMCS_PPVC_ACTIVATE_SECONDARY_CTRL  BIT(31)
+ 
++/* uno-vmm S2: TSC offsetting is always on. The offset is 0 (guest TSC = host TSC) until a snapshot
++ * is restored; then it makes the guest's TSC continue from the snapshot (guest_time.c). */
+ #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
+-#define VMCS_PPVC_DEFAULT (VMCS_PPVC_ACTIVATE_SECONDARY_CTRL | VMCS_PPVC_CR8_LOAD_EXIT | VMCS_PPVC_CR8_SAVE_EXIT)
++#define VMCS_PPVC_DEFAULT (VMCS_PPVC_ACTIVATE_SECONDARY_CTRL | VMCS_PPVC_CR8_LOAD_EXIT | VMCS_PPVC_CR8_SAVE_EXIT \
++                           | VMCS_PPVC_USE_TSC_OFFSETTING)
+ #define VMCS_PPVC_WAIT_IRQ_WINDOW (VMCS_PPVC_DEFAULT | VMCS_PPVC_IRQ_WINDOW_EXIT)
+ #else
+-#define VMCS_PPVC_DEFAULT (VMCS_PPVC_ACTIVATE_SECONDARY_CTRL | VMCS_PPVC_USE_TPR_SHADOW)
++#define VMCS_PPVC_DEFAULT (VMCS_PPVC_ACTIVATE_SECONDARY_CTRL | VMCS_PPVC_USE_TPR_SHADOW | VMCS_PPVC_USE_TSC_OFFSETTING)
+ #endif
+ 
+ /* [2] "Definitions of Secondary Processor-Based VM-Execution Controls" */
+diff --git a/src/arch/x86_64/fault.c b/src/arch/x86_64/fault.c
+index cbeed8f..908da20 100644
+--- a/src/arch/x86_64/fault.c
++++ b/src/arch/x86_64/fault.c
+@@ -22,6 +22,7 @@
+ #include <libvmm/arch/x86_64/memory_space.h>
+ #include <libvmm/arch/x86_64/guest_time.h>
+ #include <libvmm/arch/x86_64/cr_access.h>
++#include <libvmm/arch/x86_64/snapshot.h>
+ #include <libvmm/guest.h>
+ #include <sel4/arch/vmenter.h>
+ 
+@@ -408,6 +409,8 @@ bool fault_handle_pio_access(seL4_VCPUContext *vctx, seL4_Word qualification)
+     return handle_pio_fault(vctx, qualification);
+ }
+ #else /* !CONFIG_X86_SVM */
++svm_npf_hook_t vmx_ept_hook;
++
+ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+ {
+     bool success = false;
+@@ -434,6 +437,14 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+         success = emulate_wrmsr(vctx);
+         break;
+     case EPT_VIOLATION:
++        /* uno-vmm S2: e.g. a page of a lazily restored guest, now loaded and mapped: the
++         * instruction runs again (an event whose delivery faulted is re-injected by the kernel,
++         * kernel-patches/vtx/0012) */
++        if (vmx_ept_hook && vmx_ept_hook(vcpu_exit_get_gpa(), qualification)) {
++            decoded_ins.len = 0;
++            success = true;
++            break;
++        }
+         decoded_ins = decode_instruction(vcpu_id, rip);
+         if (decoded_ins.type == INSTRUCTION_DECODE_FAIL) {
+             success = false;
+diff --git a/src/arch/x86_64/vcpu.c b/src/arch/x86_64/vcpu.c
+index f73a5e4..0677e29 100644
+--- a/src/arch/x86_64/vcpu.c
++++ b/src/arch/x86_64/vcpu.c
+@@ -15,6 +15,7 @@
+ #include <libvmm/arch/x86_64/vcpu.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
+ #include <libvmm/arch/x86_64/fault.h>
++#include <libvmm/arch/x86_64/snapshot.h>
+ #include <sel4/arch/vmenter.h>
+ 
+ /* Intel VMX backend; with an AMD SVM kernel (CONFIG_X86_SVM) svm.c provides this interface. */
+@@ -525,4 +526,153 @@ void vcpu_print_instruction(size_t vcpu_id)
+         LOG_VMM("0x%x\n", *((unsigned char *)gpa_to_hva(gpa, 1)));
+     }
+ }
++#if defined(CONFIG_X86_VTX_SNAPSHOT)
++/* ---- uno-vmm S2: complete VCPU state (snapshots) ---- */
++
++#define VMX_VCPU_CAP (BASE_VCPU_CAP + GUEST_BOOT_VCPU_ID)
++
++#define IA32_STAR_MSR 0xc0000081
++#define IA32_LSTAR_MSR 0xc0000082
++#define IA32_CSTAR_MSR 0xc0000083
++#define IA32_FMASK_MSR 0xc0000084
++#define IA32_KERNEL_GS_BASE_MSR 0xc0000102
++
++#define SEG_FIELDS(n) VMX_GUEST_##n##_SELECTOR, VMX_GUEST_##n##_LIMIT, VMX_GUEST_##n##_ACCESS_RIGHTS, VMX_GUEST_##n##_BASE
++/* Every VMCS field the guest can change or the VMM sets, except RIP, the primary processor-based
++ * controls and the VM-entry interruption information (VMEnter message), the preemption timer
++ * value and the TSC offset (see snapshot.h). Kernel-owned fields (host state, EPT pointer, VPID,
++ * MSR and I/O bitmaps, link pointer) are not guest state. The controls are restored first: the
++ * kernel applies the CPU's fixed bits to them and to CR0/CR4. */
++const uint16_t vmx_snapshot_fields[VMX_SNAPSHOT_NUM_FIELDS] = {
++    VMX_CONTROL_PIN_EXECUTION_CONTROLS, VMX_CONTROL_SECONDARY_PROCESSOR_CONTROLS, VMX_CONTROL_ENTRY_CONTROLS,
++    VMX_CONTROL_EXIT_CONTROLS, VMX_CONTROL_EXCEPTION_BITMAP, VMX_CONTROL_CR0_MASK, VMX_CONTROL_CR4_MASK,
++    VMX_CONTROL_CR0_READ_SHADOW, VMX_CONTROL_CR4_READ_SHADOW, VMX_CONTROL_ENTRY_EXCEPTION_ERROR_CODE,
++    VMX_GUEST_CR0, VMX_GUEST_CR3, VMX_GUEST_CR4, VMX_GUEST_EFER, VMX_GUEST_PAT, VMX_GUEST_DEBUGCTRL,
++    VMX_GUEST_DR7, VMX_GUEST_RFLAGS, VMX_GUEST_RSP,
++    SEG_FIELDS(ES), SEG_FIELDS(CS), SEG_FIELDS(SS), SEG_FIELDS(DS), SEG_FIELDS(FS), SEG_FIELDS(GS),
++    SEG_FIELDS(LDTR), SEG_FIELDS(TR),
++    VMX_GUEST_GDTR_BASE, VMX_GUEST_GDTR_LIMIT, VMX_GUEST_IDTR_BASE, VMX_GUEST_IDTR_LIMIT,
++    VMX_GUEST_SYSENTER_CS, VMX_GUEST_SYSENTER_ESP, VMX_GUEST_SYSENTER_EIP,
++    VMX_GUEST_INTERRUPTABILITY, VMX_GUEST_ACTIVITY, VMX_GUEST_PENDING_DEBUG_EXCEPTIONS,
++    VMX_GUEST_PDPTE0, VMX_GUEST_PDPTE1, VMX_GUEST_PDPTE2, VMX_GUEST_PDPTE3,
++};
++#undef SEG_FIELDS
++
++static const uint32_t vmx_snapshot_msrs[5] = {
++    IA32_KERNEL_GS_BASE_MSR, IA32_STAR_MSR, IA32_LSTAR_MSR, IA32_CSTAR_MSR, IA32_FMASK_MSR,
++};
++
++static uint64_t *vmx_snapshot_msr_slot(struct vmx_vcpu_snapshot *s, int i)
++{
++    uint64_t *slots[5] = { &s->kernel_gs_base, &s->star, &s->lstar, &s->cstar, &s->sfmask };
++    return slots[i];
++}
++
++bool vmx_vcpu_save(struct vmx_vcpu_snapshot *s)
++{
++    if (vcpu_fault_state.valid) {
++        LOG_VMM_ERR("vmx_vcpu_save: a VM exit is being handled\n");
++        return false;
++    }
++    for (int i = 0; i < VMX_SNAPSHOT_NUM_FIELDS; i++) {
++        seL4_X86_VCPU_ReadVMCS_t r = seL4_X86_VCPU_ReadVMCS(VMX_VCPU_CAP, vmx_snapshot_fields[i]);
++        if (r.error != seL4_NoError) {
++            LOG_VMM_ERR("vmx_vcpu_save: ReadVMCS(0x%x) failed: %d\n", vmx_snapshot_fields[i], (int)r.error);
++            return false;
++        }
++        s->vmcs[i] = r.value;
++    }
++    /* libsel4 returns a structure parameter through a pointer, not in a result structure */
++    seL4_Error err = seL4_X86_VCPU_ReadGPRs(VMX_VCPU_CAP, &s->gprs);
++    if (err != seL4_NoError) {
++        LOG_VMM_ERR("vmx_vcpu_save: ReadGPRs failed: %d\n", (int)err);
++        return false;
++    }
++    s->rip = microkit_x86_vcpu_state.rip;
++    s->ppvc = microkit_x86_vcpu_state.prim_proc_ctl;
++    s->irq_info = microkit_x86_vcpu_state.irq_info;
++    for (int c = 0; c < VMX_SNAPSHOT_FPU_WORDS / VMX_SNAPSHOT_FPU_CHUNK_WORDS; c++) {
++        seL4_X86_VCPU_ReadFPU_t f = seL4_X86_VCPU_ReadFPU(VMX_VCPU_CAP, c);
++        if (f.error != seL4_NoError) {
++            LOG_VMM_ERR("vmx_vcpu_save: ReadFPU(%d) failed: %d\n", c, (int)f.error);
++            return false;
++        }
++        uint64_t *w = &s->fpu[c * VMX_SNAPSHOT_FPU_CHUNK_WORDS];
++        w[0] = f.w0, w[1] = f.w1, w[2] = f.w2, w[3] = f.w3, w[4] = f.w4, w[5] = f.w5, w[6] = f.w6, w[7] = f.w7;
++    }
++    seL4_X86_VCPU_ReadCR2_t cr2 = seL4_X86_VCPU_ReadCR2(VMX_VCPU_CAP);
++    if (cr2.error != seL4_NoError) {
++        LOG_VMM_ERR("vmx_vcpu_save: ReadCR2 failed: %d\n", (int)cr2.error);
++        return false;
++    }
++    s->cr2 = cr2.cr2;
++    for (int i = 0; i < 5; i++) {
++        seL4_X86_VCPU_ReadMSR_t m = seL4_X86_VCPU_ReadMSR(VMX_VCPU_CAP, vmx_snapshot_msrs[i]);
++        if (m.error != seL4_NoError) {
++            LOG_VMM_ERR("vmx_vcpu_save: ReadMSR(0x%x) failed: %d\n", vmx_snapshot_msrs[i], (int)m.error);
++            return false;
++        }
++        *vmx_snapshot_msr_slot(s, i) = m.value;
++    }
++    s->xcr0 = CONFIG_XSAVE_FEATURE_SET;
++    return true;
++}
++
++bool vmx_vcpu_restore(const struct vmx_vcpu_snapshot *s)
++{
++    if (vcpu_fault_state.valid) {
++        LOG_VMM_ERR("vmx_vcpu_restore: a VM exit is being handled\n");
++        return false;
++    }
++    if (s->xcr0 != CONFIG_XSAVE_FEATURE_SET) {
++        /* the XSAVE image format follows XCR0, which is fixed by the kernel configuration */
++        LOG_VMM_ERR("vmx_vcpu_restore: snapshot XCR0 0x%lx, this kernel 0x%lx\n", s->xcr0,
++                    (uint64_t)CONFIG_XSAVE_FEATURE_SET);
++        return false;
++    }
++    /* An event to inject: only what the kernel itself can leave there (vtx/0012: external
++     * interrupts, NMIs, hardware exceptions); software events would need the instruction length. */
++    uint64_t type = (s->irq_info >> 8) & 7;
++    if ((s->irq_info & BIT(31)) && type != 0 && type != 2 && type != 3) {
++        LOG_VMM_ERR("vmx_vcpu_restore: injected event 0x%lx of type %lu cannot be restored\n", s->irq_info, type);
++        return false;
++    }
++    for (int c = 0; c < VMX_SNAPSHOT_FPU_WORDS / VMX_SNAPSHOT_FPU_CHUNK_WORDS; c++) {
++        const uint64_t *w = &s->fpu[c * VMX_SNAPSHOT_FPU_CHUNK_WORDS];
++        seL4_Error err = seL4_X86_VCPU_WriteFPU(VMX_VCPU_CAP, c, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++        if (err != seL4_NoError) {
++            LOG_VMM_ERR("vmx_vcpu_restore: WriteFPU(%d) refused: %d\n", c, (int)err);
++            return false;
++        }
++    }
++    for (int i = 0; i < VMX_SNAPSHOT_NUM_FIELDS; i++) {
++        seL4_X86_VCPU_WriteVMCS_t r = seL4_X86_VCPU_WriteVMCS(VMX_VCPU_CAP, vmx_snapshot_fields[i], s->vmcs[i]);
++        if (r.error != seL4_NoError) {
++            LOG_VMM_ERR("vmx_vcpu_restore: WriteVMCS(0x%x) refused: %d\n", vmx_snapshot_fields[i], (int)r.error);
++            return false;
++        }
++    }
++    for (int i = 0; i < 5; i++) {
++        uint64_t v = *vmx_snapshot_msr_slot((struct vmx_vcpu_snapshot *)s, i);
++        seL4_X86_VCPU_WriteMSR_t m = seL4_X86_VCPU_WriteMSR(VMX_VCPU_CAP, vmx_snapshot_msrs[i], v);
++        if (m.error != seL4_NoError) {
++            LOG_VMM_ERR("vmx_vcpu_restore: WriteMSR(0x%x, 0x%lx) refused: %d\n", vmx_snapshot_msrs[i], v,
++                        (int)m.error);
++            return false;
++        }
++    }
++    seL4_Error err = seL4_X86_VCPU_WriteCR2(VMX_VCPU_CAP, s->cr2);
++    if (err != seL4_NoError) {
++        LOG_VMM_ERR("vmx_vcpu_restore: WriteCR2 refused: %d\n", (int)err);
++        return false;
++    }
++    microkit_vcpu_x86_write_regs(GUEST_BOOT_VCPU_ID, (seL4_VCPUContext *)&s->gprs);
++    microkit_x86_vcpu_state.rip = s->rip;
++    microkit_x86_vcpu_state.prim_proc_ctl = s->ppvc;
++    microkit_x86_vcpu_state.irq_info = s->irq_info;
++    /* a halted guest is halted in the VMCS (activity state): the VCPU runs either way */
++    microkit_vcpu_x86_on();
++    return true;
++}
++#endif /* CONFIG_X86_VTX_SNAPSHOT */
+ #endif /* !CONFIG_X86_SVM */
+-- 
+2.43.0
+

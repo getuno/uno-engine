@@ -1,0 +1,85 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm 2.2: started by the service VM's init scripts once userland is up (libvmm packrootfs --startup).
+# Loads /dev/uno-ctl (svm/guest/uno_ctl.c), runs the stand's script over it (svm/guest/unoctl.c selftest),
+# then reloads the driver and checks that it continues the seq from the response slot (UNO_CTL.md §2, §11 p. 5),
+# then runs the Go client over the driver's raw window (b1/cmd/uno-ctl-check), then (R2 of gap 2.3) a VM whose
+# disk this VM serves (unoctl disk, uno-ring-blk over /dev/uno-ring7), then (R4) a VM whose network this VM
+# bridges (unoctl net, uno-ring-net over /dev/uno-ring11), then R3's cycles (unoctl r3), then (R5) snapshots of a VM
+# with a disk and a network as files here (unoctl r5).
+# The guest's only console is the early serial one: results go through /dev/kmsg (UCTL|TEST ...: PASS/FAIL).
+say() { while IFS= read -r l; do echo "<2>$l" > /dev/kmsg; done; }
+echo "UCTL|INFO: service VM userland is up: $(uname -sr), MemTotal $(awk '/MemTotal/{print $2}' /proc/meminfo) kB" | say
+fail=0
+# R5: snapshot files (~130-140 MB for a booted VM of 192-256 MiB) are written to /tmp here: its tmpfs gets 75 % of
+# this VM's RAM (50 % by default left room for one, not for one beside a damaged copy of another)
+m=$(df -P /tmp | awk 'NR == 2 { print $6 }')
+mount -o remount,size=75% "$m" 2>&1 | say
+echo "UCTL|INFO: /tmp ($m): $(df -k /tmp | awk 'NR == 2 { print $2 " kB, " $4 " kB free" }')" | say
+insmod /root/uno_ctl.ko 2>/tmp/insmod.err || { fail=1; say < /tmp/insmod.err; }
+[ -c /dev/uno-ctl ] || { echo "UCTL|FAIL: no /dev/uno-ctl after insmod"; dmesg | tail -5; } | say
+/root/unoctl selftest 2>&1 | say
+# the selftest prints its FAIL lines itself (its exit code is lost in the pipe): look at the log
+dmesg | grep -q 'UCTL|TEST .*: FAIL' && fail=1
+seq=$(/root/unoctl seq)
+rmmod uno_ctl && insmod /root/uno_ctl.ko || fail=1
+/root/unoctl reload-check "$seq" 2>&1 | say
+# the Go client (b1/unoctl.DevWindow: mmap, write, read) over the same driver, as node-agent will use it
+/root/uno-ctl-check 2>&1 | say
+# The per-client bench's "our VM" row (docs/BENCH_PER_CLIENT.md; M1S_BENCH): /root/bench holds "N CONC HOT SECS SETTLE QUIET
+# SPIN_MS"; the bench (svm/guest/unoctl_bench.c) runs instead of everything below - this image's VMs boot the bench guest
+# (the agent's squashfs /root/agent.sqsh as their root), not the stand's
+b=$(cat /root/bench 2>/dev/null)
+if [ -n "$b" ] && [ "$b" != 0 ]; then
+  /root/unoctl bench $b /root/agent.sqsh /root/uno-ring-blk /root/uno-ring-net 2>&1 | say
+  exit 0
+fi
+# R2 of gap 2.3: a Linux VM whose disk is a file on this VM's tmpfs, served by uno-ring-blk over ring window 7
+dd if=/dev/zero of=/tmp/disk7.img bs=1M count=0 seek=64 2>/dev/null
+/root/unoctl disk 500 7 /root/uno-ring-blk /tmp/disk7.img 2>&1 | say
+rm -f /tmp/disk7.img
+# R4: a Linux VM whose network is ring window 11, bridged by uno-ring-net to tap0 in bridge unob0 here (10.77.N.1):
+# ping, an HTTP fetch with a hash check and a PAUSE/RESUME in it, forged source MAC/IPv4, DESTROY; its disk is window 12
+/root/unoctl net 502 11 /root/uno-ring-net /root/uno-ring-blk 2>&1 | say
+# R3: create -> guest I/O with a hash check -> pause/quiesce -> resume -> destroy, /root/r3-cycles times on window 9,
+# each VM's disk a copy of a 16 MiB base image; then a read-only disk, a held window, windows without a VM touched
+dd if=/dev/zero of=/tmp/r3-base.img bs=1M count=16 2>/dev/null
+/root/unoctl r3 501 9 /root/uno-ring-blk /tmp/r3-base.img "$(cat /root/r3-cycles)" 2>&1 | say
+rm -f /tmp/r3-base.img
+# R5: a VM with a disk (window 13) and a network (window 14) writes a known pattern; /root/r5-cycles rounds (5) of
+# SNAPSHOT into a file here (uno-ring-snap over /dev/uno-snap<S>) with the disk's copy beside it, DESTROY, RESTORE of
+# the file into a new VM (lazy when /root/r5-lazy is 1) that checks its disk and pings this VM; then damaged files are
+# refused (RESTORE_FAILED) and the pool is back
+/root/unoctl r5 600 13 14 /root/uno-ring-blk /root/uno-ring-net /root/uno-ring-snap "$(cat /root/r5-cycles 2>/dev/null || echo 5)" \
+  "$(cat /root/r5-lazy 2>/dev/null || echo 0)" 2>&1 | say
+dmesg | grep -q 'UCTL|TEST .*: FAIL' && fail=1
+echo "UCTL|INFO: /tmp after R5: $(df -k /tmp | awk 'NR == 2 { print $3 " kB used, " $4 " kB free" }')" | say
+if [ $fail = 0 ]; then r=PASS; else r=FAIL; fi
+echo "UCTL|RESULT svm: $r" | say
+/root/uno-engine-check 2>&1 | say  # gap 3.2: the sel4 engine over /dev/uno-ctl (b1/cmd/uno-engine-check)
+# its state (a snapshot pair: ~140 MB of bytes and the disk's copy) is not needed past it: the CELLALL stand's own
+# snapshot did not fit in /tmp beside it (the service VM's kernel OOM-killed uno-ring-snap, 12.11)
+rm -rf /tmp/uno-engine
+echo "UCTL|INFO: /tmp after the engine: $(df -k /tmp | awk 'NR == 2 { print $3 " kB used, " $4 " kB free" }')" | say
+# CELLALL (docs/CELL_VMM_ALL.md; /root/cellall = 1 when IMAGE_VMM is the one VMM with everything, M1S_CELLALL=1): one VM
+# with a disk (window 15) and a network (window 16) on PCI goes through SET_VCPUS 1 -> 2, SET_MEM_MAX up and back,
+# SNAPSHOT -> DESTROY -> RESTORE with 2 vCPUs (new VM generation ID, the RTC fresh), then the ACPI power button, then
+# a VM with 2 of 3 vCPUs online through SNAPSHOT -> RESTORE -> SET_VCPUS 3. A step this manager cannot run prints
+# "UCTL|TEST CELLALL: …: SKIP (why)" (the RTC one before uno-ctl 1.6, branch rtc) and is not counted: only ": FAIL" is
+if [ "$(cat /root/cellall 2>/dev/null)" = 1 ]; then
+  if /root/unoctl all 700 15 16 /root/uno-ring-blk /root/uno-ring-net /root/uno-ring-snap 2>&1 | say \
+      && ! dmesg | grep -q 'UCTL|TEST CELLALL: .*: FAIL'; then r=PASS; else r=FAIL; fi
+  echo "UCTL|RESULT cellall: $r" | say
+fi
+# Gap 5.1 step 5 (docs/SNAP_CELL_51.md; /root/svm-fork = 1 with M1S_FORK64=1): FORK of a VM with a disk (window 17) and a
+# network (window 18) under load: the child (disk 19, network 20 through uno-backend with its MMDS) gets a new VM
+# generation ID and a MAC of its own, the source runs on (unoctl fork: UCTL|TEST FORK64: … lines, UCTL|RESULT fork)
+if [ "$(cat /root/svm-fork 2>/dev/null)" = 1 ]; then
+  /root/unoctl fork 800 17 18 19 20 /root/uno-ring-blk /root/uno-ring-net /root/uno-backend 2>&1 | say
+fi
+# Gap 2.1, first piece (docs/SVM_NODE.md; /root/node = 1 when the image carries the node bundle, M1S_NODE=1): XFS with
+# reflink for VM images, sshd, a bridge and nft (svm/guest/svm_node: UCTL|TEST svm-node … lines, UCTL|RESULT svm-node)
+if [ "$(cat /root/node 2>/dev/null)" = 1 ]; then
+  /root/svm_node
+fi

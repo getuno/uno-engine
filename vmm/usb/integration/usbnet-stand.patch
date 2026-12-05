@@ -1,0 +1,187 @@
+diff --git a/Makefile b/Makefile
+index 47b2c3b..f0e2d3c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2851,7 +2851,8 @@ usbnet-clean:
+ #   make usbnet-intel-shell      interactive console
+ #   USBNET_POLICY=ecm|rndis      which usb-net function the driver binds (configuration 1 / 2)
+ #   USBNET_XHCI_BAR/IRQ          what SeaBIOS gives qemu-xhci at 00:02.0 (check with `info pci`)
+-#   USBH_OBJS=...                the usbh.h implementation linked into the usb PD (default usbnet/usbh_null.o)
++#   USBH_OBJS=...                the usbh.h implementation linked into the usb PD: usbh_xhci/xhci.o (A's xHCI host,
++#                                usb/usbh_xhci.mk, default) or usbnet/usbh_null.o (no controller)
+ USBNET_POLICY      ?= ecm
+ USBNET_XHCI_BAR    ?= 0xfebf4000
+ USBNET_XHCI_IRQ    ?= 10
+@@ -2864,7 +2865,7 @@ USBNET_DISK        := $(USBNET_OUT)/blk_storage
+ USBNET_STEPS       ?= scripts/x1/steps/usbnet.json
+ USBNET_TIMEOUT     ?= 240
+ USBNET_TAG         ?=
+-USBH_OBJS          ?= usbnet/usbh_null.o
++USBH_OBJS          ?= usbh_xhci/xhci.o
+ USBNET_QEMU_DEV    := -drive file=$(USBNET_DISK),format=raw,if=none,id=hd -device virtio-blk-pci,drive=hd,addr=0x3.0 \
+ 	-device qemu-xhci,id=xhci,addr=0x2.0 -netdev user,id=n0 \
+ 	-device usb-net,bus=xhci.0,netdev=n0,mac=$(USBNET_ADAPTER_MAC)
+@@ -2874,7 +2875,7 @@ USBNET_QEMU_DEV    := -drive file=$(USBNET_DISK),format=raw,if=none,id=hd -devic
+ usbnet-intel: $(USBNET_IMG)
+ 
+ $(USBNET_IMG): $(X1_LIBVMM)/.patched $(V5_LINUX) $(V5_INITRD) $(PYTHON_VENV) \
+-		$(wildcard usbnet/*.c usbnet/*.h usbnet/sddf/* usbnet/stand/* x1/*.c) v0/guest/net_client_init FORCE
++		$(wildcard usbnet/*.c usbnet/*.h usbnet/sddf/* usbnet/stand/* x1/*.c usb/*.c usb/*.h usb/*.mk usb/meta.py) v0/guest/net_client_init FORCE
+ 	@test -f $(X1_KERNEL) || { echo "no $(X1_KERNEL): build the X1 SDK first (make x1-intel)"; exit 1; }
+ 	@mkdir -p $(USBNET_SYS) $(USBNET_OUT)
+ 	@[ ! $(X1_KERNEL) -nt $(USBNET_SYS)/loader.img ] || rm -f $(USBNET_SYS)/loader.img
+diff --git a/scripts/x1/steps/usbnet.json b/scripts/x1/steps/usbnet.json
+index ce237cf..8cdbe6d 100644
+--- a/scripts/x1/steps/usbnet.json
++++ b/scripts/x1/steps/usbnet.json
+@@ -1,12 +1,52 @@
+ [
+- {"name": "seL4 boot finished", "expect": "Booting all finished"},
+- {"name": "usb PD up", "expect": "USBNET\\|driver PD up", "timeout": 30},
+- {"name": "VMM starts the guest", "expect": "starting guest in long mode at 0x[0-9a-f]+"},
+- {"name": "USB adapter link up", "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)", "timeout": 60},
+- {"name": "guest got DHCP lease (USB net)", "expect": "lease of 10\\.0\\.2\\.15 obtained", "timeout": 60},
+- {"name": "login prompt", "expect": "login: ", "send": "root\n"},
+- {"name": "shell prompt", "expect": "# ", "send": "ping -c 3 -W 3 10.0.2.2 && echo NET_PING_OK_$((40+2))\n"},
+- {"name": "ping to host gateway 10.0.2.2", "expect": "NET_PING_OK_42", "timeout": 40, "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"},
+- {"name": "HTTP GET to host server (TCP)", "expect": "UNO_V0_HTTP_{TOKEN}", "timeout": 40, "send": "wget -q -T 20 -O /dev/null http://10.0.2.2:{HTTP_PORT}/big && echo HTTP_BIG_OK_$((5+5))\n"},
+- {"name": "second TCP transfer", "expect": "HTTP_BIG_OK_10", "timeout": 60}
+-]
++ {
++  "name": "seL4 boot finished",
++  "expect": "Booting all finished"
++ },
++ {
++  "name": "usb PD up",
++  "expect": "USBNET\\|driver PD up",
++  "timeout": 30
++ },
++ {
++  "name": "USB adapter link up",
++  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)",
++  "timeout": 60
++ },
++ {
++  "name": "VMM starts the guest",
++  "expect": "starting guest in long mode at 0x[0-9a-f]+"
++ },
++ {
++  "name": "guest got DHCP lease (USB net)",
++  "expect": "lease of 10\\.0\\.2\\.15 obtained",
++  "timeout": 60
++ },
++ {
++  "name": "login prompt",
++  "expect": "login: ",
++  "send": "root\n"
++ },
++ {
++  "name": "shell prompt",
++  "expect": "# ",
++  "send": "ping -c 3 -W 3 10.0.2.2 && echo NET_PING_OK_$((40+2))\n"
++ },
++ {
++  "name": "ping to host gateway 10.0.2.2",
++  "expect": "NET_PING_OK_42",
++  "timeout": 40,
++  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"
++ },
++ {
++  "name": "HTTP GET to host server (TCP)",
++  "expect": "UNO_V0_HTTP_{TOKEN}",
++  "timeout": 40,
++  "send": "wget -q -T 20 -O /dev/null http://10.0.2.2:{HTTP_PORT}/big && echo HTTP_BIG_OK_$((5+5))\n"
++ },
++ {
++  "name": "second TCP transfer",
++  "expect": "HTTP_BIG_OK_10",
++  "timeout": 60
++ }
++]
+\ No newline at end of file
+diff --git a/usbnet/stand/meta.py b/usbnet/stand/meta.py
+index 8cf843c..d0553aa 100644
+--- a/usbnet/stand/meta.py
++++ b/usbnet/stand/meta.py
+@@ -13,6 +13,8 @@
+ # virtio-blk at 00:03.0 keeps IRQ 11 and BAR4 at 0xfebfc000 as in x1/meta.py; usb-net enumerates at full speed
+ # (12 Mb/s). The x86 virtio-blk, COM1 and HPET parts are x1/meta.py's.
+ import argparse
++import importlib.util
++import os
+ import struct
+ import xml.etree.ElementTree as ET
+ from board import BOARDS, add_x86_hpet
+@@ -21,6 +23,12 @@ from importlib.metadata import version
+ 
+ assert version("sdfgen").split(".")[1] == "35", "Unexpected sdfgen version"
+ 
++# A's xHCI host metaprogram (usb/meta.py): add_usb_host() maps the controller and writes .usb_driver_config
++_usb_spec = importlib.util.spec_from_file_location(
++    "usb_meta", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "usb", "meta.py"))
++usb_meta = importlib.util.module_from_spec(_usb_spec)
++_usb_spec.loader.exec_module(usb_meta)
++
+ ProtectionDomain = SystemDescription.ProtectionDomain
+ VirtualMachine = SystemDescription.VirtualMachine
+ MemoryRegion = SystemDescription.MemoryRegion
+@@ -51,6 +59,11 @@ USB_VADDR_TX_DATA = 0x6100_0000     # the client's TX data region (added after r
+ USB_VADDR_RX_DMA = 0x6200_0000
+ USB_VADDR_DMA_POOL = 0x6300_0000
+ USB_VADDR_STATUS = 0x6400_0000
++USB_VADDR_XHCI_DMA = 0x6500_0000    # the xHCI host's own DMA (rings, contexts, scratchpads; usb/xhci.c)
++XHCI_DMA_PADDR = 0x7A20_0000
++XHCI_DMA_SIZE = 0x10_0000
++XHCI_IRQ_CH = 16                    # the usb PD's channel for the controller's interrupt
++XHCI_CFG_IOPORT_ID = 2              # the usb PD's I/O port id for 0xCF8..0xCFF
+ 
+ POLICY = {"ecm": 0, "rndis": 1, "only-ecm": 2, "only-rndis": 3}  # usbnet_policy_t
+ 
+@@ -156,7 +169,11 @@ def generate(sdf, sddf, board, sdf_file, output_dir, partition, policy, tick_ms,
+     status_mr = MemoryRegion(sdf, "usbnet_status", 0x1000)
+     sdf.add_mr(status_mr)
+     usb.add_map(Map(status_mr, USB_VADDR_STATUS, "rw"))
+-    x86_xhci(sdf, usb, xhci_bar, xhci_irq)
++    # the controller: BAR 0 (uncached), INTx on the IOAPIC, PCI config ports, the host's DMA region
++    usb_drv_config = usb_meta.add_usb_host(sdf, usb, bar=xhci_bar, bdf="00:02.0", irq=f"ioapic:{xhci_irq}",
++                                           mmio_size=XHCI_MMIO_SIZE, mmio_vaddr=USB_VADDR_XHCI,
++                                           dma_paddr=XHCI_DMA_PADDR, dma_size=XHCI_DMA_SIZE, dma_vaddr=USB_VADDR_XHCI_DMA,
++                                           irq_ch=XHCI_IRQ_CH, cfg_ioport_id=XHCI_CFG_IOPORT_ID, ioapic_vector=1)
+ 
+     # Block subsystem
+     blk_driver = ProtectionDomain("blk_driver", "blk_driver.elf", priority=200)
+@@ -210,7 +227,9 @@ def generate(sdf, sddf, board, sdf_file, output_dir, partition, policy, tick_ms,
+                         (USB_VADDR_DMA_POOL, USB_DMA_POOL_PADDR, USB_DMA_POOL_SIZE),
+                         [(USB_VADDR_TX_DATA, tx_paddr, tx_size)])
+     write_usbh_config(f"{output_dir}/usbh_config.data", (USB_VADDR_XHCI, xhci_bar, XHCI_MMIO_SIZE),
+-                      irq_ch=16, pci_bdf=(0, 2, 0), cfg_port=0xCF8)
++                      irq_ch=XHCI_IRQ_CH, pci_bdf=(0, 2, 0), cfg_port=0xCF8)   # the null host's section
++    with open(f"{output_dir}/usb_driver.data", "wb") as f:                     # A's xHCI host's section
++        f.write(usb_drv_config)
+     print(f"[usbnet meta] policy {policy}, xHCI BAR {xhci_bar:#x} IRQ pin {xhci_irq}, client MAC {client_mac}, "
+           f"TX data {TX_DATA_MR} paddr {tx_paddr:#x} size {tx_size:#x}, tick {tick_ms} ms")
+ 
+diff --git a/usbnet/stand/stand.mk b/usbnet/stand/stand.mk
+index fc3bae8..9845924 100644
+--- a/usbnet/stand/stand.mk
++++ b/usbnet/stand/stand.mk
+@@ -65,6 +65,7 @@ include $(SERIAL_COMPONENTS)/serial_components.mk
+ include ${SDDF}/drivers/blk/${BLK_DRIV_DIR}/blk_driver.mk
+ include $(BLK_COMPONENTS)/blk_components.mk
+ include $(NET_COMPONENTS)/network_components.mk
++include $(USBNET_SRC)/../usb/usbh_xhci.mk
+ include $(USBNET_SRC)/sddf/usbnet_driver.mk
+ include $(LIBVMM)/vmm.mk
+ include $(LIBVMM_TOOLS)/linux/blk/blk_init.mk
+@@ -101,7 +102,11 @@ $(SYSTEM_FILE): $(METAPROGRAM) $(IMAGES)
+ 	$(OBJCOPY) --update-section .vmm_config=vmm_CLIENT_VMM.data client_vmm.elf
+ 	$(OBJCOPY) --update-section .net_driver_config=net_driver.data usbnet_driver.elf
+ 	$(OBJCOPY) --update-section .usbnet_config=usbnet_config.data usbnet_driver.elf
++ifeq ($(USBH_OBJS),usbnet/usbh_null.o)
+ 	$(OBJCOPY) --update-section .usbh_config=usbh_config.data usbnet_driver.elf
++else
++	$(OBJCOPY) --update-section .usb_driver_config=usb_driver.data usbnet_driver.elf
++endif
+ 	$(OBJCOPY) --update-section .timer_client_config=timer_client_usb.data usbnet_driver.elf
+ 	$(OBJCOPY) --update-section .net_virt_rx_config=net_virt_rx.data network_virt_rx.elf
+ 	$(OBJCOPY) --update-section .net_virt_tx_config=net_virt_tx.data network_virt_tx.elf

@@ -1,0 +1,15 @@
+[
+  {"name": "seL4 kernel up (SVM enabled)", "expect": "svm: rev \\d+, \\d+ ASIDs"},
+  {"name": "AMD-Vi on, DMA denied by default", "expect": "AMD-Vi \\d+: enabled, DMA of every device is denied"},
+  {"name": "AMD-Vi interrupt remapping on", "expect": "AMD-Vi: interrupt remapping on"},
+  {"name": "seL4 boot finished", "expect": "Booting all finished"},
+  {"name": "VMM reads the real device (host 00:07.0, virtio-blk)", "expect": "P1PT\\|device 00:07\\.0 vendor 0x1af4 device 0x1042"},
+  {"name": "VMM gives it to the guest (shadow config, BAR in NPT, INTx)", "expect": "P1PT\\|guest sees it at 00:05\\.0, BAR4 at GPA 0x40070000"},
+  {"name": "VMM starts the guest (AMD SVM)", "expect": "starting guest in long mode at 0x[0-9a-f]+ \\(AMD SVM\\)"},
+  {"name": "guest driver binds the passed-through disk", "expect": "virtio_blk virtio\\d+: \\[vda\\]", "timeout": 150},
+  {"name": "login prompt", "expect": "login: ", "timeout": 300, "send": "root\n"},
+  {"name": "shell prompt", "expect": "# ", "send": "L=$(for d in /sys/bus/pci/devices/*; do echo $(basename $d)=$(cat $d/vendor):$(cat $d/device); done); echo \"$L\"; case \"$L\" in *0x8086:0x29c0*|*0x8086:0x2918*|*0x8086:0x2922*|*0x8086:0x2930*|*0x1022:*) echo P1_FOREIGN_BDF_SEEN;; *) [ ! -e /sys/bus/pci/devices/0000:00:07.0 ] && [ \"$(echo \"$L\" | grep -c 0x1af4:0x1042)\" = 1 ] && echo \"$L\" | grep -q '^0000:00:05.0=0x1af4:0x1042$' && echo P1_ONLY_OWN_BDF_{TOKEN};; esac\n"},
+  {"name": "(b) guest sees only its own device: no host BDF, no host bridge/LPC/AHCI/SMBus/IOMMU", "expect": "P1_ONLY_OWN_BDF_{TOKEN}", "timeout": 30, "send": "yes UNO_P1_{TOKEN} | head -c 1048576 > /tmp/w && dd if=/tmp/w of=/dev/vda bs=65536 seek=16 conv=fsync 2>/dev/null && sync && echo 3 > /proc/sys/vm/drop_caches && dd if=/dev/vda of=/tmp/r bs=65536 skip=16 count=16 2>/dev/null && A=$(sha256sum < /tmp/w | cut -c1-64) && B=$(sha256sum < /tmp/r | cut -c1-64) && [ \"$A\" = \"$B\" ] && echo P1_PT_SUM_OK_$A\n"},
+  {"name": "1 MiB written to the device by DMA, page cache dropped, read back by DMA: sha256 matches", "expect": "P1_PT_SUM_OK_[0-9a-f]{64}", "timeout": 120, "send": "N=$(awk '$1==\"11:\" {print $2}' /proc/interrupts); grep -E '^ *11:' /proc/interrupts; [ \"${N:-0}\" -gt 0 ] && echo P1_PT_IRQS_$N\n"},
+  {"name": "completions came as interrupts (guest GSI 11 count > 0)", "expect": "P1_PT_IRQS_[1-9][0-9]*", "timeout": 30}
+]

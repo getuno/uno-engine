@@ -1,0 +1,12 @@
+[
+  {"name": "seL4 kernel up (SVM enabled)", "expect": "svm: rev \\d+, \\d+ ASIDs"},
+  {"name": "AMD-Vi on, DMA denied by default", "expect": "AMD-Vi \\d+: enabled, DMA of every device is denied"},
+  {"name": "AMD-Vi interrupt remapping on", "expect": "AMD-Vi: interrupt remapping on"},
+  {"name": "seL4 boot finished", "expect": "Booting all finished"},
+  {"name": "VMM reads the passed-through device (host 00:07.0)", "expect": "P1PT\\|device 00:07\\.0 vendor 0x1af4"},
+  {"name": "VMM sees its interrupt line", "expect": "P1PT\\|interrupt line \\d+ pin \\d+"},
+  {"name": "VMM starts the guest (AMD SVM)", "expect": "starting guest in long mode at 0x[0-9a-f]+ \\(AMD SVM\\)"},
+  {"name": "login prompt", "expect": "login: ", "timeout": 120, "send": "root\n"},
+  {"name": "shell prompt", "expect": "# ", "send": "echo P1_SHELL_$((40+2))\n"},
+  {"name": "guest shell works", "expect": "P1_SHELL_42", "timeout": 30}
+]

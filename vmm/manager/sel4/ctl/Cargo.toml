@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-ctl-test"
+license = "GPL-3.0-or-later"
+description = "uno-vmm M1: test controller PD — drives the VM manager over the uno-ctl protocol through real shared pages"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+sel4 = { path = "../../../vendor/spark/vendor/cells/rust-sel4/rust-sel4-dbe6445d56059ed9a757e53c7137892aece1d179/crates/sel4", default-features = false, features = ["state", "non-thread-local-state", "single-threaded"] }
+# testkit: the request generators and the PRNG of the host fuzz tests. Built by its own cargo
+# invocation (-p uno-ctl-test), so the feature never reaches the manager's build of uno-ctl.
+uno-ctl = { path = "../../uno-ctl", features = ["testkit"] }
+
+[features]
+# compiles manager/sel4/mgr/src/k.rs too, which has this feature (P2: the IOMMU event log); never on here
+amd-vi = []

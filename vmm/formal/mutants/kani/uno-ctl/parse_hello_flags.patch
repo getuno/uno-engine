@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..17580b7 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -885,7 +885,6 @@ fn rings_ok(disk: u32, net: u32, disk2: u32) -> Result<(), Bad> {
+ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result<Command, Bad> {
+     match op {
+         Opcode::Hello => {
+-            no_flags(flags)?;
+             no_target(hdr)?;
+             Ok(Command::Hello)
+         }

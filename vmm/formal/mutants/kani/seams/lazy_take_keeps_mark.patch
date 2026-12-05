@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/lazy.rs b/manager/sel4/mgr/src/lazy.rs
+index 75174d4..8a15cb2 100644
+--- a/manager/sel4/mgr/src/lazy.rs
++++ b/manager/sel4/mgr/src/lazy.rs
+@@ -48,7 +48,7 @@ impl Deferred {
+     pub fn take(&mut self, g: u32) -> bool {
+         match at(g).and_then(|(w, bit)| self.0.get_mut(w).map(|x| (x, bit))) {
+             Some((x, bit)) if *x & bit != 0 => {
+-                *x &= !bit;
++                let _ = x;
+                 true
+             }
+             _ => false,

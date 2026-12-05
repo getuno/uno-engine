@@ -1,0 +1,15 @@
+Mutant of kernel-patches/vtx/0013 (scripts/vtx/dl-mutants.sh): no-dl-at-vmenter
+
+diff --git a/src/arch/x86/c_traps.c b/src/arch/x86/c_traps.c
+index 912cf35..adef27e 100644
+--- a/src/arch/x86/c_traps.c
++++ b/src/arch/x86/c_traps.c
+@@ -116,7 +116,7 @@ void NORETURN slowpath(syscall_t syscall)
+ #endif
+ #ifdef CONFIG_X86_VTX_DEADLINE
+             /* uno-vmm: a deadline that has already passed ends the VMEnter right here */
+-            vtx_deadline_resume(NODE_STATE(ksCurThread));
++            /* MUTANT: no check of a passed deadline at VMEnter */
+ #endif
+             restore_user_context();
+         }

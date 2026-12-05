@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-builder"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark preview builder (docs/PREVIEW_BUILDER.md): takes a participant's source (one JS/Python/wasm file or a tar.gz of a folder), unpacks it under limits, builds it with the repository's toolchains (tools/js, tools/py) in a limited subprocess, sends the binary through spark-signer's only signing path (deploy check, pinned compiler under limits, signature) and hands back what Gateway::deploy_signed takes. Library for spark-serve, CLI for debugging and smoke tests."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "spark-builder"
+path = "src/main.rs"
+
+[dependencies]
+spark-signer = { path = "../spark-signer" }
+spark-deploy = { path = "../spark-deploy", default-features = false }
+spark-manifest = { path = "../spark-manifest" }
+# Bundle (the version's read-only file tree): the type Gateway::deploy_signed takes. With Wasmtime
+# and components: the build-time probe of shared-runtime apps (docs/SHARED_RUNTIME.md) runs the
+# runtime's loader on this host.
+spark-core = { path = "../spark-core", features = ["wasmtime", "component"] }
+spark-proto = { path = "../spark-proto" }
+# Native Wasmtime (std: threads, signals) for the probe, as in spark-gw.
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std"] }
+sha2 = "0.10"
+libc = "0.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+# The end-to-end test deploys what the builder made into an in-process gateway and calls it.
+spark-gw = { path = "../spark-gw" }
+# Test fixtures in the text format (the compile bomb, a module with a start function).
+wat = "~1.258"

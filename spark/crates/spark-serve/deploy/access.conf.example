@@ -1,0 +1,13 @@
+# /etc/spark-serve/access.conf (0640 root:spark-serve). Re-read on `systemctl reload spark-serve`;
+# a file with an error is refused whole and the previous one stays in force.
+#
+# One line per token. Only the sha256 of the token is here; the token itself is shown once by
+#   spark-serve token --account <n> [--apps <n>] [--label <word>] --append /etc/spark-serve/access.conf
+#
+# token <sha256 hex> account=<n> [apps=<n, default 3>] [plan=free] [label=<word>]
+#token 3f1c…(64 hex)… account=1 apps=3 label=team-alpha
+
+# Kill switches (take effect on reload, no restart):
+#disable app <name>
+#disable account <n>
+#disable all

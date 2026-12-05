@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-machine-rules"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "The rules of env.UNO (Uno machines for Spark apps, docs/AI_NODE.md) that need no state: routes, the checks of a run, the ceilings, what of an API answer an app gets and the refusals. no_std + alloc: used by the gateway on the VPS and by the seL4 node's manager."
+
+[dependencies]
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

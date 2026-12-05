@@ -1,0 +1,53 @@
+From 8fd4d44d116c79cde8e0018fbde903310be1e633 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 07:59:06 +0200
+Subject: [PATCH] x86: ACPI FADT may allow MSI (acpi_guest_msi)
+
+The FADT says "MSI not supported", and Linux then never enables MSI or MSI-X on any device.
+None of libvmm's virtual devices has MSI, but a passed-through device with MSI-X does: a VMM
+that gives one to the guest sets acpi_guest_msi before the ACPI tables are built. Unset (the
+default), the FADT is as before.
+
+uno-vmm P2 (MSI-X of a passed-through device).
+---
+ include/libvmm/arch/x86_64/acpi.h | 6 ++++++
+ src/arch/x86_64/acpi.c            | 5 ++++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/include/libvmm/arch/x86_64/acpi.h b/include/libvmm/arch/x86_64/acpi.h
+index e5d1165..1f872e8 100644
+--- a/include/libvmm/arch/x86_64/acpi.h
++++ b/include/libvmm/arch/x86_64/acpi.h
+@@ -310,3 +310,9 @@ size_t xsdp_build(struct xsdp *xsdp, uint64_t xsdt_gpa);
+ // Returns GPA of the XSDP and the sum of the tables' size in bytes will be written to `num_bytes_used`
+ // Returns 0 and `num_bytes_used` will be 0 if out of guest memory
+ uint64_t acpi_build_all(uint64_t acpi_gpa_start, void *dsdt_blob, uint64_t dsdt_blob_size, uint64_t *num_bytes_used);
++
++/* The FADT tells the guest that MSI is not supported (none of libvmm's virtual devices has MSI or MSI-X)
++ * unless this is set before the ACPI tables are built (linux_setup_images): a VMM that gives the guest a
++ * passed-through device with MSI-X sets it (uno-vmm P2). */
++#include <stdbool.h>
++extern bool acpi_guest_msi;
+diff --git a/src/arch/x86_64/acpi.c b/src/arch/x86_64/acpi.c
+index f12ba87..413df5e 100644
+--- a/src/arch/x86_64/acpi.c
++++ b/src/arch/x86_64/acpi.c
+@@ -348,7 +348,7 @@ size_t fadt_build(struct fadt *fadt, uint64_t dsdt_gpa, uint64_t facs_gpa)
+     fadt->SCI_Interrupt = ACPI_SCI_IRQ_PIN;
+ 
+     fadt->BootArchitectureFlags =
+-        BIT(1) /* Support PS/2 KB+M */ | BIT(3) /* MSI not supported */ | BIT(2) /* No ISA VGA */;
++        BIT(1) /* Support PS/2 KB+M */ | (acpi_guest_msi ? 0 : BIT(3)) /* MSI not supported */ | BIT(2) /* No ISA VGA */;
+ 
+     fadt->SMI_CommandPort = SMI_CMD_PIO_ADDR;
+     fadt->AcpiEnable = ACPI_ENABLE;
+@@ -538,3 +538,6 @@ uint64_t acpi_build_all(uint64_t acpi_gpa_start, void *dsdt_blob, uint64_t dsdt_
+     *num_bytes_used = acpi_builder.size;
+     return xsdp.gpa;
+ }
++
++/* uno-vmm: see acpi.h */
++bool acpi_guest_msi;
+-- 
+2.43.0
+

@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-gw"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Spark gateway (dev build): executes host calls per tariff, meters invocations, runs modules in-process"
+
+[dependencies]
+spark-proto = { path = "../spark-proto", features = ["std"] }
+# edgecheck: the node clock's agreement rule (GAPS D5)
+uno-clock = { path = "../uno-clock" }
+uno-machine-rules = { path = "../uno-machine-rules" }
+# Clean exit IP on the node: the guard's figures as the node reads them (GAPS S4)
+spark-exit-guard = { path = "../spark-exit-guard" }
+spark-bmsg = { path = "../spark-bmsg" }
+spark-core = { path = "../spark-core", features = ["wasmtime", "component"] }
+# The suites drive the deploy path (check, then compile); the gateway itself only loads artifacts.
+spark-deploy = { path = "../spark-deploy", default-features = false }
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+url = "2"
+# Clean exit IP (src/exit_ip.rs): Proxy-Authorization for a plain-http request through the address.
+base64 = "0.22"
+# Clean exit IP: the roots for TLS inside our CONNECT tunnel, the same set ureq uses.
+webpki-roots = "0.26"
+sha2 = "0.10"
+# Thread CPU time for the in-process meter (`exec::thread_cpu_us`).
+libc = "0.2"
+spark-link = { path = "../spark-link", features = ["std"] }
+spark-seal = { path = "../spark-seal" }
+# Verification of signed manifests: the same code the cell manager runs (docs/ARTIFACT_SIGNING.md).
+spark-manifest = { path = "../spark-manifest" }
+# The builder's side, for the dev harness and the suites in src/main.rs only (TEST key). The
+# library (src/lib.rs) does not use it: a production gateway is built without it.
+spark-signer = { path = "../spark-signer" }
+# ACME for the seL4 node's own certificate (src/acme.rs): the account key (ES256), the node's
+# request and the issued leaf read back (names, validity).
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }

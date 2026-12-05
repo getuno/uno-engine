@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..7d35b21 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -485,7 +485,7 @@ pub fn net_room(head: u16, tail: u16) -> Option<u32> {
+ 
+ /// Byte offset in the window of entry `index` of the queue at `queue` (one of the four `NET_*_OFF`).
+ pub fn net_entry_offset(queue: u64, index: u16) -> u64 {
+-    queue + NET_Q_ENTRIES + u64::from(u32::from(index) % NET_QUEUE_CAP) * NET_DESC_SIZE as u64
++    queue + NET_Q_ENTRIES + u64::from(u32::from(index)) * NET_DESC_SIZE as u64
+ }
+ 
+ /// Which data area a descriptor's offset is in.

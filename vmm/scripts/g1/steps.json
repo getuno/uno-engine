@@ -1,0 +1,4 @@
+[
+ {"name": "benchmark root task up", "expect": "G1 BENCH START"},
+ {"name": "benchmarks finished",    "expect": "G1 BENCH DONE", "timeout": 280}
+]

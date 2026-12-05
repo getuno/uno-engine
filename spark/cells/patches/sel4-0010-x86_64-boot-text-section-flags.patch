@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Sat, 5 Dec 2026 03:45:00 +0000
+Subject: [PATCH] x86_64: mark .boot.text in head.S allocatable and executable
+
+head.S opens .boot.text with a bare ".section .boot.text". GNU as gives a
+section it does not know no flags, so the object gets a non-alloc
+.boot.text holding _entry_64/_entry_ap64, while the C boot code
+(BOOT_CODE) and machine_asm.S put theirs in an "ax" .boot.text. The
+binutils of Ubuntu 24.04 (2.42-4ubuntu2.x) refuse to link that:
+
+  relocation R_X86_64_PLT32 against symbol `boot_sys' in non-alloc
+  section `.boot.text'
+
+Give both sections in head.S the same flags as machine_asm.S does; only
+the section flags in head.o change, the code does not.
+---
+ src/arch/x86/64/head.S | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/arch/x86/64/head.S b/src/arch/x86/64/head.S
+--- a/src/arch/x86/64/head.S
++++ b/src/arch/x86/64/head.S
+@@ -356,7 +356,7 @@
+ _boot_pd:
+     .fill 16384
+ 
+-.section .boot.text
++.section .boot.text, "ax"
+ 
+ BEGIN_FUNC(_entry_64)
+     /* Update our stack pointer. */
+@@ -438,7 +438,7 @@
+ .global boot_cpu_end
+ boot_cpu_end:
+ 
+-.section .boot.text
++.section .boot.text, "ax"
+ 
+ BEGIN_FUNC(_entry_ap64)
+     /* Get the index of this cpu. */
+-- 
+2.42

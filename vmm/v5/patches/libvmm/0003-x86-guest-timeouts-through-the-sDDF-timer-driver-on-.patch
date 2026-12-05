@@ -1,0 +1,214 @@
+From 43cb6811dbb6646495b57c0a3c9f58071833ab4d Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 14:27:44 -0300
+Subject: [PATCH 3/5] x86: guest timeouts through the sDDF timer driver on AMD
+ SVM
+
+SVM has no VMX preemption timer. Guest timeouts (local APIC timer, HPET
+comparators) are armed in the sDDF timer driver, which notifies the VMM
+and thereby interrupts the running VCPU; guest_time_handle_notification()
+routes that channel. The driver is only re-armed when the soonest
+deadline moves earlier, never closer than 20 us; overdue timeouts are
+serviced after every VM exit. Callbacks never run from the request path.
+One more timeout slot for timers of the VMM itself.
+---
+ include/libvmm/arch/x86_64/guest_time.h |   9 +-
+ src/arch/x86_64/guest_time.c            | 128 +++++++++++++++++++++++-
+ 2 files changed, 135 insertions(+), 2 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/guest_time.h b/include/libvmm/arch/x86_64/guest_time.h
+index f2e65da..1f3bb7a 100644
+--- a/include/libvmm/arch/x86_64/guest_time.h
++++ b/include/libvmm/arch/x86_64/guest_time.h
+@@ -35,4 +35,11 @@ bool guest_time_cancel_timeout(guest_timeout_handle_t handle);
+ void guest_time_handle_timer_ntfn(void);
+ 
+ /* Recompute the next time out based on the current wall clock time. */
+-void guest_time_maintenance(void);
+\ No newline at end of file
++void guest_time_maintenance(void);
++
++#if defined(CONFIG_X86_SVM)
++/* AMD SVM: guest timeouts are delivered by the sDDF timer driver as notifications on the timer
++ * channel given to initialise_guest_time(). Call this from notified(); returns true if `ch` was
++ * that channel (and the due timeouts have been serviced). */
++bool guest_time_handle_notification(microkit_channel ch);
++#endif
+\ No newline at end of file
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index bf7172a..c18f840 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -9,6 +9,9 @@
+ #include <microkit.h>
+ #include <sddf/util/util.h>
+ #include <sddf/timer/client.h>
++#if defined(CONFIG_X86_SVM)
++#include <sddf/util/si_units.h>
++#endif
+ #include <libvmm/guest.h>
+ #include <libvmm/util/util.h>
+ #include <libvmm/arch/x86_64/tsc.h>
+@@ -25,7 +28,12 @@
+ #define IA32_VMX_MISC 0x485
+ 
+ /* Enough for local APIC timer + 3 HPET comparators, increase this if you add more timer devices. */
++#if defined(CONFIG_X86_SVM)
++/* + 1 for a timer of the VMM itself (uno-vmm V5 debug heartbeat) */
++#define MAX_CONCURRENT_TIMEOUT 5
++#else
+ #define MAX_CONCURRENT_TIMEOUT 4
++#endif
+ 
+ typedef struct virtual_timer_time_out {
+     bool valid;
+@@ -43,6 +51,13 @@ struct guest_timekeeping {
+     /* VMX-preemption timer only ticks after 2^vmx_timer_shift TSC ticks */
+     uint8_t vmx_timer_shift;
+ 
++#if defined(CONFIG_X86_SVM)
++    /* AMD SVM has no preemption timer: the sDDF timer driver (a PD) notifies the VMM, which
++     * interrupts the running VCPU. This is the deadline the driver currently has for us
++     * (UINT64_MAX: none). The driver keeps one timeout per client and a new one replaces it. */
++    uint64_t armed_expiry_tsc;
++#endif
++
+     /* What is the timer state when it was last primed? */
+     bool timer_primed;
+     uint64_t tsc_at_timer_prime;
+@@ -68,7 +83,11 @@ bool initialise_guest_time(microkit_channel timer_ch)
+         of the timestamp counter (TSC). Specifically, the VMX-preemption timer (if it is active) counts down by 1 every
+         time bit X in the TSC changes due to a TSC increment.
+     */
++#if defined(CONFIG_X86_SVM)
++    guest_timekeeping.armed_expiry_tsc = UINT64_MAX;
++#else
+     guest_timekeeping.vmx_timer_shift = microkit_vcpu_x86_read_msr(0, IA32_VMX_MISC) & 0x1f;
++#endif
+ 
+     guest_timekeeping.valid = true;
+     return true;
+@@ -137,6 +156,112 @@ static void guest_time_service_timeouts(void)
+     }
+ }
+ 
++#if defined(CONFIG_X86_SVM)
++/* Do not ask the timer driver for less than this: an HPET comparator written slightly in the
++ * past only fires after the counter wraps. Overdue timeouts are serviced by the VMM itself
++ * (guest_time_maintenance() after every VM exit), so this only delays an idle guest a bit. */
++#define SVM_MIN_TIMEOUT_NS 20000
++
++/* Make sure the timer driver will notify us no later than the soonest guest deadline. */
++static void svm_arm_soonest(void)
++{
++    int idx = guest_time_get_soonest_absolute_expiry_tsc();
++    if (idx == -1) {
++        /* Nothing to wait for; a pending driver timeout just produces a spurious notification. */
++        return;
++    }
++    uint64_t expiry = guest_timekeeping.timeouts[idx].absolute_expiry_tsc;
++    uint64_t now = guest_time_tsc_now();
++    if (guest_timekeeping.armed_expiry_tsc <= expiry && guest_timekeeping.armed_expiry_tsc > now) {
++        /* An earlier or equal deadline is already armed; its notification re-arms. */
++        return;
++    }
++    uint64_t delta_tsc = expiry > now ? expiry - now : 0;
++    /* no 128-bit division in the freestanding VMM; exact for TSC rates below 18 GHz */
++    uint64_t ns = (delta_tsc / guest.tsc_hz) * NS_IN_S + ((delta_tsc % guest.tsc_hz) * NS_IN_S) / guest.tsc_hz;
++    if (ns < SVM_MIN_TIMEOUT_NS) {
++        ns = SVM_MIN_TIMEOUT_NS;
++    }
++    sddf_timer_set_timeout(guest_timekeeping.timer_ch, ns);
++    guest_timekeeping.armed_expiry_tsc = expiry;
++}
++
++/* Run the callbacks of all timeouts that are due, without complaining if there are none
++ * (notifications can be early or stale). */
++static void svm_service_due(void)
++{
++    uint64_t tsc_now = guest_time_tsc_now();
++    for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++        if (guest_timekeeping.timeouts[i].valid && guest_timekeeping.timeouts[i].absolute_expiry_tsc <= tsc_now) {
++            guest_timekeeping.timeouts[i].valid = false;
++            guest_timekeeping.timeouts[i].callback_fn(guest_timekeeping.timeouts[i].cookie);
++        }
++    }
++}
++
++void guest_time_maintenance(void)
++{
++    guest_time_user_error_check();
++    svm_service_due();
++    svm_arm_soonest();
++}
++
++guest_timeout_handle_t guest_time_request_timeout(uint64_t tsc_delta, guest_timeout_callback_t callback_fn,
++                                                  size_t cookie)
++{
++    guest_time_user_error_check();
++
++    int free_slot = 0;
++    for (; free_slot < MAX_CONCURRENT_TIMEOUT; free_slot++) {
++        if (!guest_timekeeping.timeouts[free_slot].valid) {
++            break;
++        }
++    }
++    if (free_slot == MAX_CONCURRENT_TIMEOUT) {
++        return -1;
++    }
++
++    guest_timekeeping.timeouts[free_slot].absolute_expiry_tsc = guest_time_tsc_now() + tsc_delta;
++    guest_timekeeping.timeouts[free_slot].callback_fn = callback_fn;
++    guest_timekeeping.timeouts[free_slot].cookie = cookie;
++    guest_timekeeping.timeouts[free_slot].valid = true;
++
++    /* Only arm here: callbacks may call us, so they never run from this path. */
++    svm_arm_soonest();
++    return free_slot;
++}
++
++bool guest_time_cancel_timeout(guest_timeout_handle_t handle)
++{
++    guest_time_user_error_check();
++
++    if (handle >= MAX_CONCURRENT_TIMEOUT || handle == TIMEOUT_HANDLE_INVALID) {
++        return false;
++    }
++    if (!guest_timekeeping.timeouts[handle].valid) {
++        return false;
++    }
++    guest_timekeeping.timeouts[handle].valid = false;
++    return true;
++}
++
++void guest_time_handle_timer_ntfn(void)
++{
++    guest_time_user_error_check();
++    guest_timekeeping.armed_expiry_tsc = UINT64_MAX;
++    svm_service_due();
++    svm_arm_soonest();
++}
++
++bool guest_time_handle_notification(microkit_channel ch)
++{
++    if (!guest_timekeeping.valid || ch != guest_timekeeping.timer_ch) {
++        return false;
++    }
++    guest_time_handle_timer_ntfn();
++    return true;
++}
++#else /* !CONFIG_X86_SVM */
+ static void guest_time_set_timeout(uint64_t tsc_delta)
+ {
+     guest_timekeeping.tsc_ticks_to_timeout = tsc_delta;
+@@ -237,4 +362,5 @@ void guest_time_handle_timer_ntfn(void)
+     vmx_timer_off();
+     guest_time_service_timeouts();
+     guest_time_maintenance();
+-}
+\ No newline at end of file
++}
++#endif /* !CONFIG_X86_SVM */
+-- 
+2.50.0
+

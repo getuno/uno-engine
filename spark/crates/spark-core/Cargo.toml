@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-core"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Spark S0: platform-independent WASM runner + benchmarks (no_std + alloc)"
+
+[dependencies]
+spark-proto = { path = "../spark-proto" }
+wasmi = { version = "2.0.0", default-features = false, features = ["stable", "validate", "libm"] }
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime"], optional = true }
+
+# On x86_64-unknown-none LLVM does not turn wasmi's handler-to-handler calls into
+# tail calls (stack overflow observed in S0) -> use the loop dispatcher there.
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
+wasmi = { version = "2.0.0", default-features = false, features = ["portable-dispatch"] }
+
+[features]
+default = []
+wasmtime = ["dep:wasmtime"]
+# Component model + WASI 0.2 host (wasi:http, JS via StarlingMonkey, Python via CPython):
+# docs/COMPONENTS.md. Off for the seL4 PD until it is needed there; builds without std.
+component = ["wasmtime", "wasmtime/component-model"]
+# seL4 cell only: the engine's epoch counter lives where the embedder says (the cell's mailbox
+# page, advanced by the cell manager). Needs the patched Wasmtime of cell-system/patches.
+external-epoch = ["wasmtime"]
+
+[dev-dependencies]
+spark-deploy = { path = "../spark-deploy" }
+wat = "~1.258"
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std"] }

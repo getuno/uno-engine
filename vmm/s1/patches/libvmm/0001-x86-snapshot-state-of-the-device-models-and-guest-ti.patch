@@ -1,0 +1,782 @@
+From af7b913d19fc41baf4b1720ee2f693990c4027ae Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 02:55:58 +0000
+Subject: [PATCH] x86: snapshot state of the device models and guest time
+ (uno-vmm S1)
+
+Guest-visible state of the local APIC, I/O APIC, HPET, CMOS, ACPI PM1, MTRRs and the PCI bus
+as fixed-layout structures (include/libvmm/arch/x86_64/snapshot.h), save and restore functions
+next to each model. Guest time: the guest's TSC is the host TSC plus an offset kept by
+guest_time.c (the VMM writes it into VMCB.TSC_OFFSET); every clock shown to the guest and every
+timeout deadline is in guest TSC ticks, so a restore picks a new offset and nothing else moves.
+Timeout callbacks are named in a snapshot by their index in a closed list, never by address.
+svm_npf_hook: a nested page fault can be handled first by the VMM (lazy restore of guest RAM).
+---
+ dep/sddf                              |   2 +-
+ include/libvmm/arch/x86_64/snapshot.h | 140 ++++++++++++++++++++++++++
+ src/arch/x86_64/acpi.c                |  18 ++++
+ src/arch/x86_64/apic.c                |  40 +++++++-
+ src/arch/x86_64/cmos.c                |  26 ++++-
+ src/arch/x86_64/guest_time.c          | 109 ++++++++++++++++++++
+ src/arch/x86_64/hpet.c                |  66 ++++++++++++
+ src/arch/x86_64/mtrr.c                |  36 ++++++-
+ src/arch/x86_64/svm_fault.c           |  10 ++
+ src/arch/x86_64/virq.c                |  31 ++++++
+ src/pci.c                             | 108 +++++++++++++++++++-
+ 11 files changed, 580 insertions(+), 6 deletions(-)
+ create mode 100644 include/libvmm/arch/x86_64/snapshot.h
+
+diff --git a/dep/sddf b/dep/sddf
+index 1fb8889..8638d07 160000
+--- a/dep/sddf
++++ b/dep/sddf
+@@ -1 +1 @@
+-Subproject commit 1fb88897e84f3634e701c6e4a9fc9fe689ac7fbd
++Subproject commit 8638d074b6b482b737666a6451fbf0ecab1a71b5
+diff --git a/include/libvmm/arch/x86_64/snapshot.h b/include/libvmm/arch/x86_64/snapshot.h
+new file mode 100644
+index 0000000..2d87dfe
+--- /dev/null
++++ b/include/libvmm/arch/x86_64/snapshot.h
+@@ -0,0 +1,140 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * uno-vmm S1: guest-visible state of the x86 device models of libvmm, for memory snapshots of a
++ * guest (docs/S1_X86_SNAPSHOT_DESIGN.md in uno-vmm). Each model copies its state into / out of a
++ * fixed-layout structure; the VMM writes these as records of the snapshot file. What a model
++ * keeps that is VMM configuration (registered handlers, ack functions, sDDF channels) is not part
++ * of the state: a freshly started VMM sets it up identically.
++ *
++ * Rules: save and restore only while the VCPU is stopped and no VM exit is being handled (from
++ * notified(), or after fault_handle() returned), like svm_vcpu_save(). A restore validates what it
++ * is given (sizes, handles, callback numbers) and refuses instead of trusting it: the snapshot
++ * file comes from outside the VMM.
++ *
++ * Guest time: the guest's TSC is the host TSC plus an offset kept by guest_time.c (and written by
++ * the VMM into VMCB.TSC_OFFSET). Every clock the VMM shows the guest (HPET, ACPI PM timer, CMOS,
++ * IA32_TSC, local APIC timer) and every timeout deadline is in guest TSC ticks, so a restore only
++ * has to pick a new offset: the guest's clocks continue from the moment of the snapshot.
++ */
++#pragma once
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <libvmm/arch/x86_64/guest_time.h>
++
++#define S1_DEV_ABI_VERSION 1
++
++/* ---- guest time (guest_time.c) ---- */
++#define S1_TIME_MAX_TIMEOUTS 8
++#define S1_TIME_MAX_CALLBACKS 8
++struct s1_timeout {
++    uint32_t valid;
++    uint32_t callback_id;   /* index into the callback list, see guest_time_register_callback() */
++    uint64_t expiry;        /* in guest TSC ticks */
++    uint64_t cookie;
++};
++struct s1_guest_time_state {
++    uint64_t guest_tsc;     /* the guest's TSC at the snapshot */
++    uint64_t tsc_hz;        /* TSC frequency the guest was told (CPUID 0x15) */
++    uint32_t num_timeouts;
++    uint32_t reserved;
++    struct s1_timeout timeouts[S1_TIME_MAX_TIMEOUTS];
++};
++/* Make a timeout callback nameable in a snapshot. Returns its number, or -1 if the list is full.
++ * The local APIC and HPET timers are registered by libvmm itself. */
++int guest_time_register_callback(guest_timeout_callback_t fn);
++bool guest_time_state_save(struct s1_guest_time_state *s);
++/* Sets the guest's TSC frequency and offset (guest TSC = host TSC + offset, continuing from
++ * s->guest_tsc), the timeouts, and arms the soonest. The caller writes guest_time_tsc_offset()
++ * into the VCPU (VMCB.TSC_OFFSET) after restoring the VCPU itself. */
++bool guest_time_state_restore(const struct s1_guest_time_state *s);
++int64_t guest_time_tsc_offset(void);
++/* The host's TSC (for the VMM's own measurements; guest_time_tsc_now() is the guest's). */
++uint64_t guest_time_host_tsc_now(void);
++
++/* ---- local APIC (apic.c) ---- */
++struct s1_lapic_state {
++    uint32_t regs[1024];                /* the 4 KiB register page of the software local APIC */
++    uint64_t timer_start_scaled;        /* guest TSC / divider when the timer was (re)started */
++    uint32_t timeout_valid;
++    int32_t timeout_handle;
++};
++bool lapic_state_save(struct s1_lapic_state *s);
++bool lapic_state_restore(const struct s1_lapic_state *s);
++
++/* ---- I/O APIC (virq.c) ---- */
++struct s1_ioapic_state {
++    uint32_t selected_reg, ioapicid, ioapicver, ioapicarb;
++    uint64_t ioredtbl[24];
++    uint8_t pin_asserted[24];
++};
++bool ioapic_state_save(struct s1_ioapic_state *s);
++bool ioapic_state_restore(const struct s1_ioapic_state *s);
++
++/* ---- HPET (hpet.c) ---- */
++struct s1_hpet_comparator {
++    uint64_t config;
++    uint32_t current, armed, increment;
++    uint32_t timeout_valid;
++    int32_t timeout_handle;
++    uint32_t irq_registered;
++};
++struct s1_hpet_state {
++    uint64_t general_config, isr;
++    uint32_t frozen_counter, counter_offset;
++    struct s1_hpet_comparator cmp[3];
++};
++bool hpet_state_save(struct s1_hpet_state *s);
++bool hpet_state_restore(const struct s1_hpet_state *s);
++
++/* ---- CMOS (cmos.c), ACPI PM (acpi.c), MTRR (mtrr.c) ---- */
++struct s1_cmos_state {
++    uint64_t latched_abs_seconds;
++    uint8_t select_reg;
++    uint8_t reserved[7];
++    uint8_t registers[128];
++};
++bool cmos_state_save(struct s1_cmos_state *s);
++bool cmos_state_restore(const struct s1_cmos_state *s);
++
++struct s1_acpi_pm_state {
++    uint32_t pm1_enable, pm1_control, pm1_status, reserved;
++};
++bool acpi_pm_state_save(struct s1_acpi_pm_state *s);
++bool acpi_pm_state_restore(const struct s1_acpi_pm_state *s);
++
++struct s1_mtrr_state {
++    uint64_t def_type, fixed_64k, fixed_16k[2], fixed_4k[8];
++    uint64_t var_base[8], var_mask[8];
++};
++bool mtrr_state_save(struct s1_mtrr_state *s);
++bool mtrr_state_restore(const struct s1_mtrr_state *s);
++
++/* ---- PCI bus (src/pci.c): config spaces and the BAR addresses the guest assigned ---- */
++#define S1_PCI_MAX_DEVS 8
++struct s1_pci_dev {
++    uint32_t handle;
++    uint32_t sticky_cmd_bits;
++    uint8_t config[256];
++    uint64_t bar_gpa[6];
++};
++struct s1_pci_state {
++    uint32_t pio_addr_value;
++    uint32_t num_devs;
++    struct s1_pci_dev devs[S1_PCI_MAX_DEVS];
++};
++bool pci_state_save(struct s1_pci_state *s);
++/* Devices must exist in this VMM with the same IDs. BARs the guest assigned get their MMIO
++ * handlers registered (new instance) or moved (restore over a running guest). */
++bool pci_state_restore(const struct s1_pci_state *s);
++
++/* ---- lazy restore (svm_fault.c) ---- */
++/* Called first for every nested page fault; returning true means "handled, retry the
++ * instruction" (e.g. the page was not loaded yet and now is mapped). NULL: no hook. */
++typedef bool (*svm_npf_hook_t)(uint64_t gpa, uint64_t exitinfo1);
++extern svm_npf_hook_t svm_npf_hook;
+diff --git a/src/arch/x86_64/acpi.c b/src/arch/x86_64/acpi.c
+index f12ba87..abe1bde 100644
+--- a/src/arch/x86_64/acpi.c
++++ b/src/arch/x86_64/acpi.c
+@@ -538,3 +538,21 @@ uint64_t acpi_build_all(uint64_t acpi_gpa_start, void *dsdt_blob, uint64_t dsdt_
+     *num_bytes_used = acpi_builder.size;
+     return xsdp.gpa;
+ }
++
++/* ---- uno-vmm S1: snapshot of the ACPI PM1 registers ---- */
++#include <libvmm/arch/x86_64/snapshot.h>
++
++bool acpi_pm_state_save(struct s1_acpi_pm_state *s)
++{
++    *s = (struct s1_acpi_pm_state) { .pm1_enable = pm1_enable_reg, .pm1_control = pm1_control_reg,
++                                     .pm1_status = pm1_status_reg };
++    return true;
++}
++
++bool acpi_pm_state_restore(const struct s1_acpi_pm_state *s)
++{
++    pm1_enable_reg = s->pm1_enable;
++    pm1_control_reg = s->pm1_control;
++    pm1_status_reg = s->pm1_status;
++    return true;
++}
+diff --git a/src/arch/x86_64/apic.c b/src/arch/x86_64/apic.c
+index 1124448..e5b02d3 100644
+--- a/src/arch/x86_64/apic.c
++++ b/src/arch/x86_64/apic.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <string.h>
+ #include <microkit.h>
+ #include <libvmm/util/util.h>
+ #include <libvmm/arch/x86_64/apic.h>
+@@ -447,7 +448,8 @@ static uint32_t lapic_read_curr_count_reg(void)
+     return result;
+ }
+ 
+-static void handle_lapic_timer_nftn(size_t vcpu_id)
++/* not static: guest_time.c names it in snapshots (uno-vmm S1) */
++void handle_lapic_timer_nftn(size_t vcpu_id)
+ {
+     assert(lapic_state.timeout_handle_valid);
+     guest_time_cancel_timeout(lapic_state.timeout_handle);
+@@ -996,4 +998,38 @@ bool ioapic_ack_passthrough_irq(uint8_t vector)
+     }
+ 
+     return false;
+-}
+\ No newline at end of file
++}
++
++/* ---- uno-vmm S1: snapshot of the local APIC ---- */
++#include <libvmm/arch/x86_64/snapshot.h>
++
++bool lapic_state_save(struct s1_lapic_state *s)
++{
++#if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
++    _Static_assert(sizeof(s->regs) == LAPIC_REG_BLOCK_SIZE, "local APIC page size");
++    memcpy(s->regs, lapic_regs, sizeof(s->regs));
++    s->timer_start_scaled = lapic_state.native_scaled_apic_ticks_when_timer_starts;
++    s->timeout_valid = lapic_state.timeout_handle_valid;
++    s->timeout_handle = lapic_state.timeout_handle;
++    return true;
++#else
++    return false; /* APICv: the virtual-APIC page is the state; not done */
++#endif
++}
++
++bool lapic_state_restore(const struct s1_lapic_state *s)
++{
++#if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
++    if (s->timeout_valid && (s->timeout_handle < 0 || s->timeout_handle >= S1_TIME_MAX_TIMEOUTS)) {
++        LOG_VMM_ERR("LAPIC snapshot: bad timeout handle %d\n", s->timeout_handle);
++        return false;
++    }
++    memcpy(lapic_regs, s->regs, sizeof(s->regs));
++    lapic_state.native_scaled_apic_ticks_when_timer_starts = s->timer_start_scaled;
++    lapic_state.timeout_handle_valid = s->timeout_valid;
++    lapic_state.timeout_handle = s->timeout_handle;
++    return true;
++#else
++    return false;
++#endif
++}
+diff --git a/src/arch/x86_64/cmos.c b/src/arch/x86_64/cmos.c
+index c61d219..8bfe883 100644
+--- a/src/arch/x86_64/cmos.c
++++ b/src/arch/x86_64/cmos.c
+@@ -243,4 +243,28 @@ bool cmos_set_ram_byte(uint8_t offset, uint8_t value)
+     cmos_state.registers[offset] = value;
+ 
+     return true;
+-}
+\ No newline at end of file
++}
++
++/* ---- uno-vmm S1: snapshot of the CMOS ---- */
++#include <libvmm/arch/x86_64/snapshot.h>
++
++bool cmos_state_save(struct s1_cmos_state *s)
++{
++    _Static_assert(sizeof(s->registers) == CMOS_NUM_REGS, "CMOS registers");
++    memset(s, 0, sizeof(*s));
++    s->latched_abs_seconds = cmos_state.latched_abs_seconds;
++    s->select_reg = cmos_state.select_reg;
++    memcpy(s->registers, cmos_state.registers, sizeof(s->registers));
++    return true;
++}
++
++bool cmos_state_restore(const struct s1_cmos_state *s)
++{
++    if (!cmos_state.initialised) {
++        return false;
++    }
++    cmos_state.latched_abs_seconds = s->latched_abs_seconds;
++    cmos_state.select_reg = s->select_reg;
++    memcpy(cmos_state.registers, s->registers, sizeof(s->registers));
++    return true;
++}
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index f28d082..5b1d693 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -6,6 +6,7 @@
+ 
+ #include <stdint.h>
+ #include <stdbool.h>
++#include <string.h>
+ #include <microkit.h>
+ #include <sddf/util/util.h>
+ #include <sddf/timer/client.h>
+@@ -21,6 +22,7 @@
+ #include <libvmm/arch/x86_64/tsc.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
+ #include <libvmm/arch/x86_64/guest_time.h>
++#include <libvmm/arch/x86_64/snapshot.h>
+ 
+ /* Documents referenced:
+  * 1. Intel® 64 and IA-32 Architectures Software Developer’s Manual
+@@ -70,6 +72,16 @@ struct guest_timekeeping {
+ 
+ static struct guest_timekeeping guest_timekeeping;
+ 
++/* uno-vmm S1: guest TSC = host TSC + guest_tsc_offset (the VMM keeps VMCB.TSC_OFFSET equal to
++ * it). 0 from boot; a snapshot restore sets it so that the guest's TSC continues. */
++static int64_t guest_tsc_offset;
++
++/* Timeout callbacks a snapshot may name (by index): local APIC, HPET, then the VMM's own. */
++static guest_timeout_callback_t time_callbacks[S1_TIME_MAX_CALLBACKS];
++static int num_time_callbacks;
++void handle_lapic_timer_nftn(size_t vcpu_id);
++void hpet_handle_timer_ntfn(uint64_t comparator);
++
+ extern guest_t guest;
+ 
+ // @billn revisit removing timer_ch
+@@ -94,6 +106,8 @@ bool initialise_guest_time(microkit_channel timer_ch)
+ #endif
+ 
+     guest_timekeeping.valid = true;
++    guest_time_register_callback(handle_lapic_timer_nftn);
++    guest_time_register_callback((guest_timeout_callback_t)hpet_handle_timer_ntfn);
+     return true;
+ }
+ 
+@@ -114,9 +128,19 @@ uint64_t guest_time_tsc_hz(void)
+ uint64_t guest_time_tsc_now(void)
+ {
+     guest_time_user_error_check();
++    return rdtsc() + (uint64_t)guest_tsc_offset;
++}
++
++uint64_t guest_time_host_tsc_now(void)
++{
+     return rdtsc();
+ }
+ 
++int64_t guest_time_tsc_offset(void)
++{
++    return guest_tsc_offset;
++}
++
+ static int guest_time_get_soonest_absolute_expiry_tsc(void)
+ {
+     guest_time_user_error_check();
+@@ -182,6 +206,12 @@ static void svm_arm_soonest(void)
+      * SEL4_SVM_EXIT_DEADLINE when it has passed and svm_fault.c calls guest_time_maintenance().
+      * Only a halted VCPU (no VMEnter until something wakes it) needs the timer driver. */
+     svm_deadline_tsc = idx == -1 ? 0 : guest_timekeeping.timeouts[idx].absolute_expiry_tsc;
++    /* uno-vmm S1: expiries are in guest TSC; the kernel compares the deadline with the host's
++     * TSC (guest TSC = host TSC + guest_tsc_offset, non-zero after a snapshot restore) */
++    if (svm_deadline_tsc) {
++        svm_deadline_tsc -= (uint64_t)guest_tsc_offset;
++        svm_deadline_tsc += svm_deadline_tsc == 0;
++    }
+     seL4_SetMR(SEL4_VMENTER_CALL_SVM_DEADLINE_MR, svm_deadline_tsc);
+     if (!svm_vcpu_is_halted()) {
+         return;
+@@ -390,3 +420,82 @@ void guest_time_handle_timer_ntfn(void)
+     guest_time_maintenance();
+ }
+ #endif /* !CONFIG_X86_SVM */
++
++/* ---- uno-vmm S1: snapshot of the guest's time ---- */
++
++int guest_time_register_callback(guest_timeout_callback_t fn)
++{
++    for (int i = 0; i < num_time_callbacks; i++) {
++        if (time_callbacks[i] == fn) {
++            return i;
++        }
++    }
++    if (num_time_callbacks == S1_TIME_MAX_CALLBACKS) {
++        return -1;
++    }
++    time_callbacks[num_time_callbacks] = fn;
++    return num_time_callbacks++;
++}
++
++bool guest_time_state_save(struct s1_guest_time_state *s)
++{
++    guest_time_user_error_check();
++    _Static_assert(MAX_CONCURRENT_TIMEOUT <= S1_TIME_MAX_TIMEOUTS, "snapshot timeout table too small");
++    memset(s, 0, sizeof(*s));
++    s->guest_tsc = guest_time_tsc_now();
++    s->tsc_hz = guest.tsc_hz;
++    s->num_timeouts = MAX_CONCURRENT_TIMEOUT;
++    for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++        virtual_timer_time_out_t *t = &guest_timekeeping.timeouts[i];
++        if (!t->valid) {
++            continue;
++        }
++        int id = -1;
++        for (int c = 0; c < num_time_callbacks; c++) {
++            if (time_callbacks[c] == t->callback_fn) {
++                id = c;
++            }
++        }
++        if (id < 0) {
++            LOG_VMM_ERR("guest time: timeout %d has a callback a snapshot cannot name (%p)\n", i, t->callback_fn);
++            return false;
++        }
++        s->timeouts[i] = (struct s1_timeout) {
++            .valid = 1, .callback_id = id, .expiry = t->absolute_expiry_tsc, .cookie = t->cookie,
++        };
++    }
++    return true;
++}
++
++bool guest_time_state_restore(const struct s1_guest_time_state *s)
++{
++    guest_time_user_error_check();
++    if (s->num_timeouts != MAX_CONCURRENT_TIMEOUT || s->tsc_hz == 0) {
++        LOG_VMM_ERR("guest time: snapshot has %u timeout slots (here %d), TSC %lu Hz\n", s->num_timeouts,
++                    MAX_CONCURRENT_TIMEOUT, s->tsc_hz);
++        return false;
++    }
++    for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++        if (s->timeouts[i].valid && s->timeouts[i].callback_id >= (uint32_t)num_time_callbacks) {
++            LOG_VMM_ERR("guest time: timeout %d names callback %u, only %d known\n", i, s->timeouts[i].callback_id,
++                        num_time_callbacks);
++            return false;
++        }
++    }
++    guest.tsc_hz = s->tsc_hz;
++    guest_tsc_offset = (int64_t)(s->guest_tsc - rdtsc());
++    for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++        virtual_timer_time_out_t *t = &guest_timekeeping.timeouts[i];
++        t->valid = s->timeouts[i].valid;
++        t->absolute_expiry_tsc = s->timeouts[i].expiry;
++        t->cookie = s->timeouts[i].cookie;
++        t->callback_fn = t->valid ? time_callbacks[s->timeouts[i].callback_id] : NULL;
++    }
++#if defined(CONFIG_X86_SVM)
++    guest_timekeeping.armed_expiry_tsc = UINT64_MAX;
++    svm_arm_soonest();
++#else
++    guest_time_maintenance();
++#endif
++    return true;
++}
+diff --git a/src/arch/x86_64/hpet.c b/src/arch/x86_64/hpet.c
+index 212ef2f..c70c8f8 100644
+--- a/src/arch/x86_64/hpet.c
++++ b/src/arch/x86_64/hpet.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <string.h>
+ #include <microkit.h>
+ #include <libvmm/util/util.h>
+ #include <libvmm/arch/x86_64/fault.h>
+@@ -476,3 +477,68 @@ bool hpet_fault_handle(seL4_VCPUContext *vctx, uint64_t offset, seL4_Word qualif
+ 
+     return true;
+ }
++
++/* ---- uno-vmm S1: snapshot of the HPET ---- */
++#include <libvmm/arch/x86_64/snapshot.h>
++
++bool hpet_state_save(struct s1_hpet_state *s)
++{
++    memset(s, 0, sizeof(*s));
++    s->general_config = hpet_regs.general_config;
++    s->isr = hpet_regs.isr;
++    s->frozen_counter = hpet_frozen_counter;
++    s->counter_offset = hpet_counter_offset;
++    for (int n = 0; n <= NUM_TIM_CAP_VAL; n++) {
++        struct comparator_regs *c = &hpet_regs.comparators[n];
++        s->cmp[n] = (struct s1_hpet_comparator) {
++            .config = c->config, .current = c->current_comparator, .armed = c->armed_comparator,
++            .increment = c->comparator_increment, .timeout_valid = c->timeout_handle_valid,
++            .timeout_handle = c->timeout_handle, .irq_registered = c->irq_registered,
++        };
++    }
++    return true;
++}
++
++bool hpet_state_restore(const struct s1_hpet_state *s)
++{
++    for (int n = 0; n <= NUM_TIM_CAP_VAL; n++) {
++        if (s->cmp[n].timeout_valid && (s->cmp[n].timeout_handle < 0 || s->cmp[n].timeout_handle >= S1_TIME_MAX_TIMEOUTS)) {
++            LOG_VMM_ERR("HPET snapshot: bad timeout handle %d\n", s->cmp[n].timeout_handle);
++            return false;
++        }
++        /* read-only capability bits stay those of this VMM */
++        if ((s->cmp[n].config & hpet_regs.comparators[n].config_mask) != hpet_regs.comparators[n].config_mask) {
++            LOG_VMM_ERR("HPET snapshot: comparator %d capabilities differ\n", n);
++            return false;
++        }
++    }
++    /* Interrupt lines: drop this VMM's registrations, take the snapshot's (the pin depends on the
++     * general config, so deregister before it changes). */
++    for (int n = 0; n <= NUM_TIM_CAP_VAL; n++) {
++        if (hpet_regs.comparators[n].irq_registered) {
++            virq_deregister(X86_IOAPIC_IRQ_ROUTE(0, get_timer_n_ioapic_pin(n)));
++            hpet_regs.comparators[n].irq_registered = false;
++        }
++    }
++    hpet_regs.general_config = s->general_config;
++    hpet_regs.isr = s->isr;
++    hpet_frozen_counter = s->frozen_counter;
++    hpet_counter_offset = s->counter_offset;
++    for (int n = 0; n <= NUM_TIM_CAP_VAL; n++) {
++        struct comparator_regs *c = &hpet_regs.comparators[n];
++        c->config = s->cmp[n].config;
++        c->current_comparator = s->cmp[n].current;
++        c->armed_comparator = s->cmp[n].armed;
++        c->comparator_increment = s->cmp[n].increment;
++        c->timeout_handle_valid = s->cmp[n].timeout_valid;
++        c->timeout_handle = s->cmp[n].timeout_handle;
++        if (s->cmp[n].irq_registered) {
++            if (!virq_register(X86_IOAPIC_IRQ_ROUTE(0, get_timer_n_ioapic_pin(n)), NULL, NULL)) {
++                LOG_VMM_ERR("HPET snapshot: cannot register the interrupt of comparator %d\n", n);
++                return false;
++            }
++            c->irq_registered = true;
++        }
++    }
++    return true;
++}
+diff --git a/src/arch/x86_64/mtrr.c b/src/arch/x86_64/mtrr.c
+index 9069bd4..690cec0 100644
+--- a/src/arch/x86_64/mtrr.c
++++ b/src/arch/x86_64/mtrr.c
+@@ -175,4 +175,38 @@ bool handle_mtrr_msr_write(uint64_t msr, uint64_t value)
+         return false;
+     }
+     return true;
+-}
+\ No newline at end of file
++}
++
++/* ---- uno-vmm S1: snapshot of the MTRRs ---- */
++#include <libvmm/arch/x86_64/snapshot.h>
++
++bool mtrr_state_save(struct s1_mtrr_state *s)
++{
++    _Static_assert(MTRR_MAX_VARIABLES == 8, "variable MTRRs");
++    s->def_type = mtrr_state.mtrr_def_type;
++    s->fixed_64k = mtrr_state.fixed_64k;
++    for (int i = 0; i < 2; i++) {
++        s->fixed_16k[i] = mtrr_state.fixed_16k[i];
++    }
++    for (int i = 0; i < 8; i++) {
++        s->fixed_4k[i] = mtrr_state.fixed_4k[i];
++        s->var_base[i] = mtrr_state.variable[i].base;
++        s->var_mask[i] = mtrr_state.variable[i].mask;
++    }
++    return true;
++}
++
++bool mtrr_state_restore(const struct s1_mtrr_state *s)
++{
++    mtrr_state.mtrr_def_type = s->def_type;
++    mtrr_state.fixed_64k = s->fixed_64k;
++    for (int i = 0; i < 2; i++) {
++        mtrr_state.fixed_16k[i] = s->fixed_16k[i];
++    }
++    for (int i = 0; i < 8; i++) {
++        mtrr_state.fixed_4k[i] = s->fixed_4k[i];
++        mtrr_state.variable[i].base = s->var_base[i];
++        mtrr_state.variable[i].mask = s->var_mask[i];
++    }
++    return true;
++}
+diff --git a/src/arch/x86_64/svm_fault.c b/src/arch/x86_64/svm_fault.c
+index 63afab0..17aab79 100644
+--- a/src/arch/x86_64/svm_fault.c
++++ b/src/arch/x86_64/svm_fault.c
+@@ -39,6 +39,7 @@
+ #include <libvmm/arch/x86_64/instruction.h>
+ #include <libvmm/arch/x86_64/msr.h>
+ #include <libvmm/arch/x86_64/svm.h>
++#include <libvmm/arch/x86_64/snapshot.h>
+ #include <libvmm/arch/x86_64/vcpu.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
+ 
+@@ -285,8 +286,17 @@ static bool svm_handle_dr(seL4_VCPUContext *vctx, int *len)
+     return true;
+ }
+ 
++/* uno-vmm S1: lazy restore of a snapshot loads guest RAM on the first touch */
++svm_npf_hook_t svm_npf_hook;
++
+ static bool svm_handle_npf(seL4_VCPUContext *vctx, uint64_t info1, int *len)
+ {
++    if (svm_npf_hook && svm_npf_hook(vcpu_exit_get_gpa(), info1)) {
++        /* Retry the instruction. An event the CPU was delivering is still owed to the guest:
++         * the kernel put it back into EVENTINJ (kernel patch svm/0005). */
++        *len = 0;
++        return true;
++    }
+     if (svm_exit_intinfo() & SEL4_SVM_EVENT_VALID) {
+         /* The CPU was delivering an event (its IDT, stack or GDT is not in RAM): there is no
+          * instruction to emulate. */
+diff --git a/src/arch/x86_64/virq.c b/src/arch/x86_64/virq.c
+index f2b0c6c..0f66dd3 100644
+--- a/src/arch/x86_64/virq.c
++++ b/src/arch/x86_64/virq.c
+@@ -213,3 +213,34 @@ bool virq_handle_passthrough(microkit_channel irq_ch)
+     LOG_VMM_ERR("attempted to handle unregistered passthrough IRQ channel 0x%x\n", irq_ch);
+     return false;
+ }
++
++/* ---- uno-vmm S1: snapshot of the I/O APIC (registers; the handler map is VMM configuration) ---- */
++#include <libvmm/arch/x86_64/snapshot.h>
++
++bool ioapic_state_save(struct s1_ioapic_state *s)
++{
++    _Static_assert(IOAPIC_NUM_PINS == 24, "I/O APIC pins");
++    memset(s, 0, sizeof(*s));
++    s->selected_reg = ioapic_regs.selected_reg;
++    s->ioapicid = ioapic_regs.ioapicid;
++    s->ioapicver = ioapic_regs.ioapicver;
++    s->ioapicarb = ioapic_regs.ioapicarb;
++    for (int i = 0; i < IOAPIC_NUM_PINS; i++) {
++        s->ioredtbl[i] = ioapic_regs.ioredtbl[i];
++        s->pin_asserted[i] = ioapic_regs.pin_asserted[i];
++    }
++    return true;
++}
++
++bool ioapic_state_restore(const struct s1_ioapic_state *s)
++{
++    ioapic_regs.selected_reg = s->selected_reg;
++    ioapic_regs.ioapicid = s->ioapicid;
++    ioapic_regs.ioapicver = s->ioapicver;
++    ioapic_regs.ioapicarb = s->ioapicarb;
++    for (int i = 0; i < IOAPIC_NUM_PINS; i++) {
++        ioapic_regs.ioredtbl[i] = s->ioredtbl[i];
++        ioapic_regs.pin_asserted[i] = s->pin_asserted[i] != 0;
++    }
++    return true;
++}
+diff --git a/src/pci.c b/src/pci.c
+index 38636b2..9fd8998 100644
+--- a/src/pci.c
++++ b/src/pci.c
+@@ -802,4 +802,110 @@ bool pci_bus_init(uint64_t ecam_gpa, uint32_t ecam_size, uint64_t mmio_aperature
+     pci_bus.initialised = true;
+ 
+     return true;
+-}
+\ No newline at end of file
++}
++
++#if defined(CONFIG_ARCH_X86)
++/* ---- uno-vmm S1: snapshot of the PCI bus (config spaces, BAR addresses the guest assigned) ---- */
++#include <string.h>
++#include <libvmm/arch/x86_64/snapshot.h>
++
++static bool pci_dev_present(struct pci_device *d)
++{
++    return d->config_space.vendor_id != 0 && d->config_space.vendor_id != 0xffff;
++}
++
++bool pci_state_save(struct s1_pci_state *s)
++{
++    _Static_assert(sizeof(s->devs[0].config) == sizeof(struct pci_config_space), "PCI config space");
++    _Static_assert(PCI_NUM_BARS_PER_CONFIG_SPACE == 6, "PCI BARs");
++    memset(s, 0, sizeof(*s));
++    s->pio_addr_value = pci_bus.pio_addr_value;
++    for (uint32_t h = 0; h < PCI_NUM_CONFIG_SPACES; h++) {
++        struct pci_device *d = pci_get_device(h);
++        if (!pci_dev_present(d)) {
++            continue;
++        }
++        if (s->num_devs == S1_PCI_MAX_DEVS) {
++            LOG_VMM_ERR("PCI snapshot: more than %d devices\n", S1_PCI_MAX_DEVS);
++            return false;
++        }
++        struct s1_pci_dev *sd = &s->devs[s->num_devs++];
++        sd->handle = h;
++        sd->sticky_cmd_bits = d->sticky_cmd_bits;
++        memcpy(sd->config, &d->config_space, sizeof(sd->config));
++        for (int b = 0; b < PCI_NUM_BARS_PER_CONFIG_SPACE; b++) {
++            sd->bar_gpa[b] = d->bars[b].gpa;
++        }
++    }
++    return true;
++}
++
++bool pci_state_restore(const struct s1_pci_state *s)
++{
++    if (s->num_devs > S1_PCI_MAX_DEVS) {
++        return false;
++    }
++    /* Same set of devices with the same IDs, BARs only where this VMM has them. */
++    uint32_t live = 0;
++    for (uint32_t h = 0; h < PCI_NUM_CONFIG_SPACES; h++) {
++        live += pci_dev_present(pci_get_device(h));
++    }
++    if (live != s->num_devs) {
++        LOG_VMM_ERR("PCI snapshot: %u devices, this VMM has %u\n", s->num_devs, live);
++        return false;
++    }
++    for (uint32_t i = 0; i < s->num_devs; i++) {
++        const struct s1_pci_dev *sd = &s->devs[i];
++        if (sd->handle >= PCI_NUM_CONFIG_SPACES) {
++            return false;
++        }
++        struct pci_device *d = pci_get_device(sd->handle);
++        const struct pci_config_space *cs = (const struct pci_config_space *)sd->config;
++        if (!pci_dev_present(d) || cs->vendor_id != d->config_space.vendor_id
++            || cs->device_id != d->config_space.device_id) {
++            LOG_VMM_ERR("PCI snapshot: device %u is not the one of this VMM\n", sd->handle);
++            return false;
++        }
++        for (int b = 0; b < PCI_NUM_BARS_PER_CONFIG_SPACE; b++) {
++            uint64_t gpa = sd->bar_gpa[b];
++            if (gpa && (!d->bars[b].size || gpa < pci_bus.mmio_aperature.gpa
++                        || gpa + d->bars[b].size > pci_bus.mmio_aperature.gpa + pci_bus.mmio_aperature.size)) {
++                LOG_VMM_ERR("PCI snapshot: device %u BAR %d at 0x%lx is not valid here\n", sd->handle, b, gpa);
++                return false;
++            }
++        }
++    }
++    pci_bus.pio_addr_value = s->pio_addr_value;
++    for (uint32_t i = 0; i < s->num_devs; i++) {
++        const struct s1_pci_dev *sd = &s->devs[i];
++        struct pci_device *d = pci_get_device(sd->handle);
++        memcpy(&d->config_space, sd->config, sizeof(d->config_space));
++        d->sticky_cmd_bits = sd->sticky_cmd_bits;
++        for (int b = 0; b < PCI_NUM_BARS_PER_CONFIG_SPACE; b++) {
++            uint64_t old_gpa = d->bars[b].gpa, new_gpa = sd->bar_gpa[b];
++            if (!d->bars[b].size || old_gpa == new_gpa) {
++                continue;
++            }
++            if (old_gpa && new_gpa) {
++                if (!fault_update_ept_exception_handler(old_gpa, new_gpa)) {
++                    return false;
++                }
++            } else if (new_gpa) {
++                /* the same cookie as the guest's BAR write would have registered */
++                uint64_t cookie = (uint64_t)sd->handle | ((uint64_t)b << 61);
++                if (!fault_register_ept_exception_handler(new_gpa, d->bars[b].size, &pci_bar_fault_handler,
++                                                          (void *)cookie)) {
++                    LOG_VMM_ERR("PCI snapshot: cannot register BAR %d of device %u\n", b, sd->handle);
++                    return false;
++                }
++            } else {
++                /* unassigned in the snapshot: the old handler stays (libvmm cannot remove one), the
++                 * guest does not use the address */
++                LOG_VMM("PCI snapshot: device %u BAR %d unassigned\n", sd->handle, b);
++            }
++            d->bars[b].gpa = new_gpa;
++        }
++    }
++    return true;
++}
++#endif
+-- 
+2.43.0
+

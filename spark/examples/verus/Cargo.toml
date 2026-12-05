@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[package]
+name = "demo-verus"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The same date as the Verus release that checks this crate (build.sh): the proof and the build see
+# one vstd. Without Verus, `verus!` erases the specifications and proofs and leaves plain Rust.
+vstd = "=0.0.0-2026-11-29-0413"
+uno-spark = { path = "../../sdk/rust" }
+serde_json = "1"
+
+[package.metadata.verus]
+verify = true
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

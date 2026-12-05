@@ -1,0 +1,327 @@
+Uno Foundation, patch 0001 for the pinned sDDF (1fb88897): the NVMe driver takes its addresses from a
+configuration section instead of nvme.h constants, and enumerates PCI before it touches the device.
+
+- drivers/blk/nvme/fnd_config.h (new): the .fnd_nvme_config section, 208 bytes, written by
+  foundation/nvme/meta.py: PCI address, BAR0 and the DMA regions (vaddr, paddr, size), IRQ channel,
+  command timeout, flags, the IOMMU status record's address.
+- nvme.c: init() refuses to start (and never writes a register) when the section is missing, when no
+  NVMe (class 01:08:02) is found on bus 0 or behind a bridge, when the controller is not at the configured
+  address, or when its BAR0 is not the region the system description mapped. Queues, identify buffers,
+  PRP lists and the IRQ channel come from the section. The hard-coded constants in nvme.h stay for the
+  other examples; this driver no longer reads them.
+
+--- /dev/null
++++ b/drivers/blk/nvme/fnd_config.h
+@@ -0,0 +1,59 @@
++/*
++ * Uno Foundation: the NVMe driver's configuration (foundation/nvme).
++ *
++ * Upstream nvme.h hard-codes the PCI address of the controller, the physical and virtual addresses of
++ * the queues and buffers and the IRQ channel per architecture. Here they come from the system
++ * description: foundation/nvme/meta.py packs this struct (struct.pack, little-endian, no padding) and
++ * the build puts it into the ELF section .fnd_nvme_config, the way sdfgen fills the sDDF configs.
++ * The driver checks the magic and, with pci_scan, that the controller really is at pci_bus:pci_dev.pci_func
++ * and that its BAR0 is the region it was given (bar0.paddr) before it writes a single register.
++ */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++#define FND_NVME_CONFIG_MAGIC "FNDNVMECFG01" /* 12 bytes, no terminator in the section */
++#define FND_NVME_CONFIG_SIZE 208
++
++/* flags */
++#define FND_NVME_ALLOW_NO_IOMMU 0x1u /* DEVELOPMENT ONLY: drive the device although no VT-d confines its DMA */
++#define FND_NVME_FAULT_FLUSH 0x2u    /* TEST ONLY: never ring the doorbell for a FLUSH, so that it times out */
++
++typedef struct __attribute__((packed)) fnd_nvme_region {
++    uint64_t vaddr;
++    uint64_t paddr; /* the address the device uses (IO virtual address = physical address: identity iomap) */
++    uint64_t size;
++} fnd_nvme_region_t;
++
++typedef struct __attribute__((packed)) fnd_nvme_config {
++    char magic[12];
++    uint8_t pci_bus;
++    uint8_t pci_dev;
++    uint8_t pci_func;
++    uint8_t pci_scan;               /* 1: find the NVMe by class code and check it is at pci_bus:pci_dev.pci_func */
++    fnd_nvme_region_t bar0;         /* controller registers (MMIO); paddr is checked against the BAR */
++    fnd_nvme_region_t asq;          /* admin submission queue, 4 KiB */
++    fnd_nvme_region_t acq;          /* admin completion queue, 4 KiB */
++    fnd_nvme_region_t io_sq;        /* I/O submission queue, 4 KiB */
++    fnd_nvme_region_t io_cq;        /* I/O completion queue, 4 KiB */
++    fnd_nvme_region_t identify;     /* Identify Controller (first 4 KiB) and Identify Namespace (second 4 KiB) */
++    fnd_nvme_region_t prp_list;     /* PRP lists, one 256-byte slot per command id */
++    uint64_t iommu_status_vaddr;    /* the initialiser's IOMMU status record (patched SDK), 0 = none */
++    uint32_t irq_channel;           /* Microkit channel of the controller's interrupt */
++    uint32_t command_timeout_ms;    /* deadline of every admin and I/O command, 0 = none */
++    uint32_t flags;                 /* FND_NVME_* */
++    uint32_t reserved;
++} fnd_nvme_config_t;
++
++_Static_assert(sizeof(fnd_nvme_config_t) == FND_NVME_CONFIG_SIZE, "fnd_nvme_config_t layout (meta.py packs it)");
++
++static inline bool fnd_nvme_config_check_magic(const fnd_nvme_config_t *c)
++{
++    const char *m = FND_NVME_CONFIG_MAGIC;
++    for (int i = 0; i < 12; i++) {
++        if (c->magic[i] != m[i]) {
++            return false;
++        }
++    }
++    return true;
++}
+--- a/drivers/blk/nvme/nvme.c
++++ b/drivers/blk/nvme/nvme.c
+@@ -16,6 +16,7 @@
+ 
+ #include "nvme.h"
+ #include "nvme_queue.h"
++#include "fnd_config.h"
+ 
+ //#define DEBUG_DRIVER
+ #ifdef DEBUG_DRIVER
+@@ -95,6 +96,11 @@
+ #define fallthrough __attribute__((__fallthrough__))
+ 
+ __attribute__((__section__(".device_resources"))) device_resources_t device_resources;
++/* Uno Foundation: addresses, PCI address, IRQ channel, flags - from the system description (fnd_config.h) */
++__attribute__((__section__(".fnd_nvme_config"))) fnd_nvme_config_t fnd_cfg;
++#define LOG_FND(...) do { sddf_dprintf("NVME|FND: "); sddf_dprintf(__VA_ARGS__); } while (0)
++/* false until init() has checked the device and its configuration: no register is touched before */
++static bool fnd_started;
+ __attribute__((__section__(".blk_driver_config"))) blk_driver_config_t blk_config;
+ __attribute__((__section__(".timer_client_config"))) timer_client_config_t timer_config;
+ 
+@@ -273,8 +279,8 @@
+         /* PRP2 points to a PRP List stored in the metadata region. */
+         /* hardcoded addresses */
+         /* Each CID gets its own PRP list slot in the PRP region */
+-        uint64_t *prp_list = (uint64_t *)(NVME_PRP_LIST_VADDR + (uint64_t)cid * PRP_LIST_SLOT_SIZE);
+-        uint64_t prp_list_paddr = NVME_PRP_LIST_PADDR + (uint64_t)cid * PRP_LIST_SLOT_SIZE;
++        uint64_t *prp_list = (uint64_t *)(fnd_cfg.prp_list.vaddr + (uint64_t)cid * PRP_LIST_SLOT_SIZE);
++        uint64_t prp_list_paddr = fnd_cfg.prp_list.paddr + (uint64_t)cid * PRP_LIST_SLOT_SIZE;
+ 
+         /* Fill the PRP List */
+         for (uint16_t i = 1; i < count; i++) {
+@@ -513,7 +519,7 @@
+                               .cdw0 = nvme_build_cdw0((uint16_t)admin_cid, NVME_ADMIN_OP_IDENTIFY, NVME_CDW0_PSDT_PRP),
+                               .nsid = NVME_DEFAULT_NSID,
+                               .cdw10 = NVME_IDENTIFY_CNS_NAMESPACE,
+-                              .dptr1 = NVME_IDENTIFY_NS_PADDR,
++                              .dptr1 = fnd_cfg.identify.paddr + NVME_IDENTIFY_BUFFER_BYTES,
+                           });
+ 
+         state_ctx.state = NVME_STATE_WAIT_IDENTIFY_NS;
+@@ -778,14 +784,14 @@
+                               .cdw0 = nvme_build_cdw0((uint16_t)admin_cid, NVME_ADMIN_OP_IDENTIFY, NVME_CDW0_PSDT_PRP),
+                               .cdw10 = NVME_IDENTIFY_CNS_CONTROLLER,
+                               .dptr2 = 0,
+-                              .dptr1 = NVME_IDENTIFY_CTRL_PADDR, /* Data region for identify - hardcoded */
++                              .dptr1 = fnd_cfg.identify.paddr,
+                           });
+ 
+         state_ctx.state = NVME_STATE_WAIT_IDENTIFY_CTRL;
+         LOG_NVME("Submitted Identify Controller, waiting for completion\n");
+ 
+         // Acknowledge any pending IRQ from controller ready
+-        sddf_irq_ack(NVME_IRQ);
++        sddf_irq_ack(fnd_cfg.irq_channel);
+         break;
+ 
+     default:
+@@ -795,6 +801,65 @@
+     }
+ }
+ 
++/* Uno Foundation: PCI enumeration (bus 0 and every bus behind a PCI-PCI bridge) for the NVMe class code. */
++#define FND_PCI_CLASS_NVME 0x010802u
++#define FND_PCI_CFG_CLASS 0x08
++#define FND_PCI_CFG_HEADER 0x0c
++#define FND_PCI_CFG_BUSES 0x18
++#define FND_PCI_MAX_DEPTH 8
++struct fnd_pci_dev {
++    uint8_t bus, dev, func;
++    uint32_t vid_did;
++};
++
++static bool fnd_pci_nvme_at(uint8_t bus, uint8_t dev, uint8_t func)
++{
++    if (pci_config_read_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_ID) == 0xffffffffu) {
++        return false;
++    }
++    return (pci_config_read_32(bus, dev, func, FND_PCI_CFG_CLASS) >> 8) == FND_PCI_CLASS_NVME;
++}
++
++/* Scans a bus; returns how many NVMe controllers it saw, the first one in *first. */
++static int fnd_pci_scan_bus(uint8_t bus, int depth, struct fnd_pci_dev *first, int found)
++{
++    for (unsigned d = 0; d < 32; d++) {
++        uint32_t id = pci_config_read_32(bus, d, 0, NVME_PCIE_CFG_OFFSET_ID);
++        if (id == 0xffffffffu) {
++            continue;
++        }
++        uint32_t header = pci_config_read_32(bus, d, 0, FND_PCI_CFG_HEADER);
++        unsigned nfunc = (header & 0x00800000u) ? 8 : 1;
++        for (unsigned f = 0; f < nfunc; f++) {
++            id = pci_config_read_32(bus, d, f, NVME_PCIE_CFG_OFFSET_ID);
++            if (id == 0xffffffffu) {
++                continue;
++            }
++            uint32_t class = pci_config_read_32(bus, d, f, FND_PCI_CFG_CLASS) >> 8;
++            uint8_t type = (pci_config_read_32(bus, d, f, FND_PCI_CFG_HEADER) >> 16) & 0x7f;
++            if (class == FND_PCI_CLASS_NVME) {
++                LOG_FND("NVMe controller %04x:%04x at %02x:%02x.%x\n", id & 0xffffu, id >> 16, bus, d, f);
++                if (found == 0) {
++                    *first = (struct fnd_pci_dev) { bus, d, f, id };
++                }
++                found++;
++            } else if (type == 1 && depth < FND_PCI_MAX_DEPTH) {
++                /* PCI-PCI bridge (a root port on the Intel node): follow its secondary bus */
++                uint8_t secondary = (pci_config_read_32(bus, d, f, FND_PCI_CFG_BUSES) >> 8) & 0xff;
++                if (secondary > bus) {
++                    found = fnd_pci_scan_bus(secondary, depth + 1, first, found);
++                }
++            }
++        }
++    }
++    return found;
++}
++
++static int fnd_pci_find_nvme(struct fnd_pci_dev *first)
++{
++    return fnd_pci_scan_bus(0, 0, first, 0);
++}
++
+ /* [NVMe-2.1] 3.5.1 Memory-based Controller Initialization (PCIe) */
+ void nvme_controller_init()
+ {
+@@ -851,55 +916,87 @@
+     assert(blk_config_check_magic(&blk_config));
+     assert(timer_config_check_magic(&timer_config));
+ 
++    if (!fnd_nvme_config_check_magic(&fnd_cfg)) {
++        LOG_FND("no configuration in .fnd_nvme_config (foundation/nvme/meta.py writes it): not starting\n");
++        return;
++    }
++    uint8_t bus = fnd_cfg.pci_bus, dev = fnd_cfg.pci_dev, func = fnd_cfg.pci_func;
++    if (fnd_cfg.pci_scan) {
++        /* Find the controller by class code instead of trusting the configured address blindly. */
++        struct fnd_pci_dev found;
++        int n = fnd_pci_find_nvme(&found);
++        if (n == 0) {
++            LOG_FND("no NVMe controller (PCI class 01:08:02) found on the PCI buses: not starting\n");
++            return;
++        }
++        if (n > 1) {
++            LOG_FND("%d NVMe controllers found; the system description gives %02x:%02x.%x\n", n, bus, dev, func);
++        }
++        if (!fnd_pci_nvme_at(bus, dev, func)) {
++            LOG_FND("the NVMe is at %02x:%02x.%x but the system description (BAR0, IRQ, IO address space) is for "
++                    "%02x:%02x.%x: not starting\n", found.bus, found.dev, found.func, bus, dev, func);
++            return;
++        }
++    }
++    uint32_t vid_did = pci_config_read_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_ID);
++    if (vid_did == 0xffffffffu) {
++        LOG_FND("no PCI device at %02x:%02x.%x: not starting\n", bus, dev, func);
++        return;
++    }
+ #if !defined(CONFIG_ARCH_X86_64)
+     /*
+      * ARM/RISC-V: need to program PCI BARs ourselves.
+      * NVMe Memory Register Base Address is a 64-bit BAR [NVMe-PCIe-1.1 §3.8.1].
+      * MLBAR/BAR0 (0x10) = lower 32 bits, MUBAR/BAR1 (0x14) = upper 32 bits.
+      */
+-    pci_config_write_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_BAR0,
+-                        (uint32_t)NVME_CONTROLLER_PADDR);
+-    pci_config_write_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_BAR1,
+-                        (uint32_t)((uintptr_t)NVME_CONTROLLER_PADDR >> 32));
++    pci_config_write_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_BAR0, (uint32_t)fnd_cfg.bar0.paddr);
++    pci_config_write_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_BAR1, (uint32_t)(fnd_cfg.bar0.paddr >> 32));
+ #endif
+-
+-    /* Check device presence first */
+-    uint32_t vid_did UNUSED = pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_ID);
+-    LOG_NVME("VendorID:DeviceID = %08x\n", vid_did);
+-
+-    uint32_t bar0 UNUSED = pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_BAR0);
+-    LOG_NVME("NVMe PCI BAR0 readback: %08x\n", bar0);
++    /* The BAR must be the region we were given: otherwise every register write goes somewhere else. */
++    uint32_t bar0 = pci_config_read_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_BAR0);
++    uint32_t bar1 = pci_config_read_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_BAR1);
++    uint64_t bar_addr = bar0 & ~0xfu;
++    if ((bar0 & 0x6u) == 0x4u) { /* 64-bit memory BAR */
++        bar_addr |= (uint64_t)bar1 << 32;
++    }
++    if ((bar0 & 0x1u) || bar_addr != fnd_cfg.bar0.paddr) {
++        LOG_FND("BAR0 of %02x:%02x.%x is %#lx (raw %08x) but the mapped region is %#lx: not starting\n", bus, dev, func,
++                bar_addr, bar0, fnd_cfg.bar0.paddr);
++        return;
++    }
++    LOG_FND("NVMe %04x:%04x at %02x:%02x.%x, BAR0 %#lx, IRQ channel %u\n", vid_did & 0xffffu, vid_did >> 16, bus, dev,
++            func, bar_addr, fnd_cfg.irq_channel);
+ 
+     /* Enable Bus Master and Memory Space */
+-    uint32_t cmd = pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_COMMAND);
+-    pci_config_write_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_COMMAND,
++    uint32_t cmd = pci_config_read_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_COMMAND);
++    pci_config_write_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_COMMAND,
+                         cmd | NVME_PCI_CMD_MEMORY_SPACE | NVME_PCI_CMD_BUS_MASTER);
+-    LOG_NVME("PCI Command Register: %08x\n",
+-             pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_COMMAND));
++    LOG_NVME("PCI Command Register: %08x\n", pci_config_read_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_COMMAND));
+ 
+     /* Check Interrupt Configuration */
+-    uint32_t intr_info = pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_INTR_INFO);
++    uint32_t intr_info = pci_config_read_32(bus, dev, func, NVME_PCIE_CFG_OFFSET_INTR_INFO);
+     uint8_t intr_line UNUSED = intr_info & NVME_PCIE_INTR_LINE_MASK;
+     uint8_t intr_pin UNUSED = (intr_info & NVME_PCIE_INTR_PIN_MASK) >> NVME_PCIE_INTR_PIN_SHIFT;
+     LOG_NVME("PCI Interrupt Line: %d, Pin: %d\n", intr_line, intr_pin);
+ 
+-    /* Map Controller and Metadata - x86 uses hardcoded addresses */
+-    nvme_controller = (void *)NVME_CONTROLLER_VADDR;
++    /* Controller registers, queues and buffers: the regions of the system description */
++    nvme_controller = (void *)fnd_cfg.bar0.vaddr;
+ 
+-    nvme_asq_region = (void *)NVME_ASQ_VADDR;
+-    nvme_asq_region_paddr = NVME_ASQ_PADDR;
++    nvme_asq_region = (void *)fnd_cfg.asq.vaddr;
++    nvme_asq_region_paddr = fnd_cfg.asq.paddr;
+ 
+-    nvme_acq_region = (void *)NVME_ACQ_VADDR;
+-    nvme_acq_region_paddr = NVME_ACQ_PADDR;
++    nvme_acq_region = (void *)fnd_cfg.acq.vaddr;
++    nvme_acq_region_paddr = fnd_cfg.acq.paddr;
+ 
+-    nvme_io_sq_region = (void *)NVME_IO_SQ_VADDR;
+-    nvme_io_sq_region_paddr = NVME_IO_SQ_PADDR;
++    nvme_io_sq_region = (void *)fnd_cfg.io_sq.vaddr;
++    nvme_io_sq_region_paddr = fnd_cfg.io_sq.paddr;
+ 
+-    nvme_io_cq_region = (void *)NVME_IO_CQ_VADDR;
+-    nvme_io_cq_region_paddr = NVME_IO_CQ_PADDR;
++    nvme_io_cq_region = (void *)fnd_cfg.io_cq.vaddr;
++    nvme_io_cq_region_paddr = fnd_cfg.io_cq.paddr;
+ 
+-    nvme_identify_ctrl = (void *)NVME_IDENTIFY_CTRL_VADDR;
+-    nvme_identify_ns = (void *)NVME_IDENTIFY_NS_VADDR;
++    nvme_identify_ctrl = (void *)fnd_cfg.identify.vaddr;
++    nvme_identify_ns = (void *)(fnd_cfg.identify.vaddr + NVME_IDENTIFY_BUFFER_BYTES);
++    fnd_started = true;
+ 
+     /* Initialise CID allocator */
+     ialloc_init(&cid_ialloc, cid_ialloc_idxlist, MAX_PENDING_REQS + 1U);
+@@ -910,7 +1007,10 @@
+ 
+ void notified(microkit_channel ch)
+ {
+-    if (ch == NVME_IRQ) {
++    if (!fnd_started) {
++        return;
++    }
++    if (ch == fnd_cfg.irq_channel) {
+         /* Guard against early IRQ delivery before admin queues are initialised. */
+         if (state_ctx.state > NVME_STATE_WAIT_READY) {
+             handle_irq();

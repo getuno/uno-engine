@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 6 Oct 2026 20:32:24 -0300
+Subject: [PATCH] x86 MCS: APIC timer ratio in fixed point, never 0
+
+Without TSC-deadline the MCS kernel programs the APIC one-shot timer
+with x86KSapicRatio = TSC ticks per APIC tick, an integer. 0 means
+"TSC-deadline mode". Whenever the APIC timer runs at least as fast as
+the TSC the ratio truncated to 0 (QEMU TCG: APIC 1 GHz, TSC ~1 GHz):
+the kernel then wrote IA32_TSC_DEADLINE, which such a CPU does not
+have, and no budget timer interrupt ever came. The only interrupt was
+the left-over 0xffffffff countdown of apic_measure_freq(), ~4.3 s
+after boot. For small ratios truncation also made budgets overrun
+(true ratio 1.5 -> 1: the timer fired 50% late).
+
+- Keep the ratio with 8 fraction bits, rounded up and at least 1, so
+  the timer fires early rather than late (an early interrupt only
+  makes the kernel re-arm; deadlines are already set one timer
+  precision early by setNextInterrupt()).
+- Clamp the programmed count to the 32-bit counter instead of
+  truncating it (truncation could make a long deadline fire almost
+  at once, then re-arm, repeatedly).
+- Refuse to boot if the APIC timer is measured not to count (the
+  ratio would divide by 0).
+- Debug builds print which timer mode is used, also for TSC-deadline.
+---
+ include/arch/x86/arch/kernel/apic.h   |  4 ++++
+ include/arch/x86/arch/machine/timer.h |  7 +++++--
+ src/arch/x86/kernel/apic.c            | 16 ++++++++++++++--
+ 3 files changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/include/arch/x86/arch/kernel/apic.h b/include/arch/x86/arch/kernel/apic.h
+index e24fdc6..4d1ecd3 100644
+--- a/include/arch/x86/arch/kernel/apic.h
++++ b/include/arch/x86/arch/kernel/apic.h
+@@ -18,6 +18,10 @@ BOOT_CODE void apic_send_startup_ipi(cpu_id_t cpu_id, paddr_t startup_addr);
+ BOOT_CODE paddr_t apic_get_base_paddr(void);
+ BOOT_CODE bool_t apic_init(bool_t mask_legacy_irqs);
+ 
++/* MCS without TSC-deadline: x86KSapicRatio is TSC ticks per APIC timer tick with this
++ * many fraction bits (0 means TSC-deadline mode). */
++#define APIC_RATIO_FRAC_BITS 8
++
+ uint32_t apic_read_reg(apic_reg_t reg);
+ void apic_write_reg(apic_reg_t reg, uint32_t val);
+ void apic_write_icr(word_t high, word_t low);
+diff --git a/include/arch/x86/arch/machine/timer.h b/include/arch/x86/arch/machine/timer.h
+index 5771277..4a6e300 100644
+--- a/include/arch/x86/arch/machine/timer.h
++++ b/include/arch/x86/arch/machine/timer.h
+@@ -67,8 +67,11 @@ static inline void setDeadline(ticks_t deadline)
+     } else {
+         /* Must not underflow */
+         deadline -= MIN(deadline, getCurrentTime());
+-        /* Convert deadline from tscKhz to apic khz. Must be at least 1 tick. */
+-        apic_write_reg(APIC_TIMER_COUNT, MAX(1, div64(deadline, x86KSapicRatio)));
++        /* Convert TSC ticks to APIC timer ticks with the fixed-point ratio (apic_init).
++         * At least 1 tick, at most what the 32-bit counter holds: firing earlier than the
++         * deadline only makes the kernel re-arm. */
++        deadline = div64(MIN(deadline, MASK(64 - APIC_RATIO_FRAC_BITS)) << APIC_RATIO_FRAC_BITS, x86KSapicRatio);
++        apic_write_reg(APIC_TIMER_COUNT, MAX(1, MIN(deadline, 0xffffffffu)));
+     }
+ }
+ #else
+diff --git a/src/arch/x86/kernel/apic.c b/src/arch/x86/kernel/apic.c
+index 290ec57..2b9145f 100644
+--- a/src/arch/x86/kernel/apic.c
++++ b/src/arch/x86/kernel/apic.c
+@@ -59,11 +59,23 @@ BOOT_CODE bool_t apic_init(bool_t mask_legacy_irqs)
+     uint32_t cpuid = x86_cpuid_ecx(0x1, 0x0);
+     if (!(cpuid & BIT(CPUID_TSC_DEADLINE_BIT))) {
+         apic_khz = apic_measure_freq();
+-        x86KSapicRatio = div64((uint64_t)x86KStscMhz * 1000llu, apic_khz);
+-        printf("Apic Khz %lu, TSC Mhz %lu, ratio %lu\n", (long) apic_khz, (long) x86KStscMhz, (long) x86KSapicRatio);
++        if (apic_khz == 0) {
++            printf("APIC: timer does not count\n");
++            return false;
++        }
++        /* Fixed point and rounded up, never 0 (0 selects TSC-deadline mode): rounding up
++         * makes the timer fire early, never late, and an early interrupt only makes the
++         * kernel re-arm. A plain integer ratio truncates to 0 whenever the APIC timer is
++         * at least as fast as the TSC (QEMU TCG: both about 1 GHz), and then no budget
++         * timer interrupt ever comes; for small ratios it made budgets overrun. */
++        x86KSapicRatio = MAX(1, div64((((uint64_t)x86KStscMhz * 1000llu) << APIC_RATIO_FRAC_BITS) + apic_khz - 1,
++                                      apic_khz));
++        printf("Apic Khz %lu, TSC Mhz %lu, ratio %lu/%lu\n", (long) apic_khz, (long) x86KStscMhz,
++               (long) x86KSapicRatio, (long) BIT(APIC_RATIO_FRAC_BITS));
+     } else {
+         // use tsc deadline mode
+         x86KSapicRatio = 0;
++        printf("TSC-deadline timer, TSC Mhz %lu\n", (long) x86KStscMhz);
+     }
+ #else
+     apic_khz = apic_measure_freq();

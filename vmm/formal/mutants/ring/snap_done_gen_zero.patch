@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..5a60e19 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -725,7 +725,7 @@ pub fn snap_done_word(slot: u32, gen: u32, ok: bool) -> Option<u32> {
+ /// The register word back (the service VM's VMM): (slot, generation, ok).
+ pub fn snap_done_parts(word: u32) -> Option<(u32, u32, bool)> {
+     let (slot, ok, gen) = (word & 0x7f, word & 0x80 != 0, word >> 8);
+-    (slot < 8 && gen != 0).then_some((slot, gen, ok))
++    (slot < 8).then_some((slot, gen, ok))
+ }
+ 
+ 

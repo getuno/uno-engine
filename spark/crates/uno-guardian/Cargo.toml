@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-guardian"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Foundation guardian for std hosts (N: uno-foundation-serve, S: guest/uno-guardian-cell): uno-guardian-core with uno-policy's native Biscuit + Cedar, the demo API unchanged (strategy M1_SPEC §15)"
+
+[dependencies]
+uno-guardian-core = { path = "../uno-guardian-core", features = ["std"] }
+uno-policy = { path = "../uno-policy" }
+# The internal entry (`internal.rs`, `service.rs`): the gateway's service token, ceilings.
+uno-space = { path = "../uno-space" }
+serde_json = "1"
+sha2 = "0.10"
+
+[features]
+# Row filtering by rules from Cedar partial evaluation (`RowRules`), off in the Spark cell
+# (per-request guardian: no cache to keep a rule in, and the cell's size budget).
+default = ["predicates"]
+predicates = ["uno-policy/predicates"]
+
+[dev-dependencies]
+uno-space = { path = "../uno-space" }
+serde_json = "1"
+# Property tests (tests/props.rs): deterministic seeds, no failure files.
+proptest = { version = "1", default-features = false, features = ["std"] }

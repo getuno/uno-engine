@@ -1,0 +1,95 @@
+From 27d21c69ef8da0537722fa74b549cd7981543d1a Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 14:33:25 -0300
+Subject: [PATCH] x86/SVM: VCPU ReadGPRs (guest GPRs of a stopped VCPU)
+
+A VM exit reports the guest GPRs in the VMEnter message, but a VMEnter that
+returns because of a notification does not, and the VCPU object is the
+only place they are kept. To save the complete state of a VCPU at any
+point (memory snapshots, migration), add ReadGPRs, the counterpart of
+WriteRegisters, returning a seL4_VCPUContext (not named ReadRegisters:
+libsel4's stub generator special-cases that name for the TCB call).
+Only the thread the VCPU is bound to may call it, so the VCPU cannot be
+running guest code meanwhile. Appended after all other x86 invocations
+(VMX numbers unchanged).
+
+Everything else of the guest state was already reachable: VMCB fields with
+ReadVMCB/WriteVMCB, the FPU/XSAVE image with ReadFPU/WriteFPU, RIP,
+intercepts and EVENTINJ through VMEnter. Guest XCR0 is the host XCR0
+(XSETBV is intercepted), so it is a constant of the kernel configuration.
+---
+ .../x86/interfaces/object-api-arch.xml        | 21 +++++++++++++++++++
+ src/arch/x86/object/svm.c                     | 19 +++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index 78f9c82..5d883ff 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -1345,5 +1345,26 @@
+                 <description>The chunk contains state the CPU would refuse to restore.</description>
+             </error>
+         </method>
++        <method id="X86VCPUReadGPRs" name="ReadGPRs" manual_name="Read guest general-purpose registers">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Read the guest general-purpose registers (AMD SVM)
++            </brief>
++            <description>
++                Returns the guest registers that are not in the VMCB (all GPRs except RSP), in the
++                layout of <texttt text="seL4_VCPUContext"/>. A VM exit reports them in the VMEnter
++                message; this call is for a VCPU stopped otherwise (e.g. VMEnter interrupted by a
++                notification), so that its complete state can be saved. The VCPU must not be
++                running: call it from the thread the VCPU is bound to.
++            </description>
++            <param dir="out" name="regs" type="seL4_VCPUContext"
++                description='The guest register values.'/>
++            <error name="seL4_IllegalOperation">
++                <description>
++                    The <texttt text="_service"/> is a CPtr to a capability of the wrong type, or the
++                    VCPU is bound to a thread other than the caller.
++                </description>
++            </error>
++        </method>
+     </interface>
+ </api>
+diff --git a/src/arch/x86/object/svm.c b/src/arch/x86/object/svm.c
+index ac25532..bfd2dd8 100644
+--- a/src/arch/x86/object/svm.c
++++ b/src/arch/x86/object/svm.c
+@@ -639,6 +639,23 @@ static exception_t decodeVCPUWriteRegisters(cap_t cap, word_t length, word_t *bu
+     return EXCEPTION_NONE;
+ }
+ 
++static exception_t decodeVCPUReadGPRs(cap_t cap, bool_t call, word_t *buffer)
++{
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    /* Only the thread the VCPU is bound to: then the VCPU is certainly not running guest code
++     * on another core while its registers are read (they live in the VCPU only while stopped). */
++    if (vcpu->vcpuTCB != NODE_STATE(ksCurThread)) {
++        userError("VCPU ReadGPRs: VCPU is not bound to the calling thread.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    word_t regs[n_vcpu_gp_register];
++    for (word_t i = 0; i < n_vcpu_gp_register; i++) {
++        regs[i] = vcpu->gp_registers[i];
++    }
++    return svm_reply_words(call, buffer, n_vcpu_gp_register, regs);
++}
++
+ static exception_t decodeSetTCB(cap_t cap, word_t length, word_t *buffer)
+ {
+     cap_t tcbCap;
+@@ -666,6 +683,8 @@ exception_t decodeX86VCPUInvocation(word_t invLabel, word_t length, cptr_t cptr,
+         return decodeSetTCB(cap, length, buffer);
+     case X86VCPUWriteRegisters:
+         return decodeVCPUWriteRegisters(cap, length, buffer);
++    case X86VCPUReadGPRs:
++        return decodeVCPUReadGPRs(cap, call, buffer);
+     case X86VCPUReadVMCB:
+         return decodeReadVMCB(cap, length, call, buffer);
+     case X86VCPUWriteVMCB:
+-- 
+2.50.0
+

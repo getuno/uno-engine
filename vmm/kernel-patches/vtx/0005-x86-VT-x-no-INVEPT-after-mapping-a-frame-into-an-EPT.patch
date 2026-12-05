@@ -1,0 +1,67 @@
+From 15c5df35a37bec8bda28e4402f46f33ecbddae6c Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 22:36:27 +0000
+Subject: [PATCH] x86/VT-x: no INVEPT after mapping a frame into an EPT entry
+ that was not present
+
+seL4_X86_Page_MapEPT ended with invept(). A frame is only mapped into an
+entry that is not present (otherwise the call fails with seL4_DeleteFirst),
+and the CPU does not cache translations for entries that are not present, so
+there is nothing to invalidate; what was mapped there before is invalidated
+when it is unmapped.
+
+While invept() was a no-op (previous patch) this cost nothing. Now that it
+works, it discards every cached translation of the guest each time the VMM
+maps a page on demand. G1 benchmark, QEMU+KVM with nested VT-x (not
+hardware): ept_map_4k p50 3.6 us -> 7.3 us and the lazy-page cycle 31 us ->
+56 us with the invalidation, back to the old values without it.
+
+The SVM build keeps the call (CONFIG_X86_SVM): its invept() only requests a
+flush at the next VMRUN, and its behaviour is not changed here.
+---
+ src/arch/x86/kernel/ept.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/src/arch/x86/kernel/ept.c b/src/arch/x86/kernel/ept.c
+index d97c5f8..4cdcb75 100644
+--- a/src/arch/x86/kernel/ept.c
++++ b/src/arch/x86/kernel/ept.c
+@@ -983,11 +983,25 @@ exception_t decodeX86EPTPTInvocation(
+     return performEPTPTInvocationMap(cap, cte, pde, lu_ret.pdSlot, pml4);
+ }
+ 
++/* uno-vmm: a frame is only ever mapped into an entry that is not present (decodeX86EPTPageMap
++ * answers seL4_DeleteFirst otherwise), and the CPU caches nothing for an entry that is not
++ * present: there is no translation to invalidate. Whatever was mapped there before was
++ * invalidated when it was unmapped. Invalidating here anyway threw away every cached
++ * translation of the guest on each page the VMM maps on demand (the lazy-page path), now that
++ * invept() really invalidates. The SVM backend is left as it was (its invept() only asks for
++ * a flush at the next VMRUN). */
++static inline void eptInvalidateAfterFrameMap(ept_pml4e_t *pml4)
++{
++#ifdef CONFIG_X86_SVM
++    invept(pml4);
++#endif
++}
++
+ static exception_t performEPTPageMapPTE(cap_t cap, cte_t *cte, ept_pte_t *ptSlot, ept_pte_t pte, ept_pml4e_t *pml4)
+ {
+     *ptSlot = pte;
+     cte->cap = cap;
+-    invept(pml4);
++    eptInvalidateAfterFrameMap(pml4);
+ 
+     return EXCEPTION_NONE;
+ }
+@@ -1000,7 +1014,7 @@ static exception_t performEPTPageMapPDE(cap_t cap, cte_t *cte, ept_pde_t *pdSlot
+         pdSlot[1] = pde2;
+     }
+     cte->cap = cap;
+-    invept(pml4);
++    eptInvalidateAfterFrameMap(pml4);
+ 
+     return EXCEPTION_NONE;
+ }
+-- 
+2.43.0
+

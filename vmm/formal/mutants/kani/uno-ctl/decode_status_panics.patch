@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..f88e497 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1743,7 +1743,7 @@ impl Response {
+         if ver_major != VERSION_MAJOR {
+             return Err(DecodeError::Version);
+         }
+-        let status = Status::from_wire(status_raw).ok_or(DecodeError::Value)?;
++        let status = Status::from_wire(status_raw).expect("mutant: an unknown status panics");
+         if rflags & !RSP_F_MORE != 0 {
+             return Err(DecodeError::Value);
+         }

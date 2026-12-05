@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[package]
+name = "uno-ctl"
+license = "MIT"
+description = "uno-ctl: control protocol between the service Linux VM and the VM manager (docs/UNO_CTL.md)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Test support only (PRNG, request generators). Never enabled in the manager build.
+testkit = []
+# Kani only: the uno-ctl 1.6 proofs (src/kani_proofs_v16.rs). Needs `CREATE.wall_clock_ns`, i.e. the
+# rtc branch; enable with `cargo kani --features testkit,kani-v16`. Does nothing outside `cargo kani`.
+kani-v16 = []
+
+[dependencies]
+
+[[test]]
+name = "proto"
+required-features = ["testkit"]
+
+[[test]]
+name = "race"
+required-features = ["testkit"]
+
+[[test]]
+name = "fuzz_parse"
+required-features = ["testkit"]

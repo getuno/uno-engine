@@ -1,0 +1,12 @@
+[
+ {"name": "HELLO: SET_MEM_MAX", "expect": "CTL\\|TEST b3: HELLO announces SET_MEM_MAX: PASS", "timeout": 600},
+ {"name": "plain VM created with the large RAM", "expect": "CTL\\|TEST b3 plain: a VM on the plain VMM image is created with the large RAM and starts: PASS", "timeout": 120},
+ {"name": "plain guest sees all its RAM", "expect": "VM\\d+\\| [^\\n]*UNO_GUEST RAM: System RAM \\d+ MiB \\(\\d+ MiB from 4 GiB\\) of (?:[2-9]\\d{3}|\\d{5}) MiB [^\\n]*: ok", "timeout": 2400},
+ {"name": "plain guest powers off on the button", "expect": "CTL\\|TEST b3 plain: its guest comes up and powers off on the ACPI button, POWER_DONE says so: PASS", "timeout": 2400},
+ {"name": "plain VM gone", "expect": "CTL\\|TEST b3 plain: the VM destroyed, the pool whole again: PASS", "timeout": 300},
+ {"name": "SMP VM created with the large RAM", "expect": "CTL\\|TEST b3 plain: a VM on the SMP VMM image is created with the large RAM and starts: PASS", "timeout": 120},
+ {"name": "SMP guest sees all its RAM", "expect": "VM\\d+\\| [^\\n]*UNO_GUEST RAM: System RAM \\d+ MiB \\(\\d+ MiB from 4 GiB\\) of (?:[2-9]\\d{3}|\\d{5}) MiB [^\\n]*: ok", "timeout": 2400},
+ {"name": "SMP guest takes a second vCPU", "expect": "CTL\\|TEST b3 plain: its guest comes up and takes a second vCPU \\(SET_VCPUS, VCPUS_DONE\\): PASS", "timeout": 2400},
+ {"name": "SMP VM gone", "expect": "CTL\\|TEST b3 plain: the SMP VM destroyed, the pool whole again: PASS", "timeout": 300},
+ {"name": "B3 result", "expect": "CTL\\|RESULT b3: PASS", "timeout": 60}
+]

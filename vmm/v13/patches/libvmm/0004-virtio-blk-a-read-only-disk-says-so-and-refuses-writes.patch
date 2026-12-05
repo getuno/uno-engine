@@ -1,0 +1,89 @@
+From 32b89f97c838207c3d901b819d35d0ba921eb631 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 10 Nov 2026 18:00:00 +0000
+Subject: [PATCH] virtio-blk: a read-only disk says so and refuses writes
+ (uno-vmm R3)
+
+blk_storage_info.read_only of sDDF was ignored: the guest saw a writable disk
+and its writes went to the server. With R3 of gap 2.3 a VM may get a read-only
+disk from the backend in the service VM (uno-ring-blk --ro). The flag is now
+read once at init (the server may not change it later), VIRTIO_BLK_F_RO is
+offered and accepted, and a VIRTIO_BLK_T_OUT request on such a disk is
+answered VIRTIO_BLK_S_IOERR in the VMM without going to the server.
+---
+ include/libvmm/virtio/block.h |  2 ++
+ src/virtio/block.c            | 24 ++++++++++++++++++++++--
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/include/libvmm/virtio/block.h b/include/libvmm/virtio/block.h
+index 5d80c3d..69a2a25 100644
+--- a/include/libvmm/virtio/block.h
++++ b/include/libvmm/virtio/block.h
+@@ -199,6 +199,8 @@ struct virtio_blk_device {
+     uint32_t ialloc_idxlist[SDDF_MAX_QUEUE_CAPACITY];
+     /* Sddf structures */
+     blk_storage_info_t *storage_info;
++    /* uno-vmm: storage_info->read_only as it was at init (the server may not flip it later) */
++    bool read_only;
+     blk_queue_handle_t queue_h;
+     uint32_t queue_capacity;
+     uintptr_t data_region;
+diff --git a/src/virtio/block.c b/src/virtio/block.c
+index 81722e5..0593046 100644
+--- a/src/virtio/block.c
++++ b/src/virtio/block.c
+@@ -204,6 +204,9 @@ static inline bool virtio_blk_get_device_features(struct virtio_device *dev, uin
+         *features = *features | BIT(VIRTIO_BLK_F_SEG_MAX);
+         *features = *features | BIT(VIRTIO_BLK_F_TOPOLOGY);
+         *features = *features | BIT(VIRTIO_F_INDIRECT_DESC);
++        if (device_state(dev)->read_only) {
++            *features = *features | BIT(VIRTIO_BLK_F_RO);
++        }
+         break;
+     /* features bits 32 to 63 */
+     case 1:
+@@ -231,6 +234,9 @@ static inline bool virtio_blk_set_driver_features(struct virtio_device *dev, uin
+     device_features |= BIT(VIRTIO_BLK_F_SEG_MAX);
+     device_features |= BIT(VIRTIO_BLK_F_TOPOLOGY);
+     device_features |= BIT(VIRTIO_F_INDIRECT_DESC);
++    if (device_state(dev)->read_only) {
++        device_features |= BIT(VIRTIO_BLK_F_RO);
++    }
+ 
+     switch (dev->regs.driver_features_sel) {
+     /* feature bits 0 to 31 */
+@@ -518,8 +524,21 @@ static bool handle_client_requests(struct virtio_device *dev, int *num_reqs_cons
+         assert(decode_virtio_block_request(vq, desc_head, &state->reqsbk[req_id]));
+ 
+         switch (state->reqsbk[req_id].virtio_req_type) {
+-        case VIRTIO_BLK_T_IN:
+-        case VIRTIO_BLK_T_OUT: {
++        case VIRTIO_BLK_T_OUT:
++            if (state->read_only) {
++                /* uno-vmm: a read-only disk; a driver that ignores VIRTIO_BLK_F_RO gets an I/O error here,
++                 * and the server refuses such a write too */
++                nums_consumed += 1;
++                assert(virtio_virtq_pop_avail(vq, &desc_head));
++                virtio_blk_set_req_fail(vq, &state->reqsbk[req_id]);
++                virtio_virtq_add_used(vq, state->reqsbk[req_id].virtio_desc_head, 0);
++                ialloc_free(&state->ialloc, req_id);
++                state->reqsbk[req_id].state = VIRTIO_BLK_REQ_STATE_INVALID;
++                have_responses = true;
++                break;
++            }
++            __attribute__((fallthrough));
++        case VIRTIO_BLK_T_IN: {
+             /* Quick sanity check, the body must be of multiple sector size,
+              * if it is not then something is wrong with the decoding process
+              * or the guest was malicious. The former is more likely so we
+@@ -846,6 +865,7 @@ static struct virtio_device *virtio_blk_init(struct virtio_blk_device *blk_dev,
+     dev->device_data = blk_dev;
+ 
+     blk_dev->storage_info = storage_info;
++    blk_dev->read_only = storage_info->read_only;
+     blk_dev->queue_h = *queue_h;
+     blk_dev->data_region = data_region;
+     blk_dev->queue_capacity = queue_capacity;
+-- 
+2.43.0
+

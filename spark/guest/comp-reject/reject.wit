@@ -1,0 +1,20 @@
+// SPDX-FileCopyrightText: 2026 Uno
+// SPDX-License-Identifier: MIT
+// Components the deploy check must refuse (selftest `spark-gw components`).
+package spark-test:reject;
+
+interface evil {
+  poke: func();
+}
+
+/// Imports an interface Spark does not provide.
+world evil-import {
+  include uno:spark/spark@0.1.0;
+  import evil;
+}
+
+/// Does not export wasi:http/incoming-handler.
+world no-handler {
+  import uno:spark/log@0.1.0;
+  export run: func();
+}

@@ -1,0 +1,780 @@
+From d29052afd07963611a614bcb0f40af420ab569f4 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 14:27:44 -0300
+Subject: [PATCH 1/5] x86: AMD SVM backend of the VCPU (CONFIG_X86_SVM)
+
+With a seL4 kernel built with KernelX86SVM (uno-vmm kernel-patches/svm),
+svm.c implements the VCPU interface of arch/x86_64/vcpu.h and the paging
+mode queries / guest start of guest.c on top of the SVM invocations
+(ReadVMCB/WriteVMCB, VMEnter with RIP, MISC1 intercepts and EVENTINJ).
+vcpu.c and the VMX parts of guest.c are compiled only without
+CONFIG_X86_SVM, so the VMX build is unchanged.
+
+The rest of libvmm keeps its VMX view: interrupt-window exiting maps onto
+V_IRQ + the VINTR intercept, the VM-entry interruption field onto EVENTINJ
+(same layout in bits 31:0). HLT puts the VCPU to sleep until an interrupt
+is injected. GPRs, interrupt shadow and RSP are written back only if the
+exit handler changed them.
+---
+ include/libvmm/arch/x86_64/svm.h |  83 +++++
+ src/arch/x86_64/guest.c          |   3 +
+ src/arch/x86_64/svm.c            | 619 +++++++++++++++++++++++++++++++
+ src/arch/x86_64/vcpu.c           |   4 +
+ 4 files changed, 709 insertions(+)
+ create mode 100644 include/libvmm/arch/x86_64/svm.h
+ create mode 100644 src/arch/x86_64/svm.c
+
+diff --git a/include/libvmm/arch/x86_64/svm.h b/include/libvmm/arch/x86_64/svm.h
+new file mode 100644
+index 0000000..5bc0394
+--- /dev/null
++++ b/include/libvmm/arch/x86_64/svm.h
+@@ -0,0 +1,83 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * AMD SVM backend of the x86 VCPU, for a seL4 kernel built with KernelX86SVM (uno-vmm
++ * kernel-patches/svm). Selected at compile time by CONFIG_X86_SVM from the kernel config;
++ * without it this header is empty and the Intel VMX backend (vcpu.c, fault.c) is used.
++ *
++ * The rest of libvmm talks to the VCPU through the interface of vcpu.h and keeps its VMX view of
++ * a VM exit: svm_fault.c translates SVM exits (IOIO, NPF, MSR, ...) into the VMX qualification
++ * formats the device models expect, and svm.c maps "interrupt-window exiting" onto V_IRQ + the
++ * VINTR intercept and the VM-entry interruption field onto EVENTINJ (same layout in [31:0]).
++ *
++ * Documents referenced:
++ * [1] AMD64 Architecture Programmer's Manual, Volume 2: System Programming, rev. 3.42,
++ *     chapter 15 "Secure Virtual Machine" and appendix B "Layout of VMCB".
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <microkit.h>
++
++#if defined(CONFIG_X86_SVM)
++
++#include <sel4/arch/svm.h>
++
++#define SVM_EFER_SVME (1ull << 12)
++
++/* Instruction intercepts the VMM always asks for (MISC1). The kernel adds its mandatory ones
++ * (INTR, NMI, INIT, SHUTDOWN, IOIO/MSR maps, ...). VINTR is added while an interrupt window is
++ * open. */
++#define SVM_VMM_INTERCEPTS (SEL4_SVM_INTERCEPT_CPUID | SEL4_SVM_INTERCEPT_HLT)
++/* CR8 reads and writes trap so that the TPR of the virtual local APIC is the only one. */
++#define SVM_VMM_CR_INTERCEPTS ((1u << 8) | (1u << (16 + 8)))
++
++/* Read / write a VMCB field of the boot VCPU (field = byte offset, see sel4/arch/svm.h).
++ * A kernel error here is a VMM bug: like the microkit_vcpu_x86_* helpers, we crash the PD. */
++uint64_t svm_vmcb_read(seL4_Word field);
++uint64_t svm_vmcb_write(seL4_Word field, uint64_t value);
++
++/* Guest control registers. Inside a VM-exit handler they are read once per exit. */
++uint64_t svm_guest_cr0(void);
++uint64_t svm_guest_cr4(void);
++uint64_t svm_guest_efer(void);
++/* EFER as the guest may see it (without the SVME bit the hardware requires). */
++uint64_t svm_guest_efer_for_guest(void);
++/* WRMSR to EFER: LMA is kept (it follows CR0.PG), SVME is forced by the kernel. */
++bool svm_guest_set_efer(uint64_t value);
++/* VMCB field of STAR/LSTAR/CSTAR/SFMASK */
++seL4_Word svm_syscall_msr_field(uint64_t msr);
++
++/* Guest RSP (not part of the VM-exit message); writes are applied when the VCPU resumes. */
++uint64_t svm_guest_rsp(void);
++void svm_guest_set_rsp(uint64_t rsp);
++
++/* EVENTINJ that will be used on the next entry (vcpu_exit_get_irq() also opens the window) */
++uint64_t vcpu_exit_get_irq_raw(void);
++
++/* Parts of the VM exit being handled that the VMX-shaped vcpu.h interface has no getter for */
++uint64_t svm_exit_info2(void);
++uint64_t svm_exit_intinfo(void);
++/* The faulting instruction completes (e.g. HLT): its interrupt shadow ends with it. */
++void svm_exit_clear_shadow(void);
++
++/* Called by the exit handler for HLT: the VCPU is not resumed until an interrupt is injected. */
++void svm_vcpu_halt(void);
++bool svm_vcpu_is_halted(void);
++
++/* Instruction length at the exit RIP: NRIP if the CPU saved it, otherwise from the
++ * instruction bytes, which must start (after prefixes) with `opcode`. 0 on mismatch. */
++int svm_exit_insn_len(const uint8_t *opcode, int opcode_len);
++/* Copy up to 15 instruction bytes at the exit RIP; returns how many could be read. */
++int svm_fetch_insn(uint8_t *buf, int len);
++
++/* Statistics of VM exits by EXITCODE, for the VMM's own reporting */
++void svm_exit_stats_print(void);
++
++#endif /* CONFIG_X86_SVM */
+diff --git a/src/arch/x86_64/guest.c b/src/arch/x86_64/guest.c
+index dd98603..2c87656 100644
+--- a/src/arch/x86_64/guest.c
++++ b/src/arch/x86_64/guest.c
+@@ -92,6 +92,8 @@ bool guest_init(arch_guest_init_t init_args)
+     return true;
+ }
+ 
++/* With an AMD SVM kernel these four live in svm.c. */
++#if !defined(CONFIG_X86_SVM)
+ bool guest_paging_on(void)
+ {
+     return microkit_vcpu_x86_read_vmcs(0, VMX_GUEST_CR0) & BIT(31);
+@@ -138,3 +140,4 @@ bool guest_start_reset_state(void)
+     microkit_vcpu_x86_on();
+     return true;
+ }
++#endif /* !CONFIG_X86_SVM */
+diff --git a/src/arch/x86_64/svm.c b/src/arch/x86_64/svm.c
+new file mode 100644
+index 0000000..ad4b7b8
+--- /dev/null
++++ b/src/arch/x86_64/svm.c
+@@ -0,0 +1,619 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * AMD SVM backend of the libvmm x86 VCPU (kernel built with KernelX86SVM, uno-vmm
++ * kernel-patches/svm). Implements the interface of arch/x86_64/vcpu.h that vcpu.c implements
++ * for Intel VMX, plus the paging-mode queries and guest start of guest.c.
++ *
++ * How the kernel API is used (uno-vmm docs/AMD_SVM_DESIGN.md):
++ *  - VMEnter carries RIP (MR0), the VMM's MISC1 intercepts (MR1, the slot VMX uses for the
++ *    primary processor-based controls) and EVENTINJ (MR2, the VM-entry interruption field
++ *    on VMX; bits [31:0] have the same layout). libmicrokit keeps them in microkit_x86_vcpu_state.
++ *  - A VM exit returns EXITCODE, EXITINFO1/2, NRIP (0 without NRIP save, e.g. QEMU TCG),
++ *    RFLAGS, interrupt shadow, CR3, the GPRs and EXITINTINFO in the message. EVENTINJ comes
++ *    back holding the event still owed to the guest (kernel patch 0005), so an injected
++ *    interrupt whose delivery was interrupted is not lost and a delivered one is not repeated.
++ *  - Everything else goes through ReadVMCB/WriteVMCB (one syscall per field).
++ *
++ * Documents referenced:
++ * [1] AMD64 Architecture Programmer's Manual, Volume 2: System Programming, rev. 3.42,
++ *     15.5 VMRUN, 15.13 interrupt intercepts, 15.20 event injection, 15.21 virtual interrupts,
++ *     appendix B (VMCB layout, segment attribute format).
++ */
++
++#include <microkit.h>
++
++#if defined(CONFIG_X86_SVM)
++
++#include <stdbool.h>
++#include <string.h>
++#include <libvmm/guest.h>
++#include <libvmm/guest_ram.h>
++#include <libvmm/util/util.h>
++#include <libvmm/arch/x86_64/vcpu.h>
++#include <libvmm/arch/x86_64/vmcs.h>
++#include <libvmm/arch/x86_64/svm.h>
++#include <libvmm/arch/x86_64/fault.h>
++#include <libvmm/arch/x86_64/instruction.h>
++#include <sel4/arch/vmenter.h>
++#include <sddf/util/printf.h>
++
++#define VCPU_CAP (BASE_VCPU_CAP + GUEST_BOOT_VCPU_ID)
++
++/* State of the VM exit being handled (valid between vcpu_cache_exit_state() and
++ * vcpu_exit_prepare_resume()). Outside of it (in notified()) the guest is stopped, and what is
++ * not in microkit_x86_vcpu_state is read from the VMCB. */
++struct svm_exit_state {
++    bool valid;
++
++    uint64_t rip;
++    uint64_t intercepts;
++    uint64_t eventinj;
++
++    uint64_t code;
++    uint64_t info1;
++    uint64_t info2;
++    uint64_t nrip;
++    uint64_t rflags;
++    uint64_t int_state;
++    uint64_t cr3;
++    uint64_t exitintinfo;
++
++    seL4_VCPUContext vctx;
++    /* to write the GPRs / interrupt shadow back only if the handler changed them */
++    seL4_VCPUContext vctx_at_exit;
++    uint64_t int_state_at_exit;
++
++    /* lazily read once per exit */
++    bool have_cr0, have_cr4, have_efer, have_rsp, rsp_dirty;
++    uint64_t cr0, cr4, efer, rsp;
++};
++
++static struct svm_exit_state ex;
++
++/* INT_CTL as last written by us: V_IRQ is set only while an interrupt window is open. */
++static uint64_t svm_int_ctl;
++/* The guest executed HLT and waits for an interrupt: the VCPU is off until one is injected. */
++static bool svm_halted;
++/* Interrupts and exceptions handed to the guest, by vector (for the VMM's statistics) */
++uint64_t svm_injected[256];
++
++uint64_t svm_vmcb_read(seL4_Word field)
++{
++    seL4_X86_VCPU_ReadVMCB_t r = seL4_X86_VCPU_ReadVMCB(VCPU_CAP, field);
++    if (r.error != seL4_NoError) {
++        LOG_VMM_ERR("ReadVMCB(0x%lx) failed: %d\n", field, (int)r.error);
++        microkit_internal_crash(r.error);
++    }
++    return r.value;
++}
++
++uint64_t svm_vmcb_write(seL4_Word field, uint64_t value)
++{
++    seL4_X86_VCPU_WriteVMCB_t r = seL4_X86_VCPU_WriteVMCB(VCPU_CAP, field, value);
++    if (r.error != seL4_NoError) {
++        LOG_VMM_ERR("WriteVMCB(0x%lx, 0x%lx) failed: %d\n", field, value, (int)r.error);
++        microkit_internal_crash(r.error);
++    }
++    return r.written;
++}
++
++uint64_t svm_guest_cr0(void)
++{
++    if (!ex.valid) {
++        return svm_vmcb_read(SEL4_SVM_VMCB_CR0);
++    }
++    if (!ex.have_cr0) {
++        ex.cr0 = svm_vmcb_read(SEL4_SVM_VMCB_CR0);
++        ex.have_cr0 = true;
++    }
++    return ex.cr0;
++}
++
++uint64_t svm_guest_cr4(void)
++{
++    if (!ex.valid) {
++        return svm_vmcb_read(SEL4_SVM_VMCB_CR4);
++    }
++    if (!ex.have_cr4) {
++        ex.cr4 = svm_vmcb_read(SEL4_SVM_VMCB_CR4);
++        ex.have_cr4 = true;
++    }
++    return ex.cr4;
++}
++
++uint64_t svm_guest_efer(void)
++{
++    if (!ex.valid) {
++        return svm_vmcb_read(SEL4_SVM_VMCB_EFER);
++    }
++    if (!ex.have_efer) {
++        ex.efer = svm_vmcb_read(SEL4_SVM_VMCB_EFER);
++        ex.have_efer = true;
++    }
++    return ex.efer;
++}
++
++uint64_t svm_guest_efer_for_guest(void)
++{
++    return svm_guest_efer() & ~SVM_EFER_SVME;
++}
++
++bool svm_guest_set_efer(uint64_t value)
++{
++    /* Writable EFER bits of our virtual CPU: SCE (0), LME (8), NXE (11). LMA (10) is
++     * read-only and follows CR0.PG; SVME (12) is hidden from the guest (the hardware needs it
++     * set, the kernel forces it). FFXSR/LMSLE/TCE are not advertised. */
++    const uint64_t writable = BIT(0) | IA32_EFER_LME | BIT(11);
++    if (value & ~(writable | IA32_EFER_LMA)) {
++        LOG_VMM_ERR("guest wrote unsupported EFER bits 0x%lx\n", value);
++        return false;
++    }
++    uint64_t old = svm_guest_efer();
++    if ((svm_guest_cr0() & CR0_PG) && ((old ^ value) & IA32_EFER_LME)) {
++        /* [1] 14.6.1: LME cannot change while paging is enabled (#GP) */
++        return false;
++    }
++    uint64_t efer = (value & writable) | (old & IA32_EFER_LMA);
++    uint64_t written = svm_vmcb_write(SEL4_SVM_VMCB_EFER, efer);
++    if (ex.valid) {
++        ex.efer = written;
++        ex.have_efer = true;
++    }
++    return true;
++}
++
++seL4_Word svm_syscall_msr_field(uint64_t msr)
++{
++    switch (msr) {
++    case 0xc0000081:
++        return SEL4_SVM_VMCB_STAR;
++    case 0xc0000082:
++        return SEL4_SVM_VMCB_LSTAR;
++    case 0xc0000083:
++        return SEL4_SVM_VMCB_CSTAR;
++    default:
++        return SEL4_SVM_VMCB_SFMASK;
++    }
++}
++
++uint64_t svm_guest_rsp(void)
++{
++    if (!ex.valid) {
++        return svm_vmcb_read(SEL4_SVM_VMCB_RSP);
++    }
++    if (!ex.have_rsp) {
++        ex.rsp = svm_vmcb_read(SEL4_SVM_VMCB_RSP);
++        ex.have_rsp = true;
++    }
++    return ex.rsp;
++}
++
++void svm_guest_set_rsp(uint64_t rsp)
++{
++    if (!ex.valid) {
++        svm_vmcb_write(SEL4_SVM_VMCB_RSP, rsp);
++        return;
++    }
++    ex.rsp = rsp;
++    ex.have_rsp = true;
++    ex.rsp_dirty = true;
++}
++
++bool guest_paging_on(void)
++{
++    return svm_guest_cr0() & CR0_PG;
++}
++
++bool guest_in_64_bits(void)
++{
++    return guest_paging_on() && (svm_guest_efer() & IA32_EFER_LMA);
++}
++
++/* ---- guest instruction bytes ---- */
++
++int svm_fetch_insn(uint8_t *buf, int len)
++{
++    uint64_t rip = ex.valid ? ex.rip : microkit_x86_vcpu_state.rip;
++    int got = 0;
++    while (got < len) {
++        uint64_t gpa;
++        size_t remaining;
++        if (!gva_to_gpa(GUEST_BOOT_VCPU_ID, rip + got, &gpa, &remaining)) {
++            break;
++        }
++        size_t n = MIN(remaining, (size_t)(len - got));
++        void *hva = gpa_to_hva(gpa, n);
++        if (!hva) {
++            break;
++        }
++        memcpy(buf + got, hva, n);
++        got += n;
++    }
++    return got;
++}
++
++static bool insn_is_prefix(uint8_t b)
++{
++    switch (b) {
++    case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x64: case 0x65: /* segment */
++    case 0x66: case 0x67: case 0xf0: case 0xf2: case 0xf3:             /* size, lock, rep */
++        return true;
++    default:
++        return (b & 0xf0) == 0x40; /* REX (64-bit mode) */
++    }
++}
++
++int svm_exit_insn_len(const uint8_t *opcode, int opcode_len)
++{
++    if (ex.nrip) {
++        /* [1] 15.7.1: next sequential instruction pointer, valid for instruction intercepts */
++        return ex.nrip - ex.rip;
++    }
++    uint8_t buf[X86_MAX_INSTRUCTION_LENGTH];
++    int n = svm_fetch_insn(buf, sizeof(buf));
++    int i = 0;
++    while (i < n && insn_is_prefix(buf[i])) {
++        i++;
++    }
++    if (i + opcode_len > n || memcmp(buf + i, opcode, opcode_len) != 0) {
++        LOG_VMM_ERR("instruction at RIP 0x%lx is not the expected one (exit 0x%lx)\n", ex.rip, ex.code);
++        return 0;
++    }
++    return i + opcode_len;
++}
++
++/* ---- VCPU set-up ---- */
++
++static void svm_set_seg(int seg, uint16_t selector, uint16_t attrib, uint32_t limit, uint64_t base)
++{
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_SELECTOR(seg), selector);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_ATTRIB(seg), attrib);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_LIMIT(seg), limit);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_BASE(seg), base);
++}
++
++/* [1] B: VMCB segment attributes are descriptor bits 40..47 (type, S, DPL, P) in [7:0] and
++ * bits 52..55 (AVL, L, D/B, G) in [11:8]. */
++#define SVM_ATTR_CODE64 0xa9b /* present, DPL 0, execute/read accessed, L=1, G=1 */
++#define SVM_ATTR_DATA   0xc93 /* present, DPL 0, read/write accessed, D/B=1, G=1 */
++#define SVM_ATTR_TSS64  0x08b /* present, busy 64-bit TSS */
++
++static bool svm_set_check(seL4_Word field, uint64_t value, const char *name)
++{
++    uint64_t written = svm_vmcb_write(field, value);
++    if (written != value) {
++        LOG_VMM_ERR("%s: wrote 0x%lx, kernel uses 0x%lx\n", name, value, written);
++        return false;
++    }
++    return true;
++}
++
++bool vcpu_set_up_long_mode(uint64_t cr3, uint64_t gdt_gpa, uint64_t gdt_limit)
++{
++    /* Unlike VMX, SVM needs no CR0/CR4 guest-host masks: CR0.NE is not forced, CR0.PG=0
++     * and real mode run natively, and CR0/CR4/EFER writes do not trap. */
++    if (!svm_set_check(SEL4_SVM_VMCB_CR0, CR0_LONG_MODE | CR0_NE, "CR0") ||
++        !svm_set_check(SEL4_SVM_VMCB_CR3, cr3, "CR3") ||
++        !svm_set_check(SEL4_SVM_VMCB_CR4, CR4_DEFAULT, "CR4") ||
++        !svm_set_check(SEL4_SVM_VMCB_EFER, IA32_EFER_LM_DEFAULT | SVM_EFER_SVME, "EFER")) {
++        return false;
++    }
++    svm_vmcb_write(SEL4_SVM_VMCB_RFLAGS, RFLAGS_DEFAULT);
++    svm_vmcb_write(SEL4_SVM_VMCB_G_PAT, PAT_RESET_VALUE);
++    svm_vmcb_write(SEL4_SVM_VMCB_DR7, 0x400);
++    svm_vmcb_write(SEL4_SVM_VMCB_DR6, 0xffff0ff0);
++    svm_vmcb_write(SEL4_SVM_VMCB_CPL, 0);
++
++    svm_set_seg(SEL4_SVM_SEG_CS, 8, SVM_ATTR_CODE64, 0xffffffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_DS, 16, SVM_ATTR_DATA, 0xffffffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_ES, 16, SVM_ATTR_DATA, 0xffffffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_SS, 16, SVM_ATTR_DATA, 0xffffffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_FS, 0, 0, 0, 0);
++    svm_set_seg(SEL4_SVM_SEG_GS, 0, 0, 0, 0);
++    svm_set_seg(SEL4_SVM_SEG_LDTR, 0, 0, 0, 0);
++    svm_set_seg(SEL4_SVM_SEG_TR, 0, SVM_ATTR_TSS64, 0x67, 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_BASE(SEL4_SVM_SEG_GDTR), gdt_gpa);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_LIMIT(SEL4_SVM_SEG_GDTR), gdt_limit);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_BASE(SEL4_SVM_SEG_IDTR), 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_LIMIT(SEL4_SVM_SEG_IDTR), 0);
++
++    /* Intercepts besides the instruction ones passed at every VMEnter (MISC1) */
++    svm_vmcb_write(SEL4_SVM_VMCB_INTERCEPT_CR, SVM_VMM_CR_INTERCEPTS);
++    svm_vmcb_write(SEL4_SVM_VMCB_INTERCEPT_EXC, 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_INTERCEPT_MISC2, 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_TSC_OFFSET, 0);
++    svm_int_ctl = 0;
++    svm_vmcb_write(SEL4_SVM_VMCB_INT_CTL, svm_int_ctl);
++    svm_vmcb_write(SEL4_SVM_VMCB_INT_STATE, 0);
++    return true;
++}
++
++bool vcpu_set_up_reset_state(void)
++{
++    /* The UEFI path (guest_start_reset_state) is not brought up on SVM yet. */
++    LOG_VMM_ERR("SVM: starting a guest in reset state (UEFI) is not implemented\n");
++    return false;
++}
++
++bool guest_start_long_mode(uint64_t kernel_rip, uint64_t cr3, uint64_t gdt_gpa, uint64_t gdt_limit,
++                           seL4_VCPUContext *initial_regs)
++{
++    if (!vcpu_set_up_long_mode(cr3, gdt_gpa, gdt_limit)) {
++        LOG_VMM_ERR("Failed to set up virtual CPU\n");
++        return false;
++    }
++
++    /* Linux expects the GPA of the "zero page" in RSI, etc. */
++    microkit_vcpu_x86_write_regs(GUEST_BOOT_VCPU_ID, initial_regs);
++
++    LOG_VMM("starting guest in long mode at 0x%lx (AMD SVM)\n", kernel_rip);
++    microkit_x86_vcpu_state.rip = kernel_rip;
++    microkit_x86_vcpu_state.prim_proc_ctl = SVM_VMM_INTERCEPTS;
++    microkit_x86_vcpu_state.irq_info = 0;
++    svm_halted = false;
++    microkit_vcpu_x86_on();
++    return true;
++}
++
++bool guest_start_reset_state(void)
++{
++    return vcpu_set_up_reset_state();
++}
++
++/* ---- VM exit state ---- */
++
++void vcpu_cache_exit_state(microkit_msginfo msginfo)
++{
++    assert(!ex.valid);
++    assert(microkit_msginfo_get_count(msginfo) == SEL4_VMENTER_NUM_FAULT_MSGS);
++
++    /* libmicrokit already moved MR0..MR2 into microkit_x86_vcpu_state */
++    ex.rip = microkit_x86_vcpu_state.rip;
++    ex.intercepts = microkit_x86_vcpu_state.prim_proc_ctl;
++    ex.eventinj = microkit_x86_vcpu_state.irq_info;
++
++    ex.code = microkit_mr_get(SEL4_VMENTER_SVM_EXITCODE_MR);
++    ex.info1 = microkit_mr_get(SEL4_VMENTER_SVM_EXITINFO1_MR);
++    ex.info2 = microkit_mr_get(SEL4_VMENTER_SVM_EXITINFO2_MR);
++    ex.nrip = microkit_mr_get(SEL4_VMENTER_SVM_NRIP_MR);
++    ex.rflags = microkit_mr_get(SEL4_VMENTER_FAULT_RFLAGS_MR);
++    ex.int_state = microkit_mr_get(SEL4_VMENTER_SVM_INT_STATE_MR) & 1;
++    ex.cr3 = microkit_mr_get(SEL4_VMENTER_FAULT_CR3_MR);
++    ex.exitintinfo = microkit_mr_get(SEL4_VMENTER_FAULT_EXITINTINFO);
++
++    ex.vctx.eax = microkit_mr_get(SEL4_VMENTER_FAULT_EAX);
++    ex.vctx.ebx = microkit_mr_get(SEL4_VMENTER_FAULT_EBX);
++    ex.vctx.ecx = microkit_mr_get(SEL4_VMENTER_FAULT_ECX);
++    ex.vctx.edx = microkit_mr_get(SEL4_VMENTER_FAULT_EDX);
++    ex.vctx.esi = microkit_mr_get(SEL4_VMENTER_FAULT_ESI);
++    ex.vctx.edi = microkit_mr_get(SEL4_VMENTER_FAULT_EDI);
++    ex.vctx.ebp = microkit_mr_get(SEL4_VMENTER_FAULT_EBP);
++    ex.vctx.r8 = microkit_mr_get(SEL4_VMENTER_FAULT_R8);
++    ex.vctx.r9 = microkit_mr_get(SEL4_VMENTER_FAULT_R9);
++    ex.vctx.r10 = microkit_mr_get(SEL4_VMENTER_FAULT_R10);
++    ex.vctx.r11 = microkit_mr_get(SEL4_VMENTER_FAULT_R11);
++    ex.vctx.r12 = microkit_mr_get(SEL4_VMENTER_FAULT_R12);
++    ex.vctx.r13 = microkit_mr_get(SEL4_VMENTER_FAULT_R13);
++    ex.vctx.r14 = microkit_mr_get(SEL4_VMENTER_FAULT_R14);
++    ex.vctx.r15 = microkit_mr_get(SEL4_VMENTER_FAULT_R15);
++
++    ex.vctx_at_exit = ex.vctx;
++    ex.int_state_at_exit = ex.int_state;
++    ex.have_cr0 = ex.have_cr4 = ex.have_efer = ex.have_rsp = ex.rsp_dirty = false;
++    ex.valid = true;
++}
++
++uint64_t vcpu_exit_get_rip(void)
++{
++    assert(ex.valid);
++    return ex.rip;
++}
++
++static void svm_wake(void)
++{
++    if (svm_halted) {
++        svm_halted = false;
++        microkit_vcpu_x86_on();
++    }
++}
++
++/* Open or close the interrupt window: [1] 15.21.4, a virtual interrupt (V_IRQ) with the VINTR
++ * intercept exits as soon as the guest could take an interrupt (RFLAGS.IF=1, no interrupt
++ * shadow); V_IGN_TPR because the virtual local APIC does the priority check itself. */
++static void svm_irq_window(bool open)
++{
++    uint64_t icpt = SVM_VMM_INTERCEPTS | (open ? SEL4_SVM_INTERCEPT_VINTR : 0);
++    if (ex.valid) {
++        ex.intercepts = icpt;
++    } else {
++        microkit_x86_vcpu_state.prim_proc_ctl = icpt;
++    }
++    uint64_t int_ctl = open ? (SEL4_SVM_INT_CTL_V_IRQ | SEL4_SVM_INT_CTL_V_IGN_TPR | SEL4_SVM_INT_CTL_V_INTR_PRIO(0xf))
++                            : 0;
++    if (int_ctl != svm_int_ctl) {
++        svm_vmcb_write(SEL4_SVM_VMCB_INT_CTL, int_ctl);
++        svm_int_ctl = int_ctl;
++    }
++}
++
++/* The APIC model speaks VMX: "primary processor-based controls" with or without
++ * interrupt-window exiting. */
++void vcpu_exit_update_ppvc(uint64_t ppvc)
++{
++    svm_irq_window(!!(ppvc & VMCS_PPVC_IRQ_WINDOW_EXIT));
++}
++
++uint64_t vcpu_exit_get_irq_raw(void)
++{
++    return ex.valid ? ex.eventinj : microkit_x86_vcpu_state.irq_info;
++}
++
++/* Only lapic_maintenance() calls this, when it has an eligible interrupt and asks whether
++ * another event is still waiting to be injected. If so, the interrupt stays in the IRR: open
++ * the interrupt window, so that we come back as soon as the guest has taken the pending event
++ * and can take the next one (as KVM does). Without this it would wait for the next unrelated
++ * VM exit, possibly forever if the guest halts. */
++uint64_t vcpu_exit_get_irq(void)
++{
++    uint64_t ev = vcpu_exit_get_irq_raw();
++    if (ev & SEL4_SVM_EVENT_VALID) {
++        svm_irq_window(true);
++    }
++    return ev;
++}
++
++/* `irq` has the VMX VM-entry interruption-information layout, which is EVENTINJ[31:0]. */
++void vcpu_exit_inject_irq(uint64_t irq)
++{
++    if (ex.valid) {
++        ex.eventinj = irq;
++    } else {
++        microkit_x86_vcpu_state.irq_info = irq;
++    }
++    if (irq & SEL4_SVM_EVENT_VALID) {
++        svm_injected[irq & 0xff]++;
++        svm_wake();
++    }
++}
++
++uint64_t vcpu_exit_get_reason(void)
++{
++    assert(ex.valid);
++    return ex.code;
++}
++
++uint64_t vcpu_exit_get_qualification(void)
++{
++    assert(ex.valid);
++    return ex.info1;
++}
++
++uint64_t vcpu_exit_get_instruction_len(void)
++{
++    assert(ex.valid);
++    return ex.nrip ? ex.nrip - ex.rip : 0;
++}
++
++uint64_t vcpu_exit_get_rflags(void)
++{
++    return ex.valid ? ex.rflags : svm_vmcb_read(SEL4_SVM_VMCB_RFLAGS);
++}
++
++uint64_t vcpu_exit_get_interruptability(void)
++{
++    return ex.valid ? ex.int_state : (svm_vmcb_read(SEL4_SVM_VMCB_INT_STATE) & 1);
++}
++
++uint64_t vcpu_exit_get_cr3(void)
++{
++    return ex.valid ? ex.cr3 : svm_vmcb_read(SEL4_SVM_VMCB_CR3);
++}
++
++uint64_t vcpu_exit_get_gpa(void)
++{
++    assert(ex.valid);
++    return ex.info2;
++}
++
++seL4_VCPUContext *vcpu_exit_get_context(void)
++{
++    assert(ex.valid);
++    return &ex.vctx;
++}
++
++void vcpu_exit_prepare_resume(uint64_t rip_additive)
++{
++    assert(ex.valid);
++
++    if (rip_additive) {
++        /* The instruction completed, so an interrupt shadow (STI / MOV SS) ends with it. */
++        ex.int_state = 0;
++    }
++    if (memcmp(&ex.vctx, &ex.vctx_at_exit, sizeof(ex.vctx)) != 0) {
++        microkit_vcpu_x86_write_regs(GUEST_BOOT_VCPU_ID, &ex.vctx);
++    }
++    if (ex.int_state != ex.int_state_at_exit) {
++        svm_vmcb_write(SEL4_SVM_VMCB_INT_STATE, ex.int_state);
++    }
++    if (ex.rsp_dirty) {
++        svm_vmcb_write(SEL4_SVM_VMCB_RSP, ex.rsp);
++    }
++    microkit_x86_vcpu_state.rip = ex.rip + rip_additive;
++    microkit_x86_vcpu_state.prim_proc_ctl = ex.intercepts;
++    microkit_x86_vcpu_state.irq_info = ex.eventinj;
++
++    ex.valid = false;
++}
++
++uint64_t svm_exit_info2(void)
++{
++    assert(ex.valid);
++    return ex.info2;
++}
++
++uint64_t svm_exit_intinfo(void)
++{
++    assert(ex.valid);
++    return ex.exitintinfo;
++}
++
++void svm_exit_clear_shadow(void)
++{
++    assert(ex.valid);
++    ex.int_state = 0;
++}
++
++void svm_vcpu_halt(void)
++{
++    /* Called after vcpu_exit_prepare_resume() for HLT: libmicrokit then waits for
++     * notifications instead of entering the guest; the next injected interrupt wakes it. */
++    if (microkit_x86_vcpu_state.irq_info & SEL4_SVM_EVENT_VALID) {
++        return;
++    }
++    svm_halted = true;
++    microkit_vcpu_x86_off();
++}
++
++bool svm_vcpu_is_halted(void)
++{
++    return svm_halted;
++}
++
++/* ---- diagnostics ---- */
++
++void vcpu_print_regs(size_t vcpu_id)
++{
++    seL4_VCPUContext *v = &ex.vctx;
++    LOG_VMM("dumping VCPU (ID 0x%lx) registers (AMD SVM):\n", vcpu_id);
++    LOG_VMM("    exitcode = 0x%lx (%s)\n", ex.code, fault_to_string(ex.code));
++    LOG_VMM("    exitinfo1 = 0x%lx, exitinfo2 = 0x%lx, exitintinfo = 0x%lx\n", ex.info1, ex.info2, ex.exitintinfo);
++    LOG_VMM("    eventinj = 0x%lx, intercepts = 0x%lx, int_ctl = 0x%lx\n", ex.eventinj, ex.intercepts, svm_int_ctl);
++    LOG_VMM("    rflags = 0x%lx, interrupt shadow = %lu\n", ex.rflags, ex.int_state);
++    LOG_VMM("    cr0 = 0x%lx, cr3 = 0x%lx, cr4 = 0x%lx, efer = 0x%lx\n", svm_vmcb_read(SEL4_SVM_VMCB_CR0), ex.cr3,
++            svm_vmcb_read(SEL4_SVM_VMCB_CR4), svm_vmcb_read(SEL4_SVM_VMCB_EFER));
++    LOG_VMM("    cs = 0x%lx attr 0x%lx, cpl %lu\n", svm_vmcb_read(SEL4_SVM_VMCB_SEG_SELECTOR(SEL4_SVM_SEG_CS)),
++            svm_vmcb_read(SEL4_SVM_VMCB_SEG_ATTRIB(SEL4_SVM_SEG_CS)), svm_vmcb_read(SEL4_SVM_VMCB_CPL));
++    LOG_VMM("    rip = 0x%lx, nrip = 0x%lx, rsp = 0x%lx\n", ex.rip, ex.nrip, svm_vmcb_read(SEL4_SVM_VMCB_RSP));
++    LOG_VMM("    rax = 0x%lx rbx = 0x%lx rcx = 0x%lx rdx = 0x%lx\n", v->eax, v->ebx, v->ecx, v->edx);
++    LOG_VMM("    rsi = 0x%lx rdi = 0x%lx rbp = 0x%lx\n", v->esi, v->edi, v->ebp);
++    LOG_VMM("    r8 = 0x%lx r9 = 0x%lx r10 = 0x%lx r11 = 0x%lx\n", v->r8, v->r9, v->r10, v->r11);
++    LOG_VMM("    r12 = 0x%lx r13 = 0x%lx r14 = 0x%lx r15 = 0x%lx\n", v->r12, v->r13, v->r14, v->r15);
++}
++
++void vcpu_print_instruction(size_t vcpu_id)
++{
++    uint8_t buf[X86_MAX_INSTRUCTION_LENGTH];
++    int n = svm_fetch_insn(buf, sizeof(buf));
++    LOG_VMM("instruction bytes at RIP 0x%lx (%d):", ex.rip, n);
++    for (int i = 0; i < n; i++) {
++        printf(" %02x", buf[i]);
++    }
++    printf("\n");
++}
++
++#endif /* CONFIG_X86_SVM */
+diff --git a/src/arch/x86_64/vcpu.c b/src/arch/x86_64/vcpu.c
+index 084b871..0a84a66 100644
+--- a/src/arch/x86_64/vcpu.c
++++ b/src/arch/x86_64/vcpu.c
+@@ -17,6 +17,9 @@
+ #include <libvmm/arch/x86_64/fault.h>
+ #include <sel4/arch/vmenter.h>
+ 
++/* Intel VMX backend; with an AMD SVM kernel (CONFIG_X86_SVM) svm.c provides this interface. */
++#if !defined(CONFIG_X86_SVM)
++
+ struct vcpu_fault_state {
+     bool valid;
+ 
+@@ -517,3 +520,4 @@ void vcpu_print_instruction(size_t vcpu_id)
+         LOG_VMM("0x%x\n", *((unsigned char *)gpa_to_hva(gpa, 1)));
+     }
+ }
++#endif /* !CONFIG_X86_SVM */
+-- 
+2.50.0
+

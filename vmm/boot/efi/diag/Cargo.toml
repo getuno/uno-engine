@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-efi-diag"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pure no_std boot diagnostic logic extracted from boot/efi (bootlog rollover/parsing and CPUID/MSR decision table) for host unit testing."

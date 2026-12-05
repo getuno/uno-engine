@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..1eb1547 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -996,7 +996,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             Ok(Command::BalloonTarget { target_bytes })
+         }
+         Opcode::Stats => {
+-            no_flags(flags)?;
+             // vm_id 0 = the node; then there is no incarnation to check.
+             if hdr.vm_id == 0 && hdr.incarnation != 0 {
+                 return Err(invalid(Field::Incarnation));

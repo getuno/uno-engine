@@ -1,0 +1,99 @@
+From 78c0e0746190fc732181172cd71274361fe930ad Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 03:56:57 +0000
+Subject: [PATCH] =?UTF-8?q?pci:=20passed-through=20devices=20=E2=80=94=20c?=
+ =?UTF-8?q?onfiguration=20space=20accesses=20go=20to=20a=20VMM=20callback?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+pci_register_passthrough_device() puts a real PCI device on the virtual bus: it takes a slot
+like a virtual device, but every configuration space access (mechanism #1 or ECAM) is answered
+by the VMM's callback (a filtered shadow of the real device), not by the virtual configuration
+space. Its BARs are mapped into the guest by the system description, libvmm does not trap them.
+
+uno-vmm P1 (docs/P1_PASSTHROUGH_DESIGN.md).
+---
+ include/libvmm/pci.h | 11 +++++++++++
+ src/pci.c            | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/include/libvmm/pci.h b/include/libvmm/pci.h
+index 949ed5a..b880099 100644
+--- a/include/libvmm/pci.h
++++ b/include/libvmm/pci.h
+@@ -54,6 +54,17 @@ typedef struct pci_device_register_data {
+ #define INVALID_PCI_DEVICE_HANDLE -1
+ typedef int pci_dev_handle_t;
+ 
++/* Configuration space access of a passed-through device. `offset` is the register offset (0-255).
++ * Read: put the 32-bit word at ROUND_DOWN(offset, 4) into *data (the caller shifts it, like for virtual
++ * devices). Write: *data holds `width` bytes to be written at `offset`. Return false to fail the access. */
++typedef bool (*pci_config_access_fn_t)(bool is_read, uint16_t offset, int width, uint64_t *data, void *cookie);
++
++/* A real PCI device given to the guest: it takes a slot on the virtual bus like a virtual device, but
++ * the VMM answers all its configuration space accesses (a filtered shadow of the real device). Its BARs
++ * are mapped into the guest by the system description, not trapped by libvmm. */
++pci_dev_handle_t pci_register_passthrough_device(uint8_t bus, uint8_t dev, uint8_t func, uint16_t vendor_id,
++                                                uint16_t device_id, pci_config_access_fn_t access, void *cookie);
++
+ /* Create a virtual PCI device on the virtual PCI bus. */
+ pci_dev_handle_t pci_register_device(uint8_t bus, uint8_t dev, uint8_t func, pci_device_register_data_t *device_data);
+ 
+diff --git a/src/pci.c b/src/pci.c
+index 38636b2..bc83989 100644
+--- a/src/pci.c
++++ b/src/pci.c
+@@ -120,6 +120,10 @@ struct pci_device {
+     struct pci_device_bar bars[PCI_NUM_BARS_PER_CONFIG_SPACE];
+     /* A simple bump allocator for the capabilities linked list. */
+     uint8_t next_available_cap_ptr;
++    /* Passed-through device: every configuration space access goes to this callback instead of
++     * the virtual configuration space above (pci_register_passthrough_device). */
++    pci_config_access_fn_t pt_access;
++    void *pt_cookie;
+ };
+ 
+ struct pci_ecam {
+@@ -254,6 +258,10 @@ static bool pci_ecam_emulate_access(pci_dev_handle_t handle, bool is_read, int a
+     struct pci_device *pci_device = pci_get_device(handle);
+     struct pci_config_space *config_space = &pci_device->config_space;
+ 
++    if (pci_device->pt_access) {
++        return pci_device->pt_access(is_read, config_space_offset, access_width_bytes, data, pci_device->pt_cookie);
++    }
++
+     if (is_read) {
+         /* The PCI config space is in 32-bit words, so just read it like this, then let the arch
+          * specific layer perform the shifting. */
+@@ -585,6 +593,27 @@ pci_dev_handle_t pci_register_device(uint8_t bus, uint8_t dev, uint8_t func, pci
+     return handle;
+ }
+ 
++pci_dev_handle_t pci_register_passthrough_device(uint8_t bus, uint8_t dev, uint8_t func, uint16_t vendor_id,
++                                                uint16_t device_id, pci_config_access_fn_t access, void *cookie)
++{
++    if (!access) {
++        LOG_PCI_ERR("passthrough device %u:%u.%u needs a configuration space access callback\n", bus, dev, func);
++        return INVALID_PCI_DEVICE_HANDLE;
++    }
++    pci_dev_handle_t handle = pci_register_device(bus, dev, func,
++                                                  &(pci_device_register_data_t) {
++                                                      .vendor_id = vendor_id,
++                                                      .device_id = device_id,
++                                                  });
++    if (handle == INVALID_PCI_DEVICE_HANDLE) {
++        return handle;
++    }
++    struct pci_device *pci_device = pci_get_device(handle);
++    pci_device->pt_access = access;
++    pci_device->pt_cookie = cookie;
++    return handle;
++}
++
+ bool pci_register_device_irq(pci_dev_handle_t pci_dev_handle, irq_routing_info_t irq_routing_info, virq_ack_fn_t ack_fn,
+                              void *ack_data)
+ {
+-- 
+2.43.0
+

@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-pd"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+dlmalloc = { version = "0.2.14", default-features = false }
+spark-core = { path = "../spark-core" }
+
+[features]
+default = []
+wasmtime = ["spark-core/wasmtime"]
+# Serve HTTP requests coming from the network PD via protected procedure calls.
+# The guest module (.cwasm) is embedded at build time: SPARK_EMBED_CWASM=/path/to/guest.cwasm
+net-service = ["wasmtime"]

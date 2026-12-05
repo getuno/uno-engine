@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 22 Oct 2026 20:55:00 +0000
+Subject: [PATCH] x86 snapshot: the PCI record's device limit overridable (uno-vmm U1)
+
+The U1 VMM (docs/U1_UNIFIED_VMM.md) has the D1 devices on the bus as well (vsock, virtio-mem, rng):
+with the host bridge and ISA bridge the PCI bus has more than S1_PCI_MAX_DEVS = 8 devices and
+pci_state_save() refuses the snapshot. The limit becomes a build option (-DS1_PCI_MAX_DEVS=16 in
+u1/u1.mk; the record's size follows, and U1 snapshots carry their own ABI string). S1 unchanged.
+---
+ include/libvmm/arch/x86_64/snapshot.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/include/libvmm/arch/x86_64/snapshot.h b/include/libvmm/arch/x86_64/snapshot.h
+--- a/include/libvmm/arch/x86_64/snapshot.h
++++ b/include/libvmm/arch/x86_64/snapshot.h
+@@ -127,6 +127,8 @@ bool mtrr_state_restore(const struct s1_mtrr_state *s);
+ 
+ /* ---- PCI bus (src/pci.c): config spaces and the BAR addresses the guest assigned ---- */
++#ifndef S1_PCI_MAX_DEVS
+ #define S1_PCI_MAX_DEVS 8
++#endif
+ struct s1_pci_dev {
+     uint32_t handle;
+     uint32_t sticky_cmd_bits;

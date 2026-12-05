@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-foundation-serve"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Foundation host (N): the guardian behind hyper, store in memory + an append-only file, ops and /v1/run on Spark (M1_SPEC §1)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "uno-foundation-serve"
+path = "src/main.rs"
+
+[dependencies]
+uno-guardian = { path = "../uno-guardian" }
+# The default runner: ops and /v1/run code in-process on boa (the same as in the Spark cell).
+uno-jsrun = { path = "../uno-jsrun" }
+# FND_STORE=log:<path>: the Storage PD's on-disk journal format over a file.
+uno-store-log = { path = "../uno-store-log", features = ["std"] }
+# FND_STORE=pdsim:<path>: the Storage PD's own code on its native harness, the Guardian over fnd-log.
+uno-storage-pd = { path = "../uno-storage-pd", features = ["std", "guardian"] }
+# FND_POLICY=wasm:<uno_policy.wasm>: the policy module in Wasmtime, one instance per space, as
+# in the guardian PD (M1_SPEC §12).
+uno-policy-host = { path = "../uno-policy-host" }
+# FND_REPL=<addr>: the synchronous copy of the journal on a keeper (M1_SPEC §14).
+uno-repl = { path = "../uno-repl", features = ["std"] }
+# FND_RUNNER=cell:<fnd-oprun.wasm>: every op in a fresh cell of the Spark runtime (the code the
+# seL4 cells run), as the guardian PD will hand ops to the cell manager (M1_SPEC §9, cell.rs).
+spark-core = { path = "../spark-core", features = ["wasmtime"] }
+spark-proto = { path = "../spark-proto", features = ["std"] }
+# `cranelift`: a `.wasm` module is compiled at start; a `.cwasm` (spark-deploy) is mapped as is.
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std", "cranelift"] }
+serde_json = "1"
+base64 = "0.22"
+# Spark /v1/run client, as spark-gw's console client.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# Same HTTP stack as crates/spark-serve.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "http1"] }
+http-body-util = "0.1"
+bytes = "1"
+
+[dev-dependencies]
+uno-space = { path = "../uno-space" }
+# The gateway's own KV client and its behaviour suite, run against the guardian's KV view.
+spark-gw = { path = "../spark-gw" }
+# The guardian PD's request side (tests/kv_node.rs): the gateway's KV over the data link to it.
+uno-guardian-link = { path = "../uno-guardian-link", features = ["std"] }
+uno-guardian-core = { path = "../uno-guardian-core" }
+# A local Spark front (the in-process cell) whose apps import `space.*`.
+spark-serve = { path = "../spark-serve", features = ["dev-builder"] }
+spark-signer = { path = "../spark-signer" }
+# examples/servecheck.rs: the wasm builder spark-serve uses for the cells (the pinned compiler).
+spark-deploy = { path = "../spark-deploy", default-features = false }
+# The native model of the cell system with its data link: `space.*` over the link and the node's
+# copy tunnelled to the keeper (tests/space_cell.rs).
+spark-cell-sim = { path = "../spark-cell-sim" }
+# WAT apps of examples/servecheck.rs, built for the cell system by the pinned wasmtime CLI.
+wat = "~1.258"

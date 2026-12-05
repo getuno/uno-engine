@@ -1,0 +1,33 @@
+Mutant of kernel-patches/vtx/0013 (scripts/vtx/dl-mutants.sh): dl-early
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7c95727..ec2fa86 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1493,7 +1493,7 @@ void vtx_deadline_resume(tcb_t *tcb)
+         return;
+     }
+     uint64_t now = x86_rdtsc();
+-    if (now < vcpu->deadline) {
++    if (now + (2000ull * x86KStscMhz) < vcpu->deadline) { /* MUTANT: 2 ms early */
+         return;
+     }
+     assert(tcb == NODE_STATE(ksCurThread));
+@@ -1513,7 +1513,7 @@ static void vtx_deadline_arm(vcpu_t *vcpu)
+     uint32_t pin = vmread(VMX_CONTROL_PIN_EXECUTION_CONTROLS);
+     if (vcpu->deadline_on && vcpu->deadline) {
+         uint64_t now = x86_rdtsc();
+-        uint64_t left = vcpu->deadline > now ? vcpu->deadline - now : 0;
++        uint64_t left = vcpu->deadline > now + (2000ull * x86KStscMhz) ? vcpu->deadline - now - (2000ull * x86KStscMhz) : 0; /* MUTANT */
+         uint64_t value = 0;
+         if (left) {
+             value = ((left + MASK(vtx_ptimer_shift)) >> vtx_ptimer_shift) + 1;
+@@ -1624,7 +1624,7 @@ exception_t handleVmexit(void)
+     if (reason == VMX_PREEMPTION_TIMER && NODE_STATE(ksCurThread)->tcbArch.tcbVCPU->deadline_on) {
+         vcpu_t *vcpu = NODE_STATE(ksCurThread)->tcbArch.tcbVCPU;
+         uint64_t now = x86_rdtsc();
+-        if (vcpu->deadline && now >= vcpu->deadline) {
++        if (vcpu->deadline && now + (2000ull * x86KStscMhz) >= vcpu->deadline) { /* MUTANT: 2 ms early */
+             vtx_deadline_exit(vcpu, now);
+             activateThread(); /* as handleVmxFault() does */
+         }

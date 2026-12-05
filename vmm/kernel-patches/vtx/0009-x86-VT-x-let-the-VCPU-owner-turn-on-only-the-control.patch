@@ -1,0 +1,119 @@
+From 8ef65552cd29e46a8355391af7b0ac05cae28583 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 06:40:00 +0000
+Subject: [PATCH] x86/VT-x: let the VCPU owner turn on only the controls that
+ stay inside the guest
+
+WriteVMCS of the pin-based, primary and secondary processor-based, VM-exit
+and VM-entry controls let through every control the processor supports (the
+kernel only forced its own required bits on). On the test server's Xeon
+E5-2640 v4 that is, for example, secondary 0x00077fff and pin 0xff.
+
+Many of these controls make the processor use a physical address that comes
+from another VMCS field: the virtual-APIC page (use TPR shadow), the
+APIC-access page, the posted-interrupt descriptor, the page-modification
+log, the #VE information area, the EPTP list of VM functions, the
+VMREAD/VMWRITE bitmaps of VMCS shadowing, the sub-page permission table,
+the tertiary controls. The VCPU owner cannot write those fields (WriteVMCS
+refuses them), so they are 0, and with the control on the processor reads
+and writes host physical page 0: with "enable PML" it writes a guest-physical
+address there on every first write of the guest to a page, i.e. a VMM or a
+compromised one writes host memory it has no capability to. Others hand the
+guest host state that VM entry and exit do not switch (CET, PKRS, Intel PT,
+LBR and BNDCFGS state, the performance counters' global enable) or are
+simply of no use without kernel support.
+
+Now each of the five fields has an allow-list: exiting controls (more exits
+only cost the owner time), the VMX-preemption timer, TSC offsetting,
+unrestricted guest, RDTSCP/INVPCID/XSAVES for the guest, the save/load of PAT
+and EFER, IA-32e mode, and the bits the kernel requires itself. A bit the
+processor requires (its default-1 settings) is always kept. Anything else is
+cleared from what the owner writes; the call answers what is in force, as
+before (libvmm compares that with what it asked for).
+
+What libvmm (x1, x2-vmx) and the G1 benchmark use is all on the list:
+pin 6; primary 2, 19, 20, 31; secondary 5, 20; entry 9, 14, 15; exit 18,
+20, 22.
+
+Checked with the G1 benchmark's self-check (g1/bench.c, selfcheck_k1)
+under QEMU+KVM with nested VT-x: the VMM writes all ones to each field and
+gets back no control outside the list, then writes its usual values and
+gets them back unchanged (where the processor has them). On a kernel
+without this patch the same writes come back with, outside the list: pin
+0x80 (posted interrupts), primary 0x200000 (TPR shadow), secondary 0x26311
+(APIC-access and x2APIC virtualisation, APIC-register virtualisation,
+virtual-interrupt delivery, VM functions, VMCS shadowing, PML), entry
+0x2000 (load PERF_GLOBAL_CTRL): what KVM offers a nested hypervisor
+(scripts/vtx/mutants.sh).
+---
+ src/arch/x86/object/vcpu.c | 47 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 6b649a9..ed8f56a 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -102,6 +102,46 @@ static uint32_t cr4_low;
+  * them there; this keeps what ReadVMCS returns equal to what is in force). */
+ #define VTX_CR0_HOST_OWNED (BIT(30) | BIT(29))
+ 
++/* uno-vmm: the VM-execution, VM-exit and VM-entry controls a VCPU owner may turn on. The kernel
++ * used to let through every control the processor supports. Many of them make the processor use
++ * a physical address taken from another VMCS field - the virtual-APIC page (use TPR shadow), the
++ * APIC-access page, the posted-interrupt descriptor, the page-modification log, the #VE
++ * information area, the EPTP list of VM functions, the VMREAD/VMWRITE bitmaps of VMCS shadowing,
++ * the sub-page permission table, the tertiary controls. The owner cannot write those fields
++ * (WriteVMCS refuses them), so they hold 0: with such a control on, the processor reads and
++ * writes host physical page 0 (the page-modification log alone writes guest-physical addresses
++ * there on every first write of the guest to a page). Others hand the guest host state that VM
++ * entry and exit do not switch (CET, PKRS, Intel PT, LBR and BNDCFGS state, the performance
++ * counters' global enable).
++ * Only what a VMM needs and what cannot reach outside the guest stays allowed: exiting controls
++ * (more exits only cost the owner time), the preemption timer, TSC offsetting, unrestricted guest,
++ * RDTSCP/INVPCID/XSAVES for the guest, and the bits the kernel requires anyway. A bit the
++ * processor itself requires (its default-1 settings) is always kept. */
++#define VTX_PIN_ALLOWED                                                           \
++    (BIT(0) | BIT(3) | BIT(5) |    /* external-interrupt, NMI exiting, virtual NMIs */ \
++     BIT(6))                       /* VMX-preemption timer */
++#define VTX_PRIMARY_ALLOWED                                                       \
++    (BIT(2) | BIT(3) |             /* interrupt-window exiting, TSC offsetting */ \
++     BIT(7) | BIT(9) | BIT(10) | BIT(11) | BIT(12) | /* HLT, INVLPG, MWAIT, RDPMC, RDTSC exiting */ \
++     BIT(15) | BIT(16) | BIT(19) | BIT(20) |         /* CR3 load/store, CR8 load/store exiting */ \
++     BIT(22) | BIT(23) | BIT(24) |  /* NMI-window, MOV-DR, unconditional I/O exiting */ \
++     BIT(25) | BIT(27) | BIT(28) |  /* I/O bitmaps, monitor trap flag, MSR bitmaps */ \
++     BIT(29) | BIT(30) | BIT(31))   /* MONITOR, PAUSE exiting, secondary controls */
++#define VTX_SECONDARY_ALLOWED                                                     \
++    (BIT(1) | BIT(2) | BIT(3) |    /* EPT, descriptor-table exiting, RDTSCP */ \
++     BIT(5) | BIT(6) | BIT(7) |    /* VPID, WBINVD exiting, unrestricted guest */ \
++     BIT(10) | BIT(11) | BIT(12) | /* PAUSE-loop exiting, RDRAND exiting, INVPCID */ \
++     BIT(15) | BIT(16) | BIT(20) | /* ENCLS exiting, RDSEED exiting, XSAVES/XRSTORS */ \
++     BIT(28))                      /* ENCLV exiting */
++#define VTX_EXIT_ALLOWED                                                          \
++    (BIT(2) | BIT(9) | BIT(12) | BIT(15) | /* the kernel's own (debug controls, 64-bit host, \
++                                              PERF_GLOBAL_CTRL, acknowledge interrupt) */ \
++     BIT(18) | BIT(19) | BIT(20) | BIT(21) | /* save/load PAT and EFER */ \
++     BIT(22))                               /* save the VMX-preemption timer value */
++#define VTX_ENTRY_ALLOWED                                                         \
++    (BIT(2) | BIT(9) |             /* load debug controls, IA-32e mode guest */ \
++     BIT(14) | BIT(15))            /* load PAT, load EFER */
++
+ /* these flags indicate the presence of specific VT-x features. These features
+  * are checked for at boot time and are constant from then on */
+ static bool_t vmx_feature_vpid;
+@@ -409,6 +449,13 @@ static bool_t BOOT_CODE init_vtx_fixed_values(bool_t useTrueMsrs)
+     secondary_control_high |= secondary_control_mask;
+     exit_control_high |= exit_control_mask;
+ 
++    /* uno-vmm: and allow nothing beyond VTX_*_ALLOWED (or what the processor requires) */
++    pin_control_low &= VTX_PIN_ALLOWED | pin_control_high;
++    primary_control_low &= VTX_PRIMARY_ALLOWED | primary_control_high;
++    secondary_control_low &= VTX_SECONDARY_ALLOWED | secondary_control_high;
++    exit_control_low &= VTX_EXIT_ALLOWED | exit_control_high;
++    entry_control_low &= VTX_ENTRY_ALLOWED | entry_control_high;
++
+     return true;
+ }
+ 
+-- 
+2.43.0
+

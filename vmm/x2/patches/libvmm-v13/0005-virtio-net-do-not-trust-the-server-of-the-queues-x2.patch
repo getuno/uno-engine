@@ -1,0 +1,365 @@
+From 16a9556d59f261db53cb3e1832e6ec5925d8dc77 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 10 Nov 2026 12:00:00 +0000
+Subject: [PATCH] virtio-net: do not trust the server of the queues (uno-vmm
+ R4)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+With R4 of gap 2.3 the server of a cell's sDDF net queues is the backend in
+the service VM, which the VMM of the cell does not trust
+(docs/RING_CONTRACT_1110.md §2). virtio-net took the offsets of the tx free
+and rx active descriptors as they came (a write or read anywhere past the data
+areas), the rx length as it came (a copy past the buffer into the guest),
+asserted on guest chains it could not read or write, copied a guest frame
+longer than a buffer past it, and emptied the rx active queue in an unbounded
+loop. virtio_net_set_untrusted_server() switches the checks on: a descriptor
+naming no whole buffer of its area is dropped and counted (server_refused),
+an rx length past the buffer drops the frame, the asserts drop the frame, the
+rx loop stops after four queues' worth (the server is asked for a signal),
+a server waiting for free rx buffers gets a signal. Without a free tx buffer
+the guest's frames now stay in the virtqueue until the server returns one
+(virtio_net_handle_tx), instead of being dropped. Without the call (data
+sizes 0) the device behaves as before.
+
+X2 tree (scripts/x2/prepare-libvmm.sh): v13/patches/libvmm/0005 with the context of net.h
+without the I1 patch (S1/D1 trees); the change itself is the same.
+---
+ include/libvmm/virtio/net.h |  20 ++++
+ src/virtio/net.c            | 192 +++++++++++++++++++++++++++---------
+ 2 files changed, 167 insertions(+), 47 deletions(-)
+
+diff --git a/include/libvmm/virtio/net.h b/include/libvmm/virtio/net.h
+index f678171..2bf9be6 100644
+--- a/include/libvmm/virtio/net.h
++++ b/include/libvmm/virtio/net.h
+@@ -225,6 +225,15 @@ struct virtio_net_device {
+     microkit_channel rx_ch;
+ 
+     bool dev_csum_offload;
++
++    /* uno-vmm R4: the server of the queues is not trusted (virtio_net_set_untrusted_server); 0 = unchecked */
++    uint64_t rx_data_size;
++    uint64_t tx_data_size;
++    /* a tx buffer taken from the free queue and not used (the guest's chain could not be read) */
++    bool tx_spare_valid;
++    net_buff_desc_t tx_spare;
++    /* uno-vmm R4: descriptors of the server refused (offset outside the area, length past the buffer) */
++    uint64_t server_refused;
+ };
+ 
+ /* Initialise the virtIO Network device and connect it to the sDDF Net queues. If the backing network device
+@@ -251,6 +260,17 @@ bool virtio_pci_net_init(struct virtio_net_device *net_dev, uint16_t pci_bus, ui
+  * @param virtio device to use
+  */
+ void virtio_net_handle_rx(struct virtio_net_device *dev);
++
++/* uno-vmm R4 (docs/RING_CONTRACT_1110.md §2): the server of the sDDF queues is another VM, not trusted. From
++ * now on every descriptor it hands back is checked: an offset must name a whole NET_BUFFER_SIZE buffer
++ * inside its data area (`rx_size`, `tx_size` bytes), an RX length must fit the buffer; what fails is
++ * dropped (a buffer it named wrongly is not ours and never goes back). The RX loop takes at most a few
++ * queues' worth per call. Guest frames longer than a buffer are dropped. Without a free TX buffer the
++ * guest's frames stay in the virtqueue (asking the server for a signal) until virtio_net_handle_tx(). */
++void virtio_net_set_untrusted_server(struct virtio_net_device *dev, uint64_t rx_size, uint64_t tx_size);
++
++/* uno-vmm R4: the server returned TX buffers: take the guest's frames still waiting in the TX virtqueue. */
++void virtio_net_handle_tx(struct virtio_net_device *dev);
+ /**
+  * uno-vmm (V13): the VMM's filter on what the guest transmits. Called for every frame the guest puts
+  * on the TX virtqueue, with the start of the frame (the Ethernet header and the headers behind it, up
+diff --git a/src/virtio/net.c b/src/virtio/net.c
+index cfb7ca7..0c0cc40 100644
+--- a/src/virtio/net.c
++++ b/src/virtio/net.c
+@@ -199,6 +199,44 @@ __attribute__((weak)) bool uno_net_tx_filter(const void *frame, size_t len)
+     return true;
+ }
+ 
++/* uno-vmm R4: `offset` names a whole buffer of a data area of `size` bytes (0: the server is trusted) */
++static bool net_buffer_ok(uint64_t offset, uint64_t size)
++{
++    return size == 0 || (size >= NET_BUFFER_SIZE && offset % NET_BUFFER_SIZE == 0 && offset <= size - NET_BUFFER_SIZE);
++}
++
++/* uno-vmm R4: a free TX buffer, the spare first; false: none (the server keeps them all) */
++static bool take_tx_buffer(struct virtio_net_device *state, net_buff_desc_t *buffer)
++{
++    if (state->tx_spare_valid) {
++        *buffer = state->tx_spare;
++        state->tx_spare_valid = false;
++        return true;
++    }
++    while (net_dequeue_free(&state->tx, buffer) == 0) {
++        if (net_buffer_ok(buffer->io_or_offset, state->tx_data_size)) {
++            return true;
++        }
++        /* not a buffer of ours: dropped, never written or handed back */
++        state->server_refused++;
++    }
++    return false;
++}
++
++static bool tx_buffer_ready(struct virtio_net_device *state)
++{
++    if (state->tx_spare_valid) {
++        return true;
++    }
++    net_buff_desc_t buffer;
++    if (!take_tx_buffer(state, &buffer)) {
++        return false;
++    }
++    state->tx_spare = buffer;
++    state->tx_spare_valid = true;
++    return true;
++}
++
+ static void handle_tx_msg(struct virtio_device *dev, uint16_t desc_head, bool *notify_tx_server, bool *respond_to_guest)
+ {
+     struct virtio_net_device *state = device_state(dev);
+@@ -208,15 +246,20 @@ static void handle_tx_msg(struct virtio_device *dev, uint16_t desc_head, bool *n
+         goto fail;
+     }
+ 
++    uint64_t total = virtio_desc_chain_payload_len(vq, desc_head);
++    if (total < sizeof(struct virtio_net_hdr_mrg_rxbuf)) {
++        goto fail;
++    }
++    uint64_t packet_len = total - sizeof(struct virtio_net_hdr_mrg_rxbuf);
++    /* uno-vmm R4: a frame longer than an sDDF buffer would be copied past it */
++    if (packet_len > NET_BUFFER_SIZE) {
++        goto fail;
++    }
++
+     /* uno-vmm (V13): the frame's headers go through the VMM's filter before an sDDF buffer is taken */
+     {
+-        uint64_t total = virtio_desc_chain_payload_len(vq, desc_head);
+-        if (total < sizeof(struct virtio_net_hdr_mrg_rxbuf)) {
+-            goto fail;
+-        }
+-        uint64_t frame_len = total - sizeof(struct virtio_net_hdr_mrg_rxbuf);
+         uint8_t peek[UNO_NET_TX_FILTER_PEEK];
+-        uint64_t peek_len = frame_len < sizeof(peek) ? frame_len : sizeof(peek);
++        uint64_t peek_len = packet_len < sizeof(peek) ? packet_len : sizeof(peek);
+         if (!virtio_read_data_from_desc_chain(vq, desc_head, peek_len, sizeof(struct virtio_net_hdr_mrg_rxbuf), (char *)peek)) {
+             goto fail;
+         }
+@@ -226,22 +269,22 @@ static void handle_tx_msg(struct virtio_device *dev, uint16_t desc_head, bool *n
+     }
+ 
+     net_buff_desc_t sddf_buffer;
+-    int error = net_dequeue_free(&state->tx, &sddf_buffer);
+-    if (error) {
++    if (!take_tx_buffer(state, &sddf_buffer)) {
+         goto fail;
+     }
+ 
+     char *dest_buf = state->tx_data + sddf_buffer.io_or_offset;
+ 
+-    uint64_t payload_len = virtio_desc_chain_payload_len(vq, desc_head);
+-    uint64_t packet_len = payload_len - sizeof(struct virtio_net_hdr_mrg_rxbuf);
+-
+     /*
+      * read_off = sizeof(struct virtio_net_hdr_mrg_rxbuf)
+      * to strip virtio header before copying to sDDF
+      */
+-    assert(
+-        virtio_read_data_from_desc_chain(vq, desc_head, packet_len, sizeof(struct virtio_net_hdr_mrg_rxbuf), dest_buf));
++    if (!virtio_read_data_from_desc_chain(vq, desc_head, packet_len, sizeof(struct virtio_net_hdr_mrg_rxbuf), dest_buf)) {
++        /* uno-vmm R4: the buffer stays ours for the next frame */
++        state->tx_spare = sddf_buffer;
++        state->tx_spare_valid = true;
++        goto fail;
++    }
+     sddf_buffer.len = packet_len;
+ 
+     if (virtio_net_csum_offload(dev)) {
+@@ -250,9 +293,13 @@ static void handle_tx_msg(struct virtio_device *dev, uint16_t desc_head, bool *n
+         sanitise_packet_for_hw_csum(dest_buf, sddf_buffer.len);
+     }
+ 
+-    error = net_enqueue_active(&state->tx, sddf_buffer);
+-    /* This cannot fail as we've checked above */
+-    assert(!error);
++    int error = net_enqueue_active(&state->tx, sddf_buffer);
++    if (error) {
++        /* cannot happen (checked above, and only this VMM fills the queue); keep the buffer */
++        state->tx_spare = sddf_buffer;
++        state->tx_spare_valid = true;
++        goto fail;
++    }
+ 
+     virtio_virtq_add_used(vq, desc_head, 0);
+     *respond_to_guest = true;
+@@ -264,34 +311,28 @@ fail:
+     *respond_to_guest = true;
+ }
+ 
+-static bool virtio_net_queue_notify(struct virtio_device *dev)
++/* uno-vmm R4: the guest's frames in the TX virtqueue, as long as there is a free sDDF buffer for one; the
++ * rest waits (with the server asked to signal when it frees one) */
++static bool process_tx(struct virtio_net_device *state)
+ {
+-    struct virtio_net_device *state = device_state(dev);
+-
+-    if (!driver_ok(dev)) {
+-        LOG_NET_ERR("Driver not ready\n");
+-        return false;
+-    }
+-    if (dev->regs.queue_sel == VIRTIO_NET_RX_VIRTQ) {
+-        if (!dev->vqs[VIRTIO_NET_RX_VIRTQ].ready) {
+-            LOG_NET_ERR("RX virtq not ready\n");
+-            return false;
+-        }
+-        virtio_net_handle_rx(device_state(dev));
+-        return true;
+-    }
+-    if (dev->regs.queue_sel == VIRTIO_NET_TX_VIRTQ && !dev->vqs[VIRTIO_NET_TX_VIRTQ].ready) {
+-        LOG_NET_ERR("TX virtq not ready\n");
+-        return false;
+-    }
+-
++    struct virtio_device *dev = &state->virtio_device;
+     virtio_queue_handler_t *vq = &dev->vqs[VIRTIO_NET_TX_VIRTQ];
+ 
+     bool notify_tx_server = false;
+     bool respond_to_guest = false;
+ 
+     uint16_t desc_head;
+-    while (virtio_virtq_pop_avail(vq, &desc_head)) {
++    for (;;) {
++        if (state->tx_data_size != 0 && !tx_buffer_ready(state)) {
++            net_request_signal_free(&state->tx);
++            if (!tx_buffer_ready(state)) {
++                break;
++            }
++            net_cancel_signal_free(&state->tx);
++        }
++        if (!virtio_virtq_pop_avail(vq, &desc_head)) {
++            break;
++        }
+         handle_tx_msg(dev, desc_head, &notify_tx_server, &respond_to_guest);
+     }
+ 
+@@ -304,10 +345,45 @@ static bool virtio_net_queue_notify(struct virtio_device *dev)
+     if (respond_to_guest) {
+         success = virtio_net_respond(dev);
+     }
+-
+     return success;
+ }
+ 
++void virtio_net_handle_tx(struct virtio_net_device *state)
++{
++    struct virtio_device *dev = &state->virtio_device;
++    if (driver_ok(dev) && dev->vqs[VIRTIO_NET_TX_VIRTQ].ready) {
++        process_tx(state);
++    }
++}
++
++void virtio_net_set_untrusted_server(struct virtio_net_device *state, uint64_t rx_size, uint64_t tx_size)
++{
++    state->rx_data_size = rx_size;
++    state->tx_data_size = tx_size;
++}
++
++static bool virtio_net_queue_notify(struct virtio_device *dev)
++{
++    if (!driver_ok(dev)) {
++        LOG_NET_ERR("Driver not ready\n");
++        return false;
++    }
++    if (dev->regs.queue_sel == VIRTIO_NET_RX_VIRTQ) {
++        if (!dev->vqs[VIRTIO_NET_RX_VIRTQ].ready) {
++            LOG_NET_ERR("RX virtq not ready\n");
++            return false;
++        }
++        virtio_net_handle_rx(device_state(dev));
++        return true;
++    }
++    if (dev->regs.queue_sel == VIRTIO_NET_TX_VIRTQ && !dev->vqs[VIRTIO_NET_TX_VIRTQ].ready) {
++        LOG_NET_ERR("TX virtq not ready\n");
++        return false;
++    }
++
++    return process_tx(device_state(dev));
++}
++
+ static void handle_rx_buffer(struct virtio_device *dev, uint64_t buf_offset, uint32_t size, bool *respond_to_guest)
+ {
+     struct virtio_net_device *state = device_state(dev);
+@@ -326,10 +402,14 @@ static void handle_rx_buffer(struct virtio_device *dev, uint64_t buf_offset, uin
+     struct virtio_net_hdr_mrg_rxbuf virtio_hdr = { 0 };
+     virtio_hdr.num_buffers = 1;
+ 
+-    assert(virtio_write_data_to_desc_chain(vq, desc_head, sizeof(struct virtio_net_hdr_mrg_rxbuf), 0,
+-                                           (char *)&virtio_hdr));
+-    assert(virtio_write_data_to_desc_chain(vq, desc_head, size, sizeof(struct virtio_net_hdr_mrg_rxbuf),
+-                                           (char *)(state->rx_data + buf_offset)));
++    /* uno-vmm R4: a chain the guest made too short for the frame drops the frame (was: assert) */
++    if (!virtio_write_data_to_desc_chain(vq, desc_head, sizeof(struct virtio_net_hdr_mrg_rxbuf), 0, (char *)&virtio_hdr)
++        || !virtio_write_data_to_desc_chain(vq, desc_head, size, sizeof(struct virtio_net_hdr_mrg_rxbuf),
++                                            (char *)(state->rx_data + buf_offset))) {
++        virtio_virtq_add_used(vq, desc_head, 0);
++        *respond_to_guest = true;
++        return;
++    }
+ 
+     /* Put it in the used ring */
+     virtio_virtq_add_used(vq, desc_head, sizeof(struct virtio_net_hdr_mrg_rxbuf) + size);
+@@ -343,28 +423,48 @@ void virtio_net_handle_rx(struct virtio_net_device *state)
+     net_buff_desc_t sddf_buffer;
+     bool reprocess = true;
+     bool respond_to_guest = false;
++    bool returned = false;
++    /* uno-vmm R4: a server refilling the queue as fast as it is emptied would keep this loop going for
++     * ever; after four queues' worth the rest waits for the server's next signal (asked for below) */
++    uint32_t budget = 4 * state->rx.capacity;
+ 
+     while (reprocess) {
+-        while (net_dequeue_active(&state->rx, &sddf_buffer) != -1) {
+-            /* this is likely most of the time, we don't want to pay the branch misprediction cost */
+-            if (likely(driver_ok(dev) && dev->vqs[VIRTIO_NET_RX_VIRTQ].ready)) {
++        while (budget > 0 && net_dequeue_active(&state->rx, &sddf_buffer) != -1) {
++            budget--;
++            /* uno-vmm R4: a buffer outside the rx area is not ours: dropped, never handed back */
++            if (!net_buffer_ok(sddf_buffer.io_or_offset, state->rx_data_size)) {
++                state->server_refused++;
++                continue;
++            }
++            if (state->rx_data_size != 0 && sddf_buffer.len > NET_BUFFER_SIZE) {
++                /* a length past the buffer: the frame is dropped, the buffer is ours again */
++                state->server_refused++;
++            } else if (likely(driver_ok(dev) && dev->vqs[VIRTIO_NET_RX_VIRTQ].ready)) {
++                /* this is likely most of the time, we don't want to pay the branch misprediction cost */
+                 /* On failure, drop packet since we don't know how long until next interrupt */
+                 handle_rx_buffer(dev, sddf_buffer.io_or_offset, sddf_buffer.len, &respond_to_guest);
+             }
+ 
+             sddf_buffer.len = 0;
+             net_enqueue_free(&state->rx, sddf_buffer);
++            returned = true;
+         }
+ 
+         net_request_signal_active(&state->rx);
+         reprocess = false;
+ 
+-        if (!net_queue_empty_active(&state->rx)) {
++        if (budget > 0 && !net_queue_empty_active(&state->rx)) {
+             net_cancel_signal_active(&state->rx);
+             reprocess = true;
+         }
+     }
+ 
++    /* uno-vmm R4: a server waiting for free rx buffers (it asked for a signal) gets one */
++    if (returned && state->rx_data_size != 0 && net_require_signal_free(&state->rx)) {
++        net_cancel_signal_free(&state->rx);
++        microkit_notify(state->rx_ch);
++    }
++
+     if (respond_to_guest) {
+         virtio_net_respond(dev);
+     }
+-- 
+2.43.0
+

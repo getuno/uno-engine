@@ -1,0 +1,64 @@
+From cb714f452de23b5dbdaca7a37bb2548e2df00792 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 22:19:31 +0000
+Subject: [PATCH] MCS: end the head refill MIN_BUDGET early, so that a late
+ timer interrupt is not an overrun
+
+setNextInterrupt() armed the timer that ends the current thread's head refill
+one timer precision (1 us on x86) before the refill runs out. A timer interrupt
+that reaches the kernel's timestamp later than that is an overrun of the
+refill: refill_budget_check() turns the excess into a refill of its own, one
+period later. A scheduling context without spare refills (two refills, the
+default size) is then full, and schedule_used() merges by delaying the other
+refill. Seen in the G1 benchmark (docs/X1_G1_HW.md, section A3): a thread with
+a 10 ms budget in a 20 ms period runs in pieces, some of them of 10..50 us,
+and every few periods its 10 ms come (period - budget) late, so it gets less
+than half a core for good.
+
+Interrupts later than 1 us are normal: the timer of a virtualised CPU (tens of
+microseconds), the VM exit in front of the interrupt for a thread that runs a
+guest, the wait for the big kernel lock on a multi-core host.
+
+A thread with less than MIN_BUDGET left is out of budget anyway
+(refill_sufficient), and what it does not use is carried into its next refill.
+So arm the timer MIN_BUDGET before the end of the refill instead: an interrupt
+up to MIN_BUDGET late is no overrun any more and costs the thread only the
+part of MIN_BUDGET it could not use (20 us per refill at most with the default
+KernelWcetScale). The margin is at most half of the refill, so that a refill
+of exactly MIN_BUDGET still makes progress. Accounting is not changed.
+---
+ src/kernel/thread.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/kernel/thread.c b/src/kernel/thread.c
+index 581327f..8d0eb2c 100644
+--- a/src/kernel/thread.c
++++ b/src/kernel/thread.c
+@@ -606,7 +606,23 @@ void setNextInterrupt(void)
+ {
+     /* fetch the head refill separately to ease verification */
+     refill_t ct_head_refill = *refill_head(NODE_STATE(ksCurThread)->tcbSchedContext);
+-    ticks_t next_interrupt = NODE_STATE(ksCurTime) + ct_head_refill.rAmount;
++    /* uno-vmm: end the head refill of the current thread MIN_BUDGET before it runs out, not
++     * one timer precision (1 us on x86) before.
++     *
++     * A thread whose remaining capacity is below MIN_BUDGET is out of budget anyway
++     * (refill_sufficient), and what it leaves unused is carried over into its next refill
++     * (refill_budget_check). But a timer interrupt that is handled later than the end of the
++     * refill is an overrun: the excess becomes a refill of its own, and a scheduling context
++     * with no spare refills (the default) then merges refills by delaying them
++     * (schedule_used). The thread runs in pieces, some of a few microseconds, and its next
++     * period starts up to (period - budget) late: it gets less than its budget for good.
++     * With a margin of one timer precision every interrupt that takes longer than that to
++     * reach the kernel's timestamp does this: a VM exit for a thread that runs a guest, the
++     * wait for the big kernel lock on a multi-core host, a virtualised timer. With this margin
++     * such an interrupt only costs the thread the part of MIN_BUDGET it could not use.
++     * (Half of the refill at most, so that a refill of MIN_BUDGET still makes progress.) */
++    ticks_t budget_margin = MIN(MIN_BUDGET - getTimerPrecision(), ct_head_refill.rAmount / 2u);
++    ticks_t next_interrupt = NODE_STATE(ksCurTime) + ct_head_refill.rAmount - budget_margin;
+ 
+     if (numDomains > 1) {
+         next_interrupt = MIN(next_interrupt, NODE_STATE(ksCurTime) + ksDomainTime);
+-- 
+2.43.0
+

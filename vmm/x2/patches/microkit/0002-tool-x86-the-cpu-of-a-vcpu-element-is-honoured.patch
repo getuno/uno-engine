@@ -1,0 +1,19 @@
+uno-vmm X2: the "cpu" attribute of a <vcpu> element is read from that element.
+
+Microkit 2.3.1 reads it from the <virtual_machine> node (sdf/pd_vm.rs), which has no such
+attribute, so every vCPU ran on its PD's core whatever the system description said. Needed to
+put the vCPU threads of an x86 VM on different host cores (make x2-vmx-smp X2V_NODES=N).
+
+--- a/tool/microkit/src/sdf/pd_vm.rs
++++ b/tool/microkit/src/sdf/pd_vm.rs
+@@ -895,7 +895,9 @@
+ 
+                     let setvar_id = node.attribute("setvar_id").map(ToOwned::to_owned);
+ 
+-                    let cpu = if let Some(cpu_value) = sdf_parse_attribute(xml_sdf, node, "cpu")? {
++                    // uno-vmm X2: the attribute of the <vcpu> element (upstream reads the <virtual_machine>
++                    // node here, so a vcpu's cpu was always ignored and the vCPU ran on its PD's core)
++                    let cpu = if let Some(cpu_value) = sdf_parse_attribute(xml_sdf, &*child, "cpu")? {
+                         if cpu_value >= config.num_cores {
+                             return Err(value_error(
+                                 xml_sdf,

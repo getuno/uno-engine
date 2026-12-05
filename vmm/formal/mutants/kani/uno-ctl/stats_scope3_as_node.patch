@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..f91351b 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1753,7 +1753,7 @@ impl Response {
+                 Some(Opcode::Create) => Body::Created { meta_bytes: r.u64()? },
+                 Some(Opcode::Stats) => match r.u32()? {
+                     STATS_SCOPE_VM => Body::VmStats(decode_vm_stats(&mut r)?),
+-                    STATS_SCOPE_NODE => Body::NodeStats(decode_node_stats(&mut r)?),
++                    STATS_SCOPE_NODE | 3 => Body::NodeStats(decode_node_stats(&mut r)?),
+                     _ => return Err(DecodeError::Value),
+                 },
+                 Some(Opcode::List) => Body::List(decode_list(&mut r)?),

@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..b5b78bd 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1010,7 +1010,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             Ok(Command::List { cursor })
+         }
+         Opcode::Event => {
+-            no_flags(flags)?;
+             no_target(hdr)?;
+             Ok(Command::Event)
+         }

@@ -1,0 +1,104 @@
+diff --git a/crates/sel4-capdl-initializer/src/initialize.rs b/crates/sel4-capdl-initializer/src/initialize.rs
+--- a/crates/sel4-capdl-initializer/src/initialize.rs	2026-07-20 22:05:47
++++ b/crates/sel4-capdl-initializer/src/initialize.rs	2026-10-06 16:59:47
+@@ -1268,6 +1268,9 @@
+                 }
+             }
+             ArchivedObject::DomainSet => init_thread::slot::DOMAIN_SET.upcast(),
++            // Core 0 only: Microkit's default kernel config is uni-core.
++            ArchivedObject::SchedControl => self.bootinfo.sched_control().index(0).upcast(),
++            ArchivedObject::AsidControl => init_thread::slot::ASID_CONTROL.upcast(),
+             ArchivedObject::Frame(object::ArchivedFrame {
+                 init: ArchivedFrameInit::Embedded(embedded),
+                 ..
+diff --git a/crates/sel4-capdl-initializer/types/src/spec.rs b/crates/sel4-capdl-initializer/types/src/spec.rs
+--- a/crates/sel4-capdl-initializer/types/src/spec.rs	2026-07-20 22:05:47
++++ b/crates/sel4-capdl-initializer/types/src/spec.rs	2026-10-06 16:59:47
+@@ -212,6 +212,9 @@
+     Reply,
+     ArmSmc,
+     DomainSet,
++    // Uno Spark cells: hand the boot-time control caps to a PD (cell manager).
++    SchedControl,
++    AsidControl,
+ }
+ 
+ pub trait IsObject<D> {
+@@ -306,6 +309,8 @@
+     Reply(cap::Reply),
+     ArmSmc(cap::ArmSmc),
+     DomainSet(cap::DomainSet),
++    SchedControl(cap::SchedControl),
++    AsidControl(cap::AsidControl),
+ }
+ 
+ pub trait IsCap {
+@@ -341,6 +346,8 @@
+             Self::Reply(cap) => cap.object,
+             Self::ArmSmc(cap) => cap.object,
+             Self::DomainSet(cap) => cap.object,
++            Self::SchedControl(cap) => cap.object,
++            Self::AsidControl(cap) => cap.object,
+         }
+     }
+ 
+@@ -367,6 +374,8 @@
+             Self::Reply(cap) => cap.object = object,
+             Self::ArmSmc(cap) => cap.object = object,
+             Self::DomainSet(cap) => cap.object = object,
++            Self::SchedControl(cap) => cap.object = object,
++            Self::AsidControl(cap) => cap.object = object,
+         }
+     }
+ }
+@@ -403,6 +412,8 @@
+             Self::Reply(cap) => cap.object,
+             Self::ArmSmc(cap) => cap.object,
+             Self::DomainSet(cap) => cap.object,
++            Self::SchedControl(cap) => cap.object,
++            Self::AsidControl(cap) => cap.object,
+         }
+     }
+ }
+@@ -787,6 +798,20 @@
+     #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+     #[derive(rkyv::Archive, rkyv::Serialize)]
+     pub struct DomainSet {
++        pub object: ObjectId,
++    }
++
++    #[derive(Debug, Clone, Eq, PartialEq, IsCap)]
++    #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++    #[derive(rkyv::Archive, rkyv::Serialize)]
++    pub struct SchedControl {
++        pub object: ObjectId,
++    }
++
++    #[derive(Debug, Clone, Eq, PartialEq, IsCap)]
++    #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++    #[derive(rkyv::Archive, rkyv::Serialize)]
++    pub struct AsidControl {
+         pub object: ObjectId,
+     }
+ }
+diff --git a/crates/sel4-capdl-initializer/types/src/transform.rs b/crates/sel4-capdl-initializer/types/src/transform.rs
+--- a/crates/sel4-capdl-initializer/types/src/transform.rs	2026-07-20 22:05:47
++++ b/crates/sel4-capdl-initializer/types/src/transform.rs	2026-10-06 16:59:47
+@@ -114,6 +114,8 @@
+                             Object::Reply => Object::Reply,
+                             Object::ArmSmc => Object::ArmSmc,
+                             Object::DomainSet => Object::DomainSet,
++                            Object::SchedControl => Object::SchedControl,
++                            Object::AsidControl => Object::AsidControl,
+                         },
+                     })
+                 })
+@@ -211,6 +213,8 @@
+     fn needs_orig_cap_slot(&self) -> bool {
+         match self {
+             Self::ArmSmc => false,
++            // Boot-time control caps live in the initial thread's CSpace already.
++            Self::SchedControl | Self::AsidControl => false,
+             Self::Frame(frame) => !frame.init.is_embedded(),
+             _ => true,
+         }

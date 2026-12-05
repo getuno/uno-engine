@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-deploy"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Spark deploy front: checks a customer's WebAssembly binary before it is compiled (no start function, bounded start-up) and compiles it with the pinned Wasmtime for a cell. The only producer of artifacts a gateway may load."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "spark-deploy"
+path = "src/main.rs"
+
+[dependencies]
+# The parser the pinned compiler (Wasmtime 49.0.2) reads the binary with: both must see the same
+# sections, so the version follows Wasmtime's.
+wasmparser = { version = "=0.258.3", default-features = false, features = ["std", "component-model"] }
+# Text format, for the test fixtures only (`spark-deploy wat2wasm`); the deploy path takes binaries.
+wat = { version = "~1.258", optional = true }
+
+[features]
+default = ["wat"]

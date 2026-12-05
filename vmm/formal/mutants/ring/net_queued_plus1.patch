@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..64ad0fd 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -474,7 +474,7 @@ const _: () = assert!(NET_HDR_DROPPED >= HDR_IN_FLIGHT + 4 && NET_HDR_DROPPED_IP
+ /// producer claims more than the capacity (only a broken or hostile other side writes that).
+ pub fn net_queued(head: u16, tail: u16) -> Option<u32> {
+     let n = u32::from(tail.wrapping_sub(head));
+-    (n <= NET_QUEUE_CAP).then_some(n)
++    (n <= NET_QUEUE_CAP + 1).then_some(n)
+ }
+ 
+ /// Places the producer (`tail`, its own) may still fill: `None` when the consumer's `head` claims to

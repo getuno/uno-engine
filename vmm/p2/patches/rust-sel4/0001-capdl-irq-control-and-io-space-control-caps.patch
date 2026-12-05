@@ -1,0 +1,129 @@
+From: Uno Engine <hello@uno4.dev>
+Subject: [PATCH] capDL initializer: IRQControl and the IOMMU master IOSpace as control caps
+
+uno-vmm P2: the VM manager PD issues MSI handlers (IRQControl_GetMSI, restricted by the manager to
+the device of the VM that asks) and IOMMU domains (an IOSpace minted per device; the event log is
+read on the master cap) at run time. On top of Spark's control-caps patch, same pattern as
+SchedControl/AsidControl. IRQControl cannot be copied (the kernel derives it to a null cap), so it is
+moved into the PD, after all IRQ handlers of the system have been made.
+---
+--- a/crates/sel4-capdl-initializer/src/initialize.rs
++++ b/crates/sel4-capdl-initializer/src/initialize.rs
+@@ -1045,6 +1045,9 @@
+                     obj.size_bits.into(),
+                 );
+                 match badge {
++                    // uno-vmm P2: IRQControl cannot be copied (the kernel derives it to nothing);
++                    // it is moved to the one PD that gets it (all IRQ handlers exist by now)
++                    None if matches!(entry.cap, ArchivedCap::IrqControl(_)) => dst.move_(&src),
+                     None => dst.copy(&src, rights),
+                     Some(badge) => dst.mint(&src, rights, badge),
+                 }?;
+@@ -1271,6 +1274,18 @@
+             // Core 0 only: Microkit's default kernel config is uni-core.
+             ArchivedObject::SchedControl => self.bootinfo.sched_control().index(0).upcast(),
+             ArchivedObject::AsidControl => init_thread::slot::ASID_CONTROL.upcast(),
++            // uno-vmm P2: the VM manager issues MSI handlers and IOMMU domains for the PCI devices it
++            // gives to VMs.
++            ArchivedObject::IrqControl => init_thread::slot::IRQ_CONTROL.upcast(),
++            ArchivedObject::IOSpaceControl => {
++                sel4::sel4_cfg_if! {
++                    if #[sel4_cfg(all(ARCH_X86_64, IOMMU))] {
++                        init_thread::slot::IO_SPACE.upcast()
++                    } else {
++                        panic!()
++                    }
++                }
++            }
+             ArchivedObject::Frame(object::ArchivedFrame {
+                 init: ArchivedFrameInit::Embedded(embedded),
+                 ..
+--- a/crates/sel4-capdl-initializer/types/src/spec.rs
++++ b/crates/sel4-capdl-initializer/types/src/spec.rs
+@@ -215,6 +215,9 @@
+     // Uno Spark cells: hand the boot-time control caps to a PD (cell manager).
+     SchedControl,
+     AsidControl,
++    // uno-vmm P2: the VM manager gives PCI devices to VMs (x86 IOMMU).
++    IrqControl,
++    IOSpaceControl,
+ }
+ 
+ pub trait IsObject<D> {
+@@ -311,6 +314,8 @@
+     DomainSet(cap::DomainSet),
+     SchedControl(cap::SchedControl),
+     AsidControl(cap::AsidControl),
++    IrqControl(cap::IrqControl),
++    IOSpaceControl(cap::IOSpaceControl),
+ }
+ 
+ pub trait IsCap {
+@@ -348,6 +353,8 @@
+             Self::DomainSet(cap) => cap.object,
+             Self::SchedControl(cap) => cap.object,
+             Self::AsidControl(cap) => cap.object,
++            Self::IrqControl(cap) => cap.object,
++            Self::IOSpaceControl(cap) => cap.object,
+         }
+     }
+ 
+@@ -376,6 +383,8 @@
+             Self::DomainSet(cap) => cap.object = object,
+             Self::SchedControl(cap) => cap.object = object,
+             Self::AsidControl(cap) => cap.object = object,
++            Self::IrqControl(cap) => cap.object = object,
++            Self::IOSpaceControl(cap) => cap.object = object,
+         }
+     }
+ }
+@@ -414,6 +423,8 @@
+             Self::DomainSet(cap) => cap.object,
+             Self::SchedControl(cap) => cap.object,
+             Self::AsidControl(cap) => cap.object,
++            Self::IrqControl(cap) => cap.object,
++            Self::IOSpaceControl(cap) => cap.object,
+         }
+     }
+ }
+@@ -814,6 +825,20 @@
+     pub struct AsidControl {
+         pub object: ObjectId,
+     }
++
++    #[derive(Debug, Clone, Eq, PartialEq, IsCap)]
++    #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++    #[derive(rkyv::Archive, rkyv::Serialize)]
++    pub struct IrqControl {
++        pub object: ObjectId,
++    }
++
++    #[derive(Debug, Clone, Eq, PartialEq, IsCap)]
++    #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++    #[derive(rkyv::Archive, rkyv::Serialize)]
++    pub struct IOSpaceControl {
++        pub object: ObjectId,
++    }
+ }
+ 
+ pub enum PageTableEntry<'a> {
+--- a/crates/sel4-capdl-initializer/types/src/transform.rs
++++ b/crates/sel4-capdl-initializer/types/src/transform.rs
+@@ -116,6 +116,8 @@
+                             Object::DomainSet => Object::DomainSet,
+                             Object::SchedControl => Object::SchedControl,
+                             Object::AsidControl => Object::AsidControl,
++                            Object::IrqControl => Object::IrqControl,
++                            Object::IOSpaceControl => Object::IOSpaceControl,
+                         },
+                     })
+                 })
+@@ -214,7 +216,7 @@
+         match self {
+             Self::ArmSmc => false,
+             // Boot-time control caps live in the initial thread's CSpace already.
+-            Self::SchedControl | Self::AsidControl => false,
++            Self::SchedControl | Self::AsidControl | Self::IrqControl | Self::IOSpaceControl => false,
+             Self::Frame(frame) => !frame.init.is_embedded(),
+             _ => true,
+         }

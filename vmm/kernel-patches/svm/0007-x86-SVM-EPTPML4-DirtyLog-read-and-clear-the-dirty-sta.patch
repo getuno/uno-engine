@@ -1,0 +1,384 @@
+From 651dead55e814d7d01f1a652131e82cfa5f0a91b Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 19:43:30 +0000
+Subject: [PATCH] x86/SVM: EPTPML4 DirtyLog (read and clear the dirty state of
+ guest memory)
+
+Snapshots that write only the pages changed since the previous one, live
+clones and migration need to know which guest pages were written. The CPU
+already records it: the D flag of the nested page-table entry (bit 6 of an
+NPT entry). seL4_X86_EPTPML4_DirtyLog reads it for a range of
+guest-physical memory, one window of up to 7424 pages per call, as a
+bitmap in the IPC buffer, and optionally clears it (atomically, entry by
+entry). Ranges without page tables are skipped; a 2 MiB mapping reports
+all its pages and is cleared only by the window that reaches its end. The
+work of a call is bounded (one window plus at most 1024 skipped tables).
+
+After clearing, cached translations must go before the guest runs again
+(a cached entry with D set does not set it again): invept(), which on SVM
+flushes at the next VMRUN. The SMP limitation of invept() applies.
+
+The interface does not depend on SVM: with Intel EPT the flag is bit 9 once
+EPT accessed/dirty flags are enabled, which the VMX backend does not do
+yet, so the method exists only with CONFIG_X86_SVM. It is appended after
+all other x86 invocations (no existing number moves).
+
+Also: an invocation of an EPT PML4 capability used to reach fail() in
+decodeX86EPTInvocation (the capability type had no case), i.e. any holder
+of such a capability could halt the kernel. It is an IllegalOperation now.
+---
+ include/arch/x86/arch/kernel/ept.h            |   2 +-
+ .../x86/interfaces/object-api-arch.xml        |  41 ++++
+ .../arch_include/x86/sel4/arch/dirty_log.h    |  36 ++++
+ src/arch/x86/kernel/ept.c                     | 198 ++++++++++++++++++
+ src/arch/x86/object/objecttype.c              |   2 +-
+ 5 files changed, 277 insertions(+), 2 deletions(-)
+ create mode 100644 libsel4/arch_include/x86/sel4/arch/dirty_log.h
+
+diff --git a/include/arch/x86/arch/kernel/ept.h b/include/arch/x86/arch/kernel/ept.h
+index 4023744..c7e326a 100644
+--- a/include/arch/x86/arch/kernel/ept.h
++++ b/include/arch/x86/arch/kernel/ept.h
+@@ -45,7 +45,7 @@ findEPTForASID_ret_t findEPTForASID(asid_t asid);
+ 
+ void deleteEPTASID(asid_t asid, ept_pml4e_t *ept);
+ exception_t decodeX86EPTInvocation(word_t invLabel, word_t length, cptr_t cptr, cte_t *cte, cap_t cap,
+-                                   word_t *buffer);
++                                   bool_t call, word_t *buffer);
+ exception_t decodeX86EPTPDInvocation(word_t invLabel, word_t length, cte_t *cte, cap_t cap, word_t *buffer);
+ exception_t decodeX86EPTPTInvocation(word_t invLabel, word_t length, cte_t *cte, cap_t cap, word_t *buffer);
+ exception_t decodeX86EPTPageMap(word_t invLabel, word_t length, cte_t *cte, cap_t cap, word_t *buffer);
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index 5d883ff..1bc1a29 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -1367,4 +1367,45 @@
+             </error>
+         </method>
+     </interface>
++    <!-- uno-vmm: dirty log of guest memory. Kept last for the same reason as the SVM VCPU
++         invocations above (earlier invocation numbers do not move). -->
++    <interface name="seL4_X86_EPTPML4" manual_name="EPT PML4" cap_description='EPT/NPT root (assigned to an ASID pool) to operate on'>
++        <method id="X86EPTPML4DirtyLog" name="DirtyLog" manual_name="Read and clear the dirty state of guest memory">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Read, and optionally clear, the dirty state of a range of guest-physical memory
++            </brief>
++            <description>
++                Reports which 4 KiB pages of the range the guest has written since their dirty
++                state was last cleared, one window per call, as a bitmap in the IPC buffer
++                starting at message word <texttt text="SEL4_X86_DIRTY_LOG_HDR_WORDS"/> (see
++                sel4/arch/dirty_log.h). Ranges without page tables are skipped. A 2 MiB mapping
++                reports all its pages as dirty and is only cleared by a window that reaches its end.
++                Must be invoked with seL4_Call from a thread with a writable IPC buffer.
++            </description>
++            <param dir="in" name="gpa" type="seL4_Word" description="Start of the range (4 KiB aligned)."/>
++            <param dir="in" name="pages" type="seL4_Word" description="Length of the range in 4 KiB pages."/>
++            <param dir="in" name="flags" type="seL4_Word"
++                description="SEL4_X86_DIRTY_LOG_CLEAR to reset the dirty state of the reported pages, or 0."/>
++            <param dir="out" name="base" type="seL4_Word" description="Guest-physical address of the first page of the window."/>
++            <param dir="out" name="count" type="seL4_Word" description="Number of pages in the window (bits in the bitmap)."/>
++            <param dir="out" name="dirty" type="seL4_Word" description="Number of dirty pages in the window."/>
++            <param dir="out" name="next" type="seL4_Word" description="Address to continue from."/>
++            <error name="seL4_AlignmentError">
++                <description>The <texttt text="gpa"/> is not 4 KiB aligned.</description>
++            </error>
++            <error name="seL4_RangeError">
++                <description>The range is empty or exceeds the guest-physical address space.</description>
++            </error>
++            <error name="seL4_InvalidArgument">
++                <description>Unknown bits in <texttt text="flags"/>.</description>
++            </error>
++            <error name="seL4_InvalidCapability">
++                <description>The <texttt text="_service"/> is not assigned to an ASID pool.</description>
++            </error>
++            <error name="seL4_IllegalOperation">
++                <description>Not invoked with seL4_Call, or the caller has no writable IPC buffer.</description>
++            </error>
++        </method>
++    </interface>
+ </api>
+diff --git a/libsel4/arch_include/x86/sel4/arch/dirty_log.h b/libsel4/arch_include/x86/sel4/arch/dirty_log.h
+new file mode 100644
+index 0000000..9fbf266
+--- /dev/null
++++ b/libsel4/arch_include/x86/sel4/arch/dirty_log.h
+@@ -0,0 +1,36 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * seL4_X86_EPTPML4_DirtyLog: which pages of a range of guest-physical memory has the guest
++ * written since their dirty state was last cleared, read (and optionally cleared) one window
++ * of the range per call. The dirty state is the D flag the CPU sets in the nested page tables
++ * (AMD NPT; the interface is the same for Intel EPT with accessed/dirty flags).
++ *
++ *   in:   gpa    start of the range, 4 KiB aligned
++ *         pages  length of the range in 4 KiB pages (any length; it only bounds the scan)
++ *         flags  SEL4_X86_DIRTY_LOG_CLEAR or 0
++ *   out:  base   start of the window: the first address >= gpa that has page tables
++ *         count  pages in the window, at most SEL4_X86_DIRTY_LOG_MAX_PAGES (0: nothing here)
++ *         dirty  number of dirty pages in the window
++ *         next   where to continue: call again with gpa = next until next == end of the range
++ *   and, in the caller's IPC buffer, a bitmap: bit (i % 64) of message word
++ *   SEL4_X86_DIRTY_LOG_HDR_WORDS + i / 64 is set if page base + 4096 * i is dirty.
++ *
++ * Only writes of the guest are recorded. Whoever else writes guest memory (the VMM's device
++ * models, drivers doing DMA) has to add those pages itself.
++ */
++
++#pragma once
++
++#include <sel4/constants.h>
++
++/* flags: reset the dirty state of the pages reported in this window */
++#define SEL4_X86_DIRTY_LOG_CLEAR      1ul
++/* message words before the bitmap (the four out parameters) */
++#define SEL4_X86_DIRTY_LOG_HDR_WORDS  4
++/* largest window of one call: what fits in the IPC buffer */
++#define SEL4_X86_DIRTY_LOG_MAX_PAGES  ((seL4_MsgMaxLength - SEL4_X86_DIRTY_LOG_HDR_WORDS) * 64ul)
+diff --git a/src/arch/x86/kernel/ept.c b/src/arch/x86/kernel/ept.c
+index 528d3f8..1cabc46 100644
+--- a/src/arch/x86/kernel/ept.c
++++ b/src/arch/x86/kernel/ept.c
+@@ -11,6 +11,9 @@
+ #include <model/statedata.h>
+ #include <arch/kernel/ept.h>
+ #include <arch/api/invocation.h>
++#ifdef CONFIG_X86_SVM
++#include <sel4/arch/dirty_log.h>
++#endif
+ 
+ struct lookupEPTPDPTSlot_ret {
+     exception_t status;
+@@ -386,16 +389,211 @@ static exception_t decodeX86EPTPDPTInvocation(
+     return performEPTPDPTInvocationMap(cap, cte, pml4e, pml4Slot, pml4);
+ }
+ 
++#ifdef CONFIG_X86_SVM
++/* uno-vmm: dirty log of guest memory (sel4/arch/dirty_log.h).
++ *
++ * The CPU sets the D flag of the last-level nested page-table entry on the first write
++ * through it: bit 6 of an NPT entry (the "ignore_pat" position of the EPT layout the entry
++ * types are declared with; the kernel creates entries with it clear). With Intel EPT it is bit
++ * 9, once the kernel enables EPT accessed/dirty flags (EPTP bit 6) -- not done, hence SVM only.
++ * The flag is read and cleared with one atomic operation: on a multi-core host the guest may
++ * be running, and the CPU updates A and D with locked accesses.
++ *
++ * A translation cached with D already set does not set it again, so after clearing any flag
++ * all cached translations of this guest must go before it runs again: invept(). Until that
++ * is done on every core (see the SMP TODO there) the log may miss writes on a multi-core host.
++ *
++ * The work of one call is bounded: at most SEL4_X86_DIRTY_LOG_MAX_PAGES entries are read and
++ * at most EPT_DIRTY_LOG_MAX_SKIP missing tables are stepped over. */
++#define EPT_DIRTY_FLAG          BIT(6)
++#define EPT_DIRTY_LOG_MAX_SKIP  1024
++#define EPT_LARGE_PAGE_BITS     (EPT_PD_INDEX_OFFSET)
++/* guest-physical addresses are translated by four levels */
++#define EPT_GPA_BITS            (EPT_PML4_INDEX_OFFSET + EPT_PML4_INDEX_BITS)
++
++compile_assert(dirty_log_bitmap_in_ipc_buffer, SEL4_X86_DIRTY_LOG_HDR_WORDS == n_msgRegisters)
++
++/* The last-level entry mapping gpa: a PD entry (2 MiB page or page table) if the levels
++ * above exist, otherwise NULL and *next = start of the next region that may be mapped. */
++static ept_pde_t *eptDirtyLookupPDE(ept_pml4e_t *pml4, word_t gpa, word_t *next)
++{
++    ept_pml4e_t *pml4e = lookupEPTPML4Slot(pml4, gpa);
++    if (!ept_pml4e_ptr_get_read(pml4e)) {
++        *next = (gpa | MASK(EPT_PML4_INDEX_OFFSET)) + 1;
++        return NULL;
++    }
++    ept_pdpte_t *pdpte = (ept_pdpte_t *)paddr_to_pptr(ept_pml4e_ptr_get_pdpt_base_address(pml4e)) +
++                         GET_EPT_PDPT_INDEX(gpa);
++    if (!ept_pdpte_ptr_get_read(pdpte)) {
++        *next = (gpa | MASK(EPT_PDPT_INDEX_OFFSET)) + 1;
++        return NULL;
++    }
++    ept_pde_t *pde = (ept_pde_t *)paddr_to_pptr(ept_pdpte_ptr_get_pd_base_address(pdpte)) + GET_EPT_PD_INDEX(gpa);
++    *next = (gpa | MASK(EPT_LARGE_PAGE_BITS)) + 1;
++    /* "read" (present) is bit 0 of both kinds of PD entry */
++    if (!(pde->words[0] & BIT(0))) {
++        return NULL;
++    }
++    return pde;
++}
++
++static inline bool_t eptDirtyTest(uint64_t *entry, bool_t clear)
++{
++    if (clear) {
++        if (!(*entry & EPT_DIRTY_FLAG)) {
++            return false;
++        }
++        return !!(__atomic_fetch_and(entry, ~EPT_DIRTY_FLAG, __ATOMIC_SEQ_CST) & EPT_DIRTY_FLAG);
++    }
++    return !!(*entry & EPT_DIRTY_FLAG);
++}
++
++static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t call, word_t *buffer)
++{
++    tcb_t *thread = NODE_STATE(ksCurThread);
++
++    if (length < 3) {
++        userError("X86EPTPML4DirtyLog: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    word_t gpa = getSyscallArg(0, buffer);
++    word_t pages = getSyscallArg(1, buffer);
++    word_t flags = getSyscallArg(2, buffer);
++
++    if (!IS_ALIGNED(gpa, seL4_PageBits)) {
++        userError("X86EPTPML4DirtyLog: Address not page aligned.");
++        current_syscall_error.type = seL4_AlignmentError;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (pages == 0 || gpa >= BIT(EPT_GPA_BITS) || pages > (BIT(EPT_GPA_BITS) - gpa) >> seL4_PageBits) {
++        userError("X86EPTPML4DirtyLog: Empty range or beyond the guest-physical address space.");
++        current_syscall_error.type = seL4_RangeError;
++        current_syscall_error.rangeErrorMin = 1;
++        current_syscall_error.rangeErrorMax = gpa < BIT(EPT_GPA_BITS) ? (BIT(EPT_GPA_BITS) - gpa) >> seL4_PageBits : 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (flags & ~SEL4_X86_DIRTY_LOG_CLEAR) {
++        userError("X86EPTPML4DirtyLog: Unknown flags.");
++        current_syscall_error.type = seL4_InvalidArgument;
++        current_syscall_error.invalidArgumentNumber = 2;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (!cap_ept_pml4_cap_get_capPML4IsMapped(cap)) {
++        userError("X86EPTPML4DirtyLog: EPT PML4 is not assigned to an ASID pool.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    ept_pml4e_t *pml4 = (ept_pml4e_t *)cap_ept_pml4_cap_get_capPML4BasePtr(cap);
++    findEPTForASID_ret_t find_ret = findEPTForASID(cap_ept_pml4_cap_get_capPML4MappedASID(cap));
++    if (find_ret.status != EXCEPTION_NONE || find_ret.ept != pml4) {
++        userError("X86EPTPML4DirtyLog: EPT PML4 is not assigned to an ASID pool.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    /* The bitmap is the reply. Without a reply nothing may be cleared: it would be lost. */
++    word_t *ipcBuffer = lookupIPCBuffer(true, thread);
++    if (!call || ipcBuffer == NULL) {
++        userError("X86EPTPML4DirtyLog: Needs seL4_Call and a writable IPC buffer.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    bool_t clear = !!(flags & SEL4_X86_DIRTY_LOG_CLEAR);
++    word_t end = gpa + (pages << seL4_PageBits);
++    word_t base = gpa;
++    word_t next;
++
++    /* Step over what has no page tables. */
++    for (word_t skipped = 0; base < end && !eptDirtyLookupPDE(pml4, base, &next); skipped++) {
++        if (skipped == EPT_DIRTY_LOG_MAX_SKIP) {
++            end = base; /* enough work for one call: an empty window, the caller continues */
++            break;
++        }
++        base = MIN(next, end);
++    }
++
++    word_t count = MIN((end - base) >> seL4_PageBits, SEL4_X86_DIRTY_LOG_MAX_PAGES);
++    word_t win_end = base + (count << seL4_PageBits);
++    word_t words = (count + wordBits - 1) / wordBits;
++    /* message word n is at ipcBuffer[n + 1]; the bitmap is entirely in the buffer (asserted above) */
++    word_t *bitmap = &ipcBuffer[SEL4_X86_DIRTY_LOG_HDR_WORDS + 1];
++    word_t dirty = 0;
++    bool_t cleared = false;
++
++    for (word_t i = 0; i < words; i++) {
++        bitmap[i] = 0;
++    }
++    for (word_t pos = base; pos < win_end; pos = MIN(next, win_end)) {
++        ept_pde_t *pde = eptDirtyLookupPDE(pml4, pos, &next);
++        if (!pde) {
++            continue;
++        }
++        word_t first = (pos - base) >> seL4_PageBits;
++        word_t n = (MIN(next, win_end) - pos) >> seL4_PageBits;
++        if (ept_pde_ptr_get_page_size(pde) == ept_pde_ept_pde_2m) {
++            /* One flag for 512 pages. It can only be cleared once all of them have been
++             * reported, i.e. by the window that reaches the end of the mapping. */
++            bool_t reaches_end = next <= win_end;
++            if (eptDirtyTest(&pde->words[0], clear && reaches_end)) {
++                cleared |= clear && reaches_end;
++                for (word_t i = first; i < first + n; i++) {
++                    bitmap[i / wordBits] |= BIT(i % wordBits);
++                }
++                dirty += n;
++            }
++        } else {
++            ept_pte_t *pte = (ept_pte_t *)paddr_to_pptr(ept_pde_ept_pde_pt_ptr_get_pt_base_address(pde)) +
++                             GET_EPT_PT_INDEX(pos);
++            for (word_t i = first; i < first + n; i++, pte++) {
++                if (ept_pte_ptr_get_read(pte) && eptDirtyTest(&pte->words[0], clear)) {
++                    cleared |= clear;
++                    bitmap[i / wordBits] |= BIT(i % wordBits);
++                    dirty++;
++                }
++            }
++        }
++    }
++    if (cleared) {
++        invept(pml4);
++    }
++
++    setRegister(thread, badgeRegister, 0);
++    setMR(thread, ipcBuffer, 0, base);
++    setMR(thread, ipcBuffer, 1, count);
++    setMR(thread, ipcBuffer, 2, dirty);
++    setMR(thread, ipcBuffer, 3, win_end);
++    setRegister(thread, msgInfoRegister, wordFromMessageInfo(
++                    seL4_MessageInfo_new(0, 0, 0, SEL4_X86_DIRTY_LOG_HDR_WORDS + words)));
++    setThreadState(thread, ThreadState_Running);
++    return EXCEPTION_NONE;
++}
++#endif /* CONFIG_X86_SVM */
++
+ exception_t decodeX86EPTInvocation(
+     word_t invLabel,
+     word_t length,
+     cptr_t cptr,
+     cte_t *cte,
+     cap_t cap,
++    bool_t call,
+     word_t *buffer
+ )
+ {
+     switch (cap_get_capType(cap)) {
++    case cap_ept_pml4_cap:
++#ifdef CONFIG_X86_SVM
++        if (invLabel == X86EPTPML4DirtyLog) {
++            return decodeX86EPTPML4DirtyLog(cap, length, call, buffer);
++        }
++#endif
++        /* Without this case an invocation of an EPT PML4 capability reached fail() below: any
++         * holder of such a capability could halt the kernel. */
++        userError("X86EPTPML4: Illegal operation.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
+     case cap_ept_pdpt_cap:
+         return decodeX86EPTPDPTInvocation(invLabel, length, cte, cap, buffer);
+     case cap_ept_pd_cap:
+diff --git a/src/arch/x86/object/objecttype.c b/src/arch/x86/object/objecttype.c
+index 7e9cd21..fe9a41e 100644
+--- a/src/arch/x86/object/objecttype.c
++++ b/src/arch/x86/object/objecttype.c
+@@ -536,7 +536,7 @@ exception_t Arch_decodeInvocation(
+     case cap_ept_pdpt_cap:
+     case cap_ept_pd_cap:
+     case cap_ept_pt_cap:
+-        return decodeX86EPTInvocation(invLabel, length, cptr, slot, cap, buffer);
++        return decodeX86EPTInvocation(invLabel, length, cptr, slot, cap, call, buffer);
+ #endif
+     default:
+         return Mode_decodeInvocation(invLabel, length, cptr, slot, cap, call, buffer);
+-- 
+2.50.0
+

@@ -1,0 +1,230 @@
+From 439ed1ee86b325c9ead41fad63b2e7eb1e60895e Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Sat, 10 Oct 2026 23:30:00 +0000
+Subject: [PATCH] x86: SVM: guest TSC ratio (KernelX86SVMTSCRatio)
+
+A snapshot of a guest carries the TSC frequency the guest was told (CPUID
+0x15 / its calibration at boot). Restored on a host whose TSC runs at
+another rate, the guest's clocks and timers are off by the difference: a
+VMM could only refuse such a snapshot (uno-vmm: more than 1 % apart).
+AMD CPUs with TscRateMsr (CPUID 0x8000000A EDX bit 4) scale the TSC the
+guest reads: guest TSC = host TSC * TSC_RATIO + TSC_OFFSET, with the
+TSC_RATIO MSR (C000_0104h) an 8.32 fixed-point number (bits 39:32
+integer, 31:0 fraction, 63:40 reserved: #GP), default 1.0.
+
+New config option KernelX86SVMTSCRatio (default OFF; needs KernelX86SVM).
+With it on:
+
+ - Each VCPU has a TSC ratio, 1.0 when created. The VCPU owner reads and
+   writes it with ReadVMCB/WriteVMCB of the pseudo-field
+   SEL4_SVM_TSC_RATIO (0x1000, beyond the VMCB; 8 bytes). WriteVMCB
+   refuses 0 and anything above SEL4_SVM_TSC_RATIO_MAX = 2^40 - 1
+   (seL4_RangeError): the kernel never executes a faulting WRMSR.
+ - On a CPU without TscRateMsr the field does not exist: ReadVMCB and
+   WriteVMCB refuse it (seL4_IllegalOperation) - that is how a VMM learns
+   that it cannot scale and must refuse the snapshot itself. The boot log
+   says "svm: TSC ratio available" or "not available".
+ - svm_prepare_vmrun() loads the VCPU's ratio into the core's TSC_RATIO
+   MSR before every VMRUN, only when the core holds another value (a
+   per-core copy of the MSR; each core is set to 1.0 at boot). The MSR
+   applies to guest mode only, so the host's TSC, which the kernel's
+   timer and VMEnter deadlines (svm/0012) use, is never scaled; a VMM that
+   passes a deadline of its guest converts it to host TSC itself
+   (host = (guest - offset) / ratio).
+
+Without the option the kernel is unchanged (all code under
+CONFIG_X86_SVM_TSC_RATIO; the libsel4 header gains the definitions under
+the same condition). Tested only under QEMU TCG with a test patch that
+emulates the TSC_RATIO MSR (uno-vmm scripts/s5/qemu-tsc-ratio.patch):
+uno-vmm make s5-svm.
+---
+ include/arch/x86/arch/object/svm.h       |  5 +++
+ libsel4/arch_include/x86/sel4/arch/svm.h | 12 +++++
+ src/arch/x86/config.cmake                |  8 ++++
+ src/arch/x86/object/svm.c                | 56 ++++++++++++++++++++++++
+ 4 files changed, 81 insertions(+)
+
+diff --git a/include/arch/x86/arch/object/svm.h b/include/arch/x86/arch/object/svm.h
+index 618f5c4..dc79fe6 100644
+--- a/include/arch/x86/arch/object/svm.h
++++ b/include/arch/x86/arch/object/svm.h
+@@ -76,6 +76,11 @@ struct vcpu {
+     uint64_t deadline;
+     bool_t deadline_on;
+ #endif
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++    /* uno-vmm: the guest's TSC ratio (SEL4_SVM_TSC_RATIO), loaded into the core's TSC_RATIO MSR
++     * before every VMRUN (svm_prepare_vmrun) */
++    uint64_t tsc_ratio;
++#endif
+ };
+ typedef struct vcpu vcpu_t;
+ 
+diff --git a/libsel4/arch_include/x86/sel4/arch/svm.h b/libsel4/arch_include/x86/sel4/arch/svm.h
+index ae0a47b..a165275 100644
+--- a/libsel4/arch_include/x86/sel4/arch/svm.h
++++ b/libsel4/arch_include/x86/sel4/arch/svm.h
+@@ -46,6 +46,18 @@
+ #define SEL4_SVM_VMCB_NRIP               0x0C8 /* 64: read-only, valid only with NRIP save */
+ #define SEL4_SVM_VMCB_INSN_BYTES0        0x0D0 /* 64: read-only: [7:0] bytes fetched, then insn bytes */
+ #define SEL4_SVM_VMCB_INSN_BYTES1        0x0D8 /* 64: read-only: remaining insn bytes */
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++/* Not a VMCB offset (KernelX86SVMTSCRatio): the guest's TSC ratio, the value the kernel loads into
++ * the TSC_RATIO MSR (C000_0104h) of the core before every VMRUN of this VCPU. 8.32 fixed point
++ * (bits 39:32 integer, 31:0 fraction): the guest reads TSC = host TSC * ratio + TSC_OFFSET.
++ * Default 1.0 (SEL4_SVM_TSC_RATIO_DEFAULT). Only on a CPU with TscRateMsr (CPUID 0x8000000A EDX
++ * bit 4): elsewhere ReadVMCB/WriteVMCB refuse the field (seL4_IllegalOperation), which is how a
++ * VMM finds out. WriteVMCB refuses 0 and values with bits 63:40 set (seL4_RangeError). */
++#define SEL4_SVM_TSC_RATIO               0x1000
++#define SEL4_SVM_TSC_RATIO_FRAC_BITS     32
++#define SEL4_SVM_TSC_RATIO_DEFAULT       (1ull << 32)
++#define SEL4_SVM_TSC_RATIO_MAX           ((1ull << 40) - 1)
++#endif
+ 
+ /* State save area: segment n at SEL4_SVM_VMCB_SEG(n), n = SEL4_SVM_SEG_* */
+ #define SEL4_SVM_SEG_ES   0
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index 7c396e1..7adb663 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -79,6 +79,14 @@ config_option(KernelX86_64VTX64BitGuests X86_64_VTX_64BIT_GUESTS "Support 64-bit
+ config_option(KernelX86SVM X86_SVM "AMD SVM (AMD-V) backend for x86 virtualisation" DEFAULT OFF
+               DEPENDS "KernelSel4ArchX86_64;KernelVTX;KernelX86_64VTX64BitGuests;NOT KernelVerificationBuild")
+ 
++# uno-vmm: TSC scaling for SVM guests. The VCPU owner may set the guest's TSC ratio (ReadVMCB/WriteVMCB
++# of the pseudo-field SEL4_SVM_TSC_RATIO, 8.32 fixed point); the kernel loads it into the core's
++# TSC_RATIO MSR before every VMRUN, so that a guest snapshotted on a host with another TSC frequency
++# keeps its own. Only on CPUs with TscRateMsr; elsewhere the field is refused. Off: the kernel is
++# byte for byte the one without this option.
++config_option(KernelX86SVMTSCRatio X86_SVM_TSC_RATIO "SVM: guest TSC ratio (TSC scaling)" DEFAULT OFF
++              DEPENDS "KernelX86SVM")
++
+ # uno-vmm: "VMEnter with a deadline" for SVM, which has no VMX preemption timer. A VMM may pass an
+ # absolute TSC deadline with every VMEnter; the kernel arms its timer for the earlier of that
+ # deadline and its own (MCS) one, and ends VMEnter with the exit code SEL4_SVM_EXIT_DEADLINE once
+diff --git a/src/arch/x86/object/svm.c b/src/arch/x86/object/svm.c
+index 028b55b..1d37ebd 100644
+--- a/src/arch/x86/object/svm.c
++++ b/src/arch/x86/object/svm.c
+@@ -62,6 +62,10 @@
+ #define SVM_CPUID_CLEAN   BIT(5)
+ #define SVM_CPUID_FLUSHASID BIT(6)
+ #define SVM_CPUID_DECODE  BIT(7)
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++#define SVM_CPUID_TSCRATE BIT(4)          /* TscRateMsr: the TSC_RATIO MSR exists */
++#define MSR_TSC_RATIO     0xC0000104
++#endif
+ 
+ #define SVM_TLB_CONTROL_NONE      0
+ #define SVM_TLB_CONTROL_FLUSH_ALL 1
+@@ -106,6 +110,12 @@ static uint32_t svm_mxcsr_mask;
+ static word_t svm_asid_generation[CONFIG_MAX_NUM_NODES];
+ static uint32_t svm_next_asid[CONFIG_MAX_NUM_NODES];
+ static bool_t svm_flush_all[CONFIG_MAX_NUM_NODES];
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++/* uno-vmm: what each core's TSC_RATIO MSR holds (written only when a VCPU needs another value).
++ * The ratio applies to guest mode only: the host's TSC, which the kernel's timer runs on, is
++ * never scaled (AMD64 APM vol. 2, "TSC Ratio MSR"). */
++static uint64_t svm_tsc_ratio_now[CONFIG_MAX_NUM_NODES];
++#endif
+ #ifdef ENABLE_SMP_SUPPORT
+ /* uno-vmm: true from just before a core reads its flush request for a VMRUN until the #VMEXIT is
+  * handled, i.e. whenever a guest may be running there on translations that request has not
+@@ -223,6 +233,16 @@ BOOT_CODE bool_t svm_init(void)
+     svm_asid_generation[cpu] = 1;
+     svm_next_asid[cpu] = 1;
+     svm_flush_all[cpu] = true;
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++    if (features & SVM_CPUID_TSCRATE) {
++        x86_wrmsr(MSR_TSC_RATIO, SEL4_SVM_TSC_RATIO_DEFAULT);
++        svm_tsc_ratio_now[cpu] = SEL4_SVM_TSC_RATIO_DEFAULT;
++    }
++    if (cpu == 0) {
++        printf("svm: TSC ratio %s\n", (features & SVM_CPUID_TSCRATE) ? "available (guest TSC scaling)" :
++               "not available: WriteVMCB(SEL4_SVM_TSC_RATIO) is refused");
++    }
++#endif
+     return true;
+ }
+ 
+@@ -255,6 +275,9 @@ void vcpu_init(vcpu_t *vcpu)
+     vcpu->deadline = 0;
+     vcpu->deadline_on = false;
+ #endif
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++    vcpu->tsc_ratio = SEL4_SVM_TSC_RATIO_DEFAULT;
++#endif
+ 
+     /* Architectural reset-like defaults so a VMM that sets only RIP/CS gets a valid state */
+     VMCB64(vcpu, SEL4_SVM_VMCB_EFER) = MSR_EFER_SVME;
+@@ -431,6 +454,11 @@ static word_t svm_field(word_t off, word_t *flags)
+ {
+     *flags = SVM_F_R | SVM_F_W;
+     switch (off) {
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++    case SEL4_SVM_TSC_RATIO:
++        /* not in the VMCB: unknown on a CPU without the TSC_RATIO MSR */
++        return (svm_features & SVM_CPUID_TSCRATE) ? 8 : 0;
++#endif
+     case SEL4_SVM_VMCB_INTERCEPT_CR:
+     case SEL4_SVM_VMCB_INTERCEPT_DR:
+     case SEL4_SVM_VMCB_INTERCEPT_EXC:
+@@ -507,6 +535,10 @@ static word_t svm_field(word_t off, word_t *flags)
+ static uint64_t svm_read_field(vcpu_t *vcpu, word_t off, word_t width)
+ {
+     switch (off) {
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++    case SEL4_SVM_TSC_RATIO:
++        return vcpu->tsc_ratio;
++#endif
+     case SEL4_SVM_VMCB_INTERCEPT_CR:
+         return vcpu->icpt_cr;
+     case SEL4_SVM_VMCB_INTERCEPT_DR:
+@@ -527,6 +559,12 @@ static uint64_t svm_read_field(vcpu_t *vcpu, word_t off, word_t width)
+ static uint64_t svm_write_field(vcpu_t *vcpu, word_t off, word_t width, uint64_t value)
+ {
+     switch (off) {
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++    case SEL4_SVM_TSC_RATIO:
++        /* range checked by decodeWriteVMCB(); the MSR is loaded before the next VMRUN */
++        vcpu->tsc_ratio = value;
++        return value;
++#endif
+     case SEL4_SVM_VMCB_INTERCEPT_CR:
+         vcpu->icpt_cr = value;
+         return value;
+@@ -620,6 +658,17 @@ static exception_t decodeWriteVMCB(cap_t cap, word_t length, bool_t call, word_t
+     if (width < 8) {
+         value &= MASK(width * 8);
+     }
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++    /* WRMSR of TSC_RATIO with any of bits 63:40 set faults (#GP) in the kernel; 0 would stop the
++     * guest's TSC */
++    if (field == SEL4_SVM_TSC_RATIO && (value == 0 || value > SEL4_SVM_TSC_RATIO_MAX)) {
++        userError("VCPU WriteVMCB: TSC ratio %lx outside 1..%lx.", (long)value, (long)SEL4_SVM_TSC_RATIO_MAX);
++        current_syscall_error.type = seL4_RangeError;
++        current_syscall_error.rangeErrorMin = 1;
++        current_syscall_error.rangeErrorMax = SEL4_SVM_TSC_RATIO_MAX;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++#endif
+     value = svm_write_field(VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)), field, width, value);
+     return svm_reply_words(call, buffer, 1, &value);
+ }
+@@ -865,6 +914,13 @@ void svm_prepare_vmrun(tcb_t *tcb, vcpu_t *vcpu)
+ 
+     vcpu->vmrun_vmcb_pa = pptr_to_paddr(vcpu->vmcb);
+     vcpu->vmrun_host_pa = kpptr_to_paddr(svm_host_area[cpu]);
++#ifdef CONFIG_X86_SVM_TSC_RATIO
++    /* the guest's TSC ratio; another VCPU may have left its own in this core's MSR */
++    if ((svm_features & SVM_CPUID_TSCRATE) && svm_tsc_ratio_now[cpu] != vcpu->tsc_ratio) {
++        x86_wrmsr(MSR_TSC_RATIO, vcpu->tsc_ratio);
++        svm_tsc_ratio_now[cpu] = vcpu->tsc_ratio;
++    }
++#endif
+ }
+ 
+ static void svm_fault(tcb_t *tcb, vcpu_t *vcpu, uint64_t code)
+-- 
+2.43.0
+

@@ -1,0 +1,40 @@
+--- a/crates/sel4/src/arch/x86/vm_attributes.rs	2026-10-06 20:29:36
++++ b/crates/sel4/src/arch/x86/vm_attributes.rs	2026-10-06 20:29:36
+@@ -20,6 +20,14 @@
+         Self::from_inner(sys::seL4_X86_VMAttributes::seL4_X86_CacheDisabled);
+ 
+     sel4_cfg_if! {
++        // Uno Spark: execute-disable (XD) mappings, needs Uno's patched seL4 headers.
++        if #[sel4_cfg(ARCH_X86_64)] {
++            pub const EXECUTE_NEVER: Self =
++                Self::from_inner(sys::seL4_X86_VMAttributes::seL4_X86_ExecuteNever);
++        }
++    }
++
++    sel4_cfg_if! {
+         if #[sel4_cfg(all(ARCH_X86_64, VTX))] {
+             pub const EPT_DEFAULT: Self =
+                 Self::from_inner(sys::seL4_X86_EPT_VMAttributes::seL4_X86_EPT_Default_VMAttributes);
+--- a/crates/sel4-capdl-initializer/types/src/when_sel4.rs	2026-10-06 20:29:36
++++ b/crates/sel4-capdl-initializer/types/src/when_sel4.rs	2026-10-06 20:29:36
+@@ -170,6 +170,8 @@
+     } else if #[sel4_cfg(ARCH_X86_64)] {
+         const CACHED: VmAttributes = VmAttributes::DEFAULT;
+         const UNCACHED: VmAttributes = VmAttributes::CACHE_DISABLED;
++        // Uno Spark: honoured by Uno's patched seL4 (seL4_X86_ExecuteNever).
++        const NO_EXEC: VmAttributes = VmAttributes::EXECUTE_NEVER;
+     }
+ }
+ 
+@@ -211,6 +213,11 @@
+             if !executable {
+                 vmattr |= NO_EXEC
+             }
++        } else if #[sel4_cfg(ARCH_X86_64)] {
++            // EPT attributes are cache types only: execute permission is not expressed there.
++            if !executable && !x86_ept {
++                vmattr |= NO_EXEC
++            }
+         }
+     }
+ 

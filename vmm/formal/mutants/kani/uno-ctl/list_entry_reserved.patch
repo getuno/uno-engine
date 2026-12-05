@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..a24cb19 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1948,7 +1948,7 @@ fn decode_list(r: &mut Rd<'_>) -> Result<ListPage, DecodeError> {
+         let state = VmState::from_wire(r.u8()?).ok_or(DecodeError::Value)?;
+         let stop_reason = StopReason::from_wire(r.u8()?).ok_or(DecodeError::Value)?;
+         let vcpu_online = r.u16()?;
+-        if !r.zeros(4)? {
++        if !r.zeros(4)? && false {
+             return Err(DecodeError::Value);
+         }
+         page.push(ListEntry { vm_id, incarnation, state, stop_reason, vcpu_online });

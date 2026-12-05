@@ -1,0 +1,1 @@
+0x6e000000 0x70000000  # the RAM band [start, end): manager/sys/meta.py RAM_BAND, 0003-capdl-ram-band.patch, the loader (UNO_RAM_BAND)

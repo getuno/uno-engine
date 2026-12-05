@@ -1,0 +1,11 @@
+[
+ {"name": "i8042 found", "expect": "KEYS\\|i8042: controller found \\(self-test 0xAA -> 0x55\\)", "timeout": 120},
+ {"name": "keys PD up", "expect": "KEYS\\|keys PD up: i8042 on", "timeout": 30},
+ {"name": "manager quiet (cells done)", "expect": "MGR\\|RESULT cells: PASS", "timeout": 300, "keys": "p o k a z h i spc t a b l i c u ret", "note": "the console is one port for all PDs, a character at a time: typing while the manager prints its test lines interleaves them (seen 27.11 on the USB run); M1S_TESTS=1"},
+ {"name": "latin line", "expect": "KEYS\\|line: pokazhi tablicu\\r?\\n", "timeout": 60},
+ {"name": "typed on the i8042", "expect": "KEYS\\|from: i8042 [1-9][0-9]* bytes, usb 0 presses", "timeout": 10, "keys": "alt+shift g j r f semicolon b spc n f comma k b w e ret"},
+ {"name": "layout RU", "expect": "KEYS\\|layout: RU", "timeout": 30},
+ {"name": "russian line", "expect": "KEYS\\|line: покажи таблицу\\r?\\n", "timeout": 60, "keys": "ctrl+shift shift+p r i v e t backspace backspace e t ret"},
+ {"name": "layout EN", "expect": "KEYS\\|layout: EN", "timeout": 30},
+ {"name": "Shift and Backspace", "expect": "KEYS\\|line: Privet\\r?\\n", "timeout": 60}
+]

@@ -1,0 +1,188 @@
+From: Uno Engine <hello@uno4.dev>
+Subject: [PATCH] capdl-initializer: the framebuffer window follows the bootinfo framebuffer (uno-vmm)
+
+See the comment at UNO_FB_WINDOW_PADDR in initialize.rs and docs/USB_BOOT.md §2.
+
+---
+--- a/crates/sel4-capdl-initializer/src/initialize.rs	2026-11-26 13:17:03.966285549 +0100
++++ b/crates/sel4-capdl-initializer/src/initialize.rs	2026-11-26 13:17:03.990286179 +0100
+@@ -29,6 +29,47 @@
+ 
+ type Result<T> = CoreResult<T, CapDLInitializerError>;
+ 
++// uno-vmm (manager/patches/rust-sel4/0001-capdl-fb-window.patch, docs/USB_BOOT.md §2): the framebuffer window.
++// The system description (manager/sys/meta.py --hw-fb dynamic) maps a region of 2 MiB frames (16 MiB; v-live's broker
++// 64 MiB, for 2880x1800 and 4K screens: the placeholder range below is the larger one) with the
++// placeholder physical address UNO_FB_WINDOW_PADDR into the PD that draws the screen. When the boot loader passed
++// a framebuffer in the extra bootinfo (SEL4_BOOTINFO_HEADER_X86_FRAMEBUFFER: GRUB's gfxpayload, or the EFI
++// loader's GOP mode), the window's frames are created at that address instead, aligned down to 2 MiB, so one
++// image shows its screen wherever the firmware put the framebuffer. Without one they stay at the placeholder
++// (the test server's ASPEED, docs/M1_HW.md). The PD reads the geometry and the offset inside the first frame
++// from a page prefilled with the same bootinfo chunk (prefill_bootinfo="x86_framebuffer").
++const UNO_FB_WINDOW_PADDR: sel4::Word = 0xfa00_0000;
++const UNO_FB_WINDOW_SIZE: sel4::Word = 64 << 20;
++const UNO_FB_FRAME_BITS: u32 = 21;
++
++/// where the window's frames really go: the boot loader's framebuffer, 2 MiB-aligned down
++fn uno_fb_window_base(bootinfo: &sel4::BootInfoPtr) -> Option<sel4::Word> {
++    for extra in bootinfo.extra() {
++        if extra.id != sel4::BootInfoExtraId::X86FrameBuffer {
++            continue;
++        }
++        // seL4_X86_BootInfo_fb_t: addr u64, pitch u32, width u32, height u32, bpp u8, type u8
++        let c = extra.content();
++        if c.len() < 22 {
++            continue;
++        }
++        let addr = u64::from_le_bytes(c[0..8].try_into().unwrap());
++        let pitch = u32::from_le_bytes(c[8..12].try_into().unwrap());
++        let width = u32::from_le_bytes(c[12..16].try_into().unwrap());
++        let height = u32::from_le_bytes(c[16..20].try_into().unwrap());
++        if addr == 0 || pitch == 0 || height == 0 {
++            continue;
++        }
++        let base = addr & !((1u64 << UNO_FB_FRAME_BITS) - 1);
++        info!(
++            "uno: framebuffer at {:#x}, {}x{} pitch {}: the window's frames at {:#x} instead of {:#x}",
++            addr, width, height, pitch, base, UNO_FB_WINDOW_PADDR
++        );
++        return Some(base);
++    }
++    None
++}
++
+ pub struct Initializer<'a> {
+     bootinfo: &'a sel4::BootInfoPtr,
+     user_image_bounds: Range<usize>,
+@@ -135,12 +176,38 @@
+             .partition_point(|named_obj| named_obj.object.paddr().is_some());
+         let num_objs_with_paddr = first_obj_without_paddr;
+ 
++        // uno-vmm: the framebuffer window's frames (contiguous among the objects with a paddr: the tool sorts them
++        // by paddr and lets no other region overlap the placeholder) and where they really go. Without a window
++        // or without a framebuffer in the bootinfo nothing below changes.
++        let fb_base = uno_fb_window_base(self.bootinfo);
++        let win_ids = {
++            let (mut s, mut e) = (num_objs_with_paddr, num_objs_with_paddr);
++            for id in 0..num_objs_with_paddr {
++                if self.uno_in_fb_window(id) {
++                    if s == num_objs_with_paddr {
++                        s = id;
++                    }
++                    e = id + 1;
++                }
++            }
++            s..e
++        };
++        if !win_ids.is_empty() {
++            debug!(
++                "uno: framebuffer window: {} frames, objects {}..{}, at {:#x}",
++                win_ids.len(),
++                win_ids.start,
++                win_ids.end,
++                fb_base.unwrap_or(UNO_FB_WINDOW_PADDR)
++            );
++        }
++
+         // Sanity check that all objects with a paddr attached can be allocated.
+         // Currently this is only applicable to Frame objects
+         let mut phys_addrs_ok = true;
+         for obj_with_paddr_id in 0..first_obj_without_paddr {
+             let named_obj = self.named_object(obj_with_paddr_id.into());
+-            let paddr_base = named_obj.object.paddr().unwrap().to_sel4();
++            let paddr_base = self.uno_paddr(obj_with_paddr_id, fb_base);
+ 
+             let blueprint = named_obj.object.blueprint().unwrap();
+             let obj_size_bytes = 1 << blueprint.physical_size_bits();
+@@ -224,7 +291,10 @@
+ 
+         // Create root objects
+ 
+-        let mut next_obj_with_paddr = 0;
++        // uno-vmm: the objects with a paddr are taken in the order of their real addresses: the merge of the two
++        // ascending sequences, the spec's order without the window's frames and the window's frames
++        let mut next_plain = 0;
++        let mut next_win = win_ids.start;
+         for i_ut in uts_by_paddr.iter() {
+             let ut = &uts[*i_ut];
+             let ut_size_bits = ut.size_bits();
+@@ -240,15 +310,20 @@
+                 ut.is_device()
+             );
+             loop {
+-                let target = if next_obj_with_paddr < num_objs_with_paddr {
+-                    ut_paddr_end.min(
+-                        self.object(next_obj_with_paddr.into())
+-                            .paddr()
+-                            .unwrap()
+-                            .to_sel4()
+-                            .try_into()
+-                            .unwrap(),
+-                    )
++                if win_ids.contains(&next_plain) {
++                    next_plain = win_ids.end;
++                }
++                let next_obj_with_paddr = match (
++                    (next_plain < num_objs_with_paddr).then_some(next_plain),
++                    (next_win < win_ids.end).then_some(next_win),
++                ) {
++                    (Some(a), Some(b)) => {
++                        Some(if self.uno_paddr(a, fb_base) <= self.uno_paddr(b, fb_base) { a } else { b })
++                    }
++                    (a, b) => a.or(b),
++                };
++                let target = if let Some(id) = next_obj_with_paddr {
++                    ut_paddr_end.min(self.uno_paddr(id, fb_base).try_into().unwrap())
+                 } else {
+                     ut_paddr_end
+                 };
+@@ -319,7 +394,7 @@
+                     }
+                 }
+                 if target_is_obj_with_paddr {
+-                    let obj_id = next_obj_with_paddr;
++                    let obj_id = next_obj_with_paddr.unwrap();
+                     let named_obj = &self.named_object(obj_id.into());
+                     let blueprint = named_obj.object.blueprint().unwrap();
+                     trace!(
+@@ -335,7 +410,11 @@
+                         1,
+                     )?;
+                     cur_paddr += 1 << blueprint.physical_size_bits();
+-                    next_obj_with_paddr += 1;
++                    if win_ids.contains(&obj_id) {
++                        next_win += 1;
++                    } else {
++                        next_plain += 1;
++                    }
+                 } else {
+                     break;
+                 }
+@@ -1204,6 +1283,27 @@
+         &self.spec.objects[usize::from(obj_id)]
+     }
+ 
++    /// uno-vmm: the physical address an object with a paddr is created at: the spec's, or for a frame of the
++    /// framebuffer window (placeholder UNO_FB_WINDOW_PADDR) the boot loader's framebuffer plus the offset
++    fn uno_paddr(&self, obj_id: usize, fb_base: Option<sel4::Word>) -> sel4::Word {
++        let p = self.object(obj_id.into()).paddr().unwrap().to_sel4();
++        match fb_base {
++            Some(base) if self.uno_in_fb_window(obj_id) => base + (p - UNO_FB_WINDOW_PADDR),
++            _ => p,
++        }
++    }
++
++    /// uno-vmm: a root object whose spec paddr lies in the framebuffer window's placeholder range
++    fn uno_in_fb_window(&self, obj_id: usize) -> bool {
++        match self.object(obj_id.into()).paddr().as_ref() {
++            Some(p) => {
++                let p = p.to_sel4();
++                p >= UNO_FB_WINDOW_PADDR && p < UNO_FB_WINDOW_PADDR + UNO_FB_WINDOW_SIZE
++            }
++            None => false,
++        }
++    }
++
+     fn object(&self, obj_id: ArchivedObjectId) -> &'a ArchivedObject<FrameInit> {
+         &self.named_object(obj_id).object
+     }

@@ -1,0 +1,365 @@
+From 46182ffeb2c6b715a0e4c362775fade120e0421c Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 22:41:32 +0000
+Subject: [PATCH] x86/VT-x: EPTPML4 DirtyLog for Intel EPT (accessed/dirty
+ flags)
+
+seL4_X86_EPTPML4_DirtyLog (kernel-patches/svm/0007) read and cleared the
+dirty state of guest memory only with the AMD backend. The same interface now
+works with Intel EPT:
+
+- the EPT pointer of a VCPU is loaded with accessed/dirty flags enabled
+  (EPTP bit 6) when the CPU has them (IA32_VMX_EPT_VPID_CAP bit 21, every
+  Intel CPU since Haswell). The CPU then sets bit 8 (accessed) and bit 9
+  (dirty) of the last-level EPT entries; both are padding in the kernel's
+  entry layouts and entries are created with them clear;
+- the dirty flag the log reads is bit 9 (bit 6 with NPT, unchanged);
+- clearing ends with invept(), as before;
+- on a CPU without the flags the invocation is seL4_IllegalOperation;
+- two more flags, Intel only: SEL4_X86_DIRTY_LOG_STOP and _START switch the
+  recording of one guest off and on (one bit in the ASID map entry of the EPT
+  root; setEPTRoot() compares the whole EPT pointer, so every VCPU of the
+  guest picks the change up at its next VM entry). Recording is on from the
+  start. Use: a guest that is never snapshotted does not pay the microcode
+  assist on the first access to each page, and the cost of the flags can be
+  measured in one boot (G1 benchmark, ept_lazy_page with and without).
+
+The SVM build is not changed in behaviour: the flag bit and the accepted
+flags are selected by CONFIG_X86_SVM, the method keeps its invocation number
+(it is still the last one), STOP/START are still unknown flags there. The
+constructor of the EPT ASID map entry takes one more argument (0).
+
+Limits as for NPT: only writes of the guest are recorded; pages holding the
+guest's own page tables are reported dirty whenever they are walked; on a
+multi-core host the VCPUs of the guest on other cores are not flushed yet.
+---
+ .../x86/arch/32/mode/object/structures.bf     |  3 +-
+ .../x86/arch/64/mode/object/structures.bf     |  3 +-
+ include/arch/x86/arch/kernel/ept.h            |  2 +
+ include/arch/x86/arch/object/vcpu.h           |  2 +
+ .../x86/interfaces/object-api-arch.xml        |  6 +--
+ .../arch_include/x86/sel4/arch/dirty_log.h    | 12 ++++-
+ src/arch/x86/32/kernel/vspace_32paging.c      |  2 +-
+ src/arch/x86/64/kernel/vspace.c               |  2 +-
+ src/arch/x86/kernel/ept.c                     | 48 +++++++++++++++----
+ src/arch/x86/object/vcpu.c                    | 27 +++++++----
+ 10 files changed, 81 insertions(+), 26 deletions(-)
+
+diff --git a/include/arch/x86/arch/32/mode/object/structures.bf b/include/arch/x86/arch/32/mode/object/structures.bf
+index 416d7ac..2bc77bc 100644
+--- a/include/arch/x86/arch/32/mode/object/structures.bf
++++ b/include/arch/x86/arch/32/mode/object/structures.bf
+@@ -545,7 +545,8 @@ block asid_map_vspace {
+ #ifdef CONFIG_VTX
+ block asid_map_ept {
+     field_high ept_root             20
+-    padding                         10
++    padding                         9
++    field ept_no_ad                 1
+     field type                      2
+ }
+ #endif
+diff --git a/include/arch/x86/arch/64/mode/object/structures.bf b/include/arch/x86/arch/64/mode/object/structures.bf
+index 144eb53..721adf4 100644
+--- a/include/arch/x86/arch/64/mode/object/structures.bf
++++ b/include/arch/x86/arch/64/mode/object/structures.bf
+@@ -438,7 +438,8 @@ block asid_map_vspace {
+ #ifdef CONFIG_VTX
+ block asid_map_ept {
+     field_high ept_root             48
+-    padding                         14
++    padding                         13
++    field ept_no_ad                 1
+     field type                      2
+ }
+ #endif
+diff --git a/include/arch/x86/arch/kernel/ept.h b/include/arch/x86/arch/kernel/ept.h
+index c7e326a..b09df1f 100644
+--- a/include/arch/x86/arch/kernel/ept.h
++++ b/include/arch/x86/arch/kernel/ept.h
+@@ -35,6 +35,8 @@ typedef struct EPTPageTableMapped_ret EPTPageTableMapped_ret_t;
+ struct findEPTForASID_ret {
+     exception_t status;
+     ept_pml4e_t *ept;
++    /* EPT accessed/dirty flags are switched off for this root (seL4_X86_EPTPML4_DirtyLog) */
++    bool_t no_ad;
+ };
+ typedef struct findEPTForASID_ret findEPTForASID_ret_t;
+ 
+diff --git a/include/arch/x86/arch/object/vcpu.h b/include/arch/x86/arch/object/vcpu.h
+index fcabb93..dc6e641 100644
+--- a/include/arch/x86/arch/object/vcpu.h
++++ b/include/arch/x86/arch/object/vcpu.h
+@@ -398,6 +398,8 @@ void VMCheckBoundNotification(tcb_t *tcb);
+ #endif /* ENABLE_SMP_SUPPORT */
+ 
+ void invept(ept_pml4e_t *ept_pml4);
++/* The CPU has accessed and dirty flags for EPT (IA32_VMX_EPT_VPID_CAP bit 21). */
++bool_t vtx_ept_ad_supported(void);
+ 
+ /* Removes any IO port mappings that have been cached for the given VPID */
+ void clearVPIDIOPortMappings(vpid_t vpid, uint16_t first, uint16_t last);
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index 1bc1a29..1ad0602 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -1371,7 +1371,7 @@
+          invocations above (earlier invocation numbers do not move). -->
+     <interface name="seL4_X86_EPTPML4" manual_name="EPT PML4" cap_description='EPT/NPT root (assigned to an ASID pool) to operate on'>
+         <method id="X86EPTPML4DirtyLog" name="DirtyLog" manual_name="Read and clear the dirty state of guest memory">
+-            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <condition><config var="CONFIG_VTX"/></condition>
+             <brief>
+                 Read, and optionally clear, the dirty state of a range of guest-physical memory
+             </brief>
+@@ -1386,7 +1386,7 @@
+             <param dir="in" name="gpa" type="seL4_Word" description="Start of the range (4 KiB aligned)."/>
+             <param dir="in" name="pages" type="seL4_Word" description="Length of the range in 4 KiB pages."/>
+             <param dir="in" name="flags" type="seL4_Word"
+-                description="SEL4_X86_DIRTY_LOG_CLEAR to reset the dirty state of the reported pages, or 0."/>
++                description="SEL4_X86_DIRTY_LOG_CLEAR to reset the dirty state of the reported pages, or 0. With Intel EPT also SEL4_X86_DIRTY_LOG_STOP / SEL4_X86_DIRTY_LOG_START (see sel4/arch/dirty_log.h)."/>
+             <param dir="out" name="base" type="seL4_Word" description="Guest-physical address of the first page of the window."/>
+             <param dir="out" name="count" type="seL4_Word" description="Number of pages in the window (bits in the bitmap)."/>
+             <param dir="out" name="dirty" type="seL4_Word" description="Number of dirty pages in the window."/>
+@@ -1404,7 +1404,7 @@
+                 <description>The <texttt text="_service"/> is not assigned to an ASID pool.</description>
+             </error>
+             <error name="seL4_IllegalOperation">
+-                <description>Not invoked with seL4_Call, or the caller has no writable IPC buffer.</description>
++                <description>Not invoked with seL4_Call, or the caller has no writable IPC buffer, or (Intel) the CPU has no accessed/dirty flags for EPT.</description>
+             </error>
+         </method>
+     </interface>
+diff --git a/libsel4/arch_include/x86/sel4/arch/dirty_log.h b/libsel4/arch_include/x86/sel4/arch/dirty_log.h
+index 9fbf266..e3bdd78 100644
+--- a/libsel4/arch_include/x86/sel4/arch/dirty_log.h
++++ b/libsel4/arch_include/x86/sel4/arch/dirty_log.h
+@@ -8,11 +8,12 @@
+  * seL4_X86_EPTPML4_DirtyLog: which pages of a range of guest-physical memory has the guest
+  * written since their dirty state was last cleared, read (and optionally cleared) one window
+  * of the range per call. The dirty state is the D flag the CPU sets in the nested page tables
+- * (AMD NPT; the interface is the same for Intel EPT with accessed/dirty flags).
++ * (AMD NPT, and Intel EPT with accessed/dirty flags: every Intel CPU since Haswell; on an older
++ * one the call fails with seL4_IllegalOperation).
+  *
+  *   in:   gpa    start of the range, 4 KiB aligned
+  *         pages  length of the range in 4 KiB pages (any length; it only bounds the scan)
+- *         flags  SEL4_X86_DIRTY_LOG_CLEAR or 0
++ *         flags  SEL4_X86_DIRTY_LOG_CLEAR or 0; Intel EPT only: also _STOP or _START
+  *   out:  base   start of the window: the first address >= gpa that has page tables
+  *         count  pages in the window, at most SEL4_X86_DIRTY_LOG_MAX_PAGES (0: nothing here)
+  *         dirty  number of dirty pages in the window
+@@ -30,6 +31,13 @@
+ 
+ /* flags: reset the dirty state of the pages reported in this window */
+ #define SEL4_X86_DIRTY_LOG_CLEAR      1ul
++/* Intel EPT only (seL4_InvalidArgument with AMD NPT, where the CPU always records): switch the
++ * recording of this guest off / on. It is on from the start. While it is off the CPU does not
++ * touch the accessed and dirty flags of this guest's EPT entries (no microcode assist on the
++ * first access to a page), and the log does not change; writes made meanwhile are not
++ * reported later. The switch takes effect at the next VM entry of each VCPU of the guest. */
++#define SEL4_X86_DIRTY_LOG_STOP       2ul
++#define SEL4_X86_DIRTY_LOG_START      4ul
+ /* message words before the bitmap (the four out parameters) */
+ #define SEL4_X86_DIRTY_LOG_HDR_WORDS  4
+ /* largest window of one call: what fits in the IPC buffer */
+diff --git a/src/arch/x86/32/kernel/vspace_32paging.c b/src/arch/x86/32/kernel/vspace_32paging.c
+index 25e8755..5c06095 100644
+--- a/src/arch/x86/32/kernel/vspace_32paging.c
++++ b/src/arch/x86/32/kernel/vspace_32paging.c
+@@ -201,7 +201,7 @@ exception_t performASIDPoolInvocation(asid_t asid, asid_pool_t *poolPtr, cte_t *
+     if (cap_get_capType(vspaceCapSlot->cap) == cap_ept_pml4_cap) {
+         cap_ept_pml4_cap_ptr_set_capPML4MappedASID(&vspaceCapSlot->cap, asid);
+         cap_ept_pml4_cap_ptr_set_capPML4IsMapped(&vspaceCapSlot->cap, 1);
+-        asid_map = asid_map_asid_map_ept_new(cap_ept_pml4_cap_get_capPML4BasePtr(vspaceCapSlot->cap));
++        asid_map = asid_map_asid_map_ept_new(cap_ept_pml4_cap_get_capPML4BasePtr(vspaceCapSlot->cap), 0);
+     } else
+ #endif
+     {
+diff --git a/src/arch/x86/64/kernel/vspace.c b/src/arch/x86/64/kernel/vspace.c
+index 66b2169..f9acc6a 100644
+--- a/src/arch/x86/64/kernel/vspace.c
++++ b/src/arch/x86/64/kernel/vspace.c
+@@ -805,7 +805,7 @@ exception_t performASIDPoolInvocation(asid_t asid, asid_pool_t *poolPtr, cte_t *
+     if (cap_get_capType(vspaceCapSlot->cap) == cap_ept_pml4_cap) {
+         cap_ept_pml4_cap_ptr_set_capPML4MappedASID(&vspaceCapSlot->cap, asid);
+         cap_ept_pml4_cap_ptr_set_capPML4IsMapped(&vspaceCapSlot->cap, 1);
+-        asid_map = asid_map_asid_map_ept_new(cap_ept_pml4_cap_get_capPML4BasePtr(vspaceCapSlot->cap));
++        asid_map = asid_map_asid_map_ept_new(cap_ept_pml4_cap_get_capPML4BasePtr(vspaceCapSlot->cap), 0);
+     } else
+ #endif
+     {
+diff --git a/src/arch/x86/kernel/ept.c b/src/arch/x86/kernel/ept.c
+index 4cdcb75..9e30325 100644
+--- a/src/arch/x86/kernel/ept.c
++++ b/src/arch/x86/kernel/ept.c
+@@ -11,8 +11,9 @@
+ #include <model/statedata.h>
+ #include <arch/kernel/ept.h>
+ #include <arch/api/invocation.h>
+-#ifdef CONFIG_X86_SVM
+ #include <sel4/arch/dirty_log.h>
++#ifndef CONFIG_X86_SVM
++#include <arch/object/vcpu.h>
+ #endif
+ 
+ struct lookupEPTPDPTSlot_ret {
+@@ -82,11 +83,13 @@ findEPTForASID_ret_t findEPTForASID(asid_t asid)
+         current_lookup_fault = lookup_fault_invalid_root_new();
+ 
+         ret.ept = NULL;
++        ret.no_ad = false;
+         ret.status = EXCEPTION_LOOKUP_FAULT;
+         return ret;
+     }
+ 
+     ret.ept = (ept_pml4e_t *)asid_map_asid_map_ept_get_ept_root(asid_map);
++    ret.no_ad = !!asid_map_asid_map_ept_get_ept_no_ad(asid_map);
+     ret.status = EXCEPTION_NONE;
+     return ret;
+ }
+@@ -389,13 +392,19 @@ static exception_t decodeX86EPTPDPTInvocation(
+     return performEPTPDPTInvocationMap(cap, cte, pml4e, pml4Slot, pml4);
+ }
+ 
+-#ifdef CONFIG_X86_SVM
+ /* uno-vmm: dirty log of guest memory (sel4/arch/dirty_log.h).
+  *
+  * The CPU sets the D flag of the last-level nested page-table entry on the first write
+- * through it: bit 6 of an NPT entry (the "ignore_pat" position of the EPT layout the entry
+- * types are declared with; the kernel creates entries with it clear). With Intel EPT it is bit
+- * 9, once the kernel enables EPT accessed/dirty flags (EPTP bit 6) -- not done, hence SVM only.
++ * through it.
++ *   AMD NPT:   bit 6 of the entry (the "ignore_pat" position of the EPT layout the entry types
++ *              are declared with; the kernel creates entries with it clear). Always on.
++ *   Intel EPT: bit 9, and only while the EPT pointer of the VCPU has accessed/dirty flags
++ *              enabled (EPTP bit 6, setEPTRoot()). The CPU must have them
++ *              (IA32_VMX_EPT_VPID_CAP bit 21, every CPU since Haswell): without them the
++ *              invocation is an illegal operation. Bits 8 and 9 are not used by the entry
++ *              layouts of the kernel (padding), which creates entries with them clear. The
++ *              flags are on from the moment the root is assigned to an ASID pool; the holder
++ *              of the root may switch them off and on (SEL4_X86_DIRTY_LOG_STOP / _START).
+  * The flag is read and cleared with one atomic operation: on a multi-core host the guest may
+  * be running, and the CPU updates A and D with locked accesses.
+  *
+@@ -405,7 +414,13 @@ static exception_t decodeX86EPTPDPTInvocation(
+  *
+  * The work of one call is bounded: at most SEL4_X86_DIRTY_LOG_MAX_PAGES entries are read and
+  * at most EPT_DIRTY_LOG_MAX_SKIP missing tables are stepped over. */
++#ifdef CONFIG_X86_SVM
+ #define EPT_DIRTY_FLAG          BIT(6)
++#define EPT_DIRTY_LOG_FLAGS     SEL4_X86_DIRTY_LOG_CLEAR
++#else
++#define EPT_DIRTY_FLAG          BIT(9)
++#define EPT_DIRTY_LOG_FLAGS     (SEL4_X86_DIRTY_LOG_CLEAR | SEL4_X86_DIRTY_LOG_STOP | SEL4_X86_DIRTY_LOG_START)
++#endif
+ #define EPT_DIRTY_LOG_MAX_SKIP  1024
+ #define EPT_LARGE_PAGE_BITS     (EPT_PD_INDEX_OFFSET)
+ /* guest-physical addresses are translated by four levels */
+@@ -473,7 +488,8 @@ static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t cal
+         current_syscall_error.rangeErrorMax = gpa < BIT(EPT_GPA_BITS) ? (BIT(EPT_GPA_BITS) - gpa) >> seL4_PageBits : 0;
+         return EXCEPTION_SYSCALL_ERROR;
+     }
+-    if (flags & ~SEL4_X86_DIRTY_LOG_CLEAR) {
++    if ((flags & ~EPT_DIRTY_LOG_FLAGS) ||
++        ((flags & SEL4_X86_DIRTY_LOG_STOP) && (flags & SEL4_X86_DIRTY_LOG_START))) {
+         userError("X86EPTPML4DirtyLog: Unknown flags.");
+         current_syscall_error.type = seL4_InvalidArgument;
+         current_syscall_error.invalidArgumentNumber = 2;
+@@ -500,6 +516,23 @@ static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t cal
+         current_syscall_error.type = seL4_IllegalOperation;
+         return EXCEPTION_SYSCALL_ERROR;
+     }
++#ifndef CONFIG_X86_SVM
++    if (!vtx_ept_ad_supported()) {
++        userError("X86EPTPML4DirtyLog: This CPU has no accessed/dirty flags for EPT.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (flags & (SEL4_X86_DIRTY_LOG_STOP | SEL4_X86_DIRTY_LOG_START)) {
++        /* Recorded in the ASID map entry of the root; every VCPU that uses the root picks it
++         * up at its next VM entry (setEPTRoot() compares the whole EPT pointer). */
++        asid_t asid = cap_ept_pml4_cap_get_capPML4MappedASID(cap);
++        x86KSASIDTable[ASID_HIGH(asid)]->array[ASID_LOW(asid)] =
++            asid_map_asid_map_ept_new((word_t)pml4, !!(flags & SEL4_X86_DIRTY_LOG_STOP));
++        /* translations cached under the other setting must not survive: one cached while the
++         * flags were off would let a write through without setting D */
++        invept(pml4);
++    }
++#endif
+ 
+     bool_t clear = !!(flags & SEL4_X86_DIRTY_LOG_CLEAR);
+     word_t end = gpa + (pages << seL4_PageBits);
+@@ -570,7 +603,6 @@ static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t cal
+     setThreadState(thread, ThreadState_Running);
+     return EXCEPTION_NONE;
+ }
+-#endif /* CONFIG_X86_SVM */
+ 
+ exception_t decodeX86EPTInvocation(
+     word_t invLabel,
+@@ -584,11 +616,9 @@ exception_t decodeX86EPTInvocation(
+ {
+     switch (cap_get_capType(cap)) {
+     case cap_ept_pml4_cap:
+-#ifdef CONFIG_X86_SVM
+         if (invLabel == X86EPTPML4DirtyLog) {
+             return decodeX86EPTPML4DirtyLog(cap, length, call, buffer);
+         }
+-#endif
+         /* Without this case an invocation of an EPT PML4 capability reached fail() below: any
+          * holder of such a capability could halt the kernel. */
+         userError("X86EPTPML4: Illegal operation.");
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 8655d0d..9f8929c 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1441,9 +1441,18 @@ static void invvpid_context(uint16_t vpid)
+     asm volatile("invvpid %0, %1" :: "m"(operand), "r"((word_t)1) : "cc");
+ }
+ 
++bool_t vtx_ept_ad_supported(void)
++{
++    return !!vmx_ept_vpid_cap_msr_get_ept_flags(vpid_capability);
++}
++
+ static void setEPTRoot(cap_t vmxSpace, vcpu_t *vcpu)
+ {
+     paddr_t ept_root;
++    /* uno-vmm: accessed and dirty flags for EPT (EPTP bit 6) are on whenever the CPU has them
++     * and the holder of the root has not switched them off (seL4_X86_EPTPML4_DirtyLog): the
++     * CPU then sets bit 8 (accessed) and bit 9 (dirty) of the last-level EPT entries. */
++    bool_t ad = false;
+     if (cap_get_capType(vmxSpace) != cap_ept_pml4_cap ||
+         !cap_ept_pml4_cap_get_capPML4IsMapped(vmxSpace)) {
+         ept_root = kpptr_to_paddr(null_ept_space);
+@@ -1457,16 +1466,18 @@ static void setEPTRoot(cap_t vmxSpace, vcpu_t *vcpu)
+             ept_root = kpptr_to_paddr(null_ept_space);
+         } else {
+             ept_root = pptr_to_paddr(pml4);
++            ad = vtx_ept_ad_supported() && !find_ret.no_ad;
+         }
+     }
+-    if (ept_root != vcpu->last_ept_root) {
+-        vcpu->last_ept_root = ept_root;
+-        vmx_eptp_t eptp = vmx_eptp_new(
+-                              ept_root,       /* paddr of ept */
+-                              0,              /* do not use accessed and dirty flags */
+-                              3,              /* depth (4) minus 1 of desired table walking */
+-                              6               /* write back memory type */
+-                          );
++    vmx_eptp_t eptp = vmx_eptp_new(
++                          ept_root,       /* paddr of ept */
++                          ad,             /* accessed and dirty flags */
++                          3,              /* depth (4) minus 1 of desired table walking */
++                          6               /* write back memory type */
++                      );
++    /* last_ept_root holds the whole EPT pointer: a change of the flag is a change too */
++    if (eptp.words[0] != vcpu->last_ept_root) {
++        vcpu->last_ept_root = eptp.words[0];
+         vmwrite(VMX_CONTROL_EPT_POINTER, eptp.words[0]);
+         assert(vcpu->vpid != VPID_INVALID);
+         if (vmx_feature_vpid) {
+-- 
+2.43.0
+

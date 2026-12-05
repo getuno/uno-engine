@@ -1,0 +1,99 @@
+From 6f5664d66e06944989b7e206c172dc543f5a39ee Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 12:00:00 +0000
+Subject: [PATCH] x86/VT-x: re-inject an event whose delivery a VM exit
+ interrupted
+
+Every VM exit clears the valid bit of the VM-entry interruption-
+information field. If the exit came while the processor was delivering
+an event through the guest's IDT (an interrupt injected by the VMM, or
+the guest's own exception), e.g. an EPT violation on the guest's stack,
+IDT or GDT during the delivery, or a host interrupt, the event was not
+delivered and is described only by the IDT-vectoring information field.
+seL4 never looked at that field, so the event was lost:
+
+ - after an external-interrupt exit the kernel resumes the guest itself
+   (or returns to the VMM with a notification) with the cleared field;
+ - after any other exit the VMEnter message carries the cleared field
+   (SEL4_VMENTER_CALL_INTERRUPT_INFO_MR) and the VMM passes it back in.
+
+A VMM that had already moved the interrupt into service in its local
+APIC model (libvmm does) never sees an EOI for it: that vector stays dead
+for the guest - a timer or a device that stops for good. With several
+VCPUs per guest there are more injections, kicks and IPIs, so more
+chances; with lazily mapped guest memory (snapshots, ballooning) an EPT
+violation on the guest's stack during an injection is an ordinary event.
+
+handleVmexit() now copies a pending vectored event back into the entry
+interruption-information field (bits 11:0 and 31; bit 12 of the IDT-
+vectoring field is undefined, 30:12 of the entry field reserved) and its
+error code into the entry exception error code, for every exit reason,
+before the kernel decides who resumes the guest. The internal resume,
+the reply to VMEnter and the fault message then all carry it, as EVENTINJ
+does on SVM (kernel-patches/svm/0005). Software interrupts and software
+exceptions (types 4, 5, 6: INTn, INT1, INT3, INTO) are not re-injected:
+RIP still points at the instruction, which raises them again.
+
+Checked by the G1 self-check K1 (uno-vmm g1/bench.c, nested KVM): an
+external interrupt, a #GP with an error code and an NMI injected while
+the guest's stack page is not in the EPT. Each causes an EPT violation
+with a valid IDT-vectoring field; the VMM maps the page and re-enters
+with the interruption information of the fault message, and the guest's
+handler must run (with the error code). Without this patch the message
+carries 0 and the handler never runs.
+---
+ src/arch/x86/object/vcpu.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index f10f53c..2598485 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1430,6 +1430,36 @@ static inline void finishVmexitSaving(void)
+     vcpu->cr0 = vcpu->cached_cr0;
+ }
+ 
++/* After a VM exit, the VM-entry interruption-information field must describe exactly the event
++ * still owed to the guest. Every VM exit clears its valid bit (SDM vol. 3, "Recording VM-Exit
++ * Information and Updating VM-Entry Control Fields"), so an event that was delivered is not
++ * injected twice. But if the exit came while the processor was delivering an event through the
++ * guest's IDT - one injected by the VMM, or the guest's own interrupt or exception - e.g. an EPT
++ * violation on the guest's stack, IDT or GDT, or a host interrupt during the delivery, the event
++ * was not delivered and only the IDT-vectoring information field describes it. It was lost:
++ * after an external-interrupt exit the kernel resumes the guest itself, and after any other exit
++ * the VMM got the cleared entry field in the VMEnter message and passed it back in. libvmm's
++ * local APIC had already put the interrupt in service, so that vector was dead for the guest.
++ * Now the event goes back into the entry field (with its error code), where the internal resume,
++ * the VMEnter reply (SEL4_VMENTER_CALL_INTERRUPT_INFO_MR) and the fault message all find it, as
++ * EVENTINJ does on SVM (kernel-patches/svm/0005). Software interrupts and software exceptions
++ * (INTn, INT1, INT3, INTO) are not re-injected: RIP still points at the instruction, which raises
++ * them again (re-injecting would need the instruction length). Bit 12 of the IDT-vectoring field
++ * is undefined and bits 30:12 of the entry field are reserved: only bits 11:0 and 31 move. */
++static void vmx_requeue_event(void)
++{
++    uint32_t info = vmread(VMX_DATA_IDT_VECTOR_INFO);
++    uint32_t type = (info >> 8) & 7;
++
++    if (!(info & BIT(31)) || type == 4 || type == 5 || type == 6) {
++        return;
++    }
++    if (info & BIT(11)) {
++        vmwrite(VMX_CONTROL_ENTRY_EXCEPTION_ERROR_CODE, vmread(VMX_DATA_IDT_VECTOR_ERROR));
++    }
++    vmwrite(VMX_CONTROL_ENTRY_INTERRUPTION_INFO, info & (BIT(31) | MASK(12)));
++}
++
+ exception_t handleVmexit(void)
+ {
+     uint32_t interrupt;
+@@ -1445,6 +1475,7 @@ exception_t handleVmexit(void)
+ #endif
+     /* the basic exit reason is the bottom 16 bits of the exit reason field */
+     reason = vmread(VMX_DATA_EXIT_REASON) & MASK(16);
++    vmx_requeue_event();
+     if (reason == EXTERNAL_INTERRUPT) {
+         NODE_LOCK_IRQ;
+         if (vmx_feature_ack_on_exit) {
+-- 
+2.43.0
+

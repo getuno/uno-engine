@@ -1,0 +1,45 @@
+From 6fa6b328a684a56ae6633e540a0d0d169aa7cc42 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 10 Nov 2026 12:00:00 +0000
+Subject: [PATCH] virtio-blk: do not trust the ids of the server's responses
+ (uno-vmm R2)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+virtio_blk_handle_resp() indexed its request bookkeeping (SDDF_MAX_QUEUE_CAPACITY
+entries) with the id of an sDDF response as it came, and only asserted that the
+request was in flight. With R2 of gap 2.3 the server is the backend in the
+service VM, which the VMM of a cell does not trust (docs/RING_CONTRACT_1110.md
+§2): an id out of range would read and write past reqsbk[], an id already
+answered would complete a virtio request twice. Such a response is now logged
+and the rest of the response queue left for the next notification.
+---
+ src/virtio/block.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/virtio/block.c b/src/virtio/block.c
+index 3bc0eed..81722e5 100644
+--- a/src/virtio/block.c
++++ b/src/virtio/block.c
+@@ -623,8 +623,16 @@ bool virtio_blk_handle_resp(struct virtio_blk_device *state)
+         assert(!err);
+ 
+         /* Retrieve request bookkeep information */
++        /* uno-vmm: the server may be another VM (the service VM's backend) and is not trusted. An id
++         * it did not get from us, or one already answered, would index past the bookkeeping or complete
++         * a request twice: stop at it (the rest of the queue waits for the next notification). */
++        if (sddf_ret_id >= SDDF_MAX_QUEUE_CAPACITY
++            || state->reqsbk[sddf_ret_id].state == VIRTIO_BLK_REQ_STATE_INVALID) {
++            LOG_BLOCK_ERR("response with id %u that is not in flight: ignored, and the rest of the queue for now\n",
++                          sddf_ret_id);
++            break;
++        }
+         reqbk_t *reqbk = &state->reqsbk[sddf_ret_id];
+-        assert(reqbk->state != VIRTIO_BLK_REQ_STATE_INVALID);
+ 
+         bool resp_success = false;
+         if (sddf_ret_status == BLK_RESP_OK) {
+-- 
+2.43.0
+

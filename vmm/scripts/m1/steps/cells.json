@@ -1,0 +1,16 @@
+[
+ {"name": "kernel has SVM", "expect": "svm: rev"},
+ {"name": "manager starts", "expect": "MGR\\|INFO: uno VM manager starting", "timeout": 60},
+ {"name": "inventory", "expect": "MGR\\|RESULT inventory: untyped=\\d+ chunks=\\d+ pool_chunks=\\d+", "timeout": 60},
+ {"name": "inventory checked", "expect": "MGR\\|TEST inventory: PASS"},
+ {"name": "cell starts and is destroyed", "expect": "MGR\\|TEST cell starts, calls the manager, is destroyed: PASS", "timeout": 60},
+ {"name": "reused memory is zero", "expect": "MGR\\|TEST reused memory is zero[^\\n]*: PASS", "timeout": 120},
+ {"name": "budget", "expect": "MGR\\|TEST endless loop stays within its budget: PASS", "timeout": 60},
+ {"name": "kill isolation", "expect": "MGR\\|TEST killed cell with an endless loop does not affect its neighbour: PASS", "timeout": 60},
+ {"name": "fault isolation", "expect": "MGR\\|TEST a write outside the cell's memory stops only that cell: PASS", "timeout": 120},
+ {"name": "fork, copy on write", "expect": "MGR\\|TEST a fork shares RAM read-only and copies on write: PASS", "timeout": 180},
+ {"name": "churn, one cell", "expect": "MGR\\|RESULT churn x1: (\\d+) of \\1 cycles[^\\n]*kernel check: 0 of \\d+ pool chunks not empty, stray capabilities: Some\\(0\\)", "timeout": 600},
+ {"name": "churn, many cells", "expect": "MGR\\|RESULT churn x(\\d+): (\\d+) of \\2 cycles[^\\n]*kernel check: 0 of \\d+ pool chunks not empty, stray capabilities: Some\\(0\\)", "timeout": 3000},
+ {"name": "churn", "expect": "MGR\\|TEST create/destroy cycles leave no trace: PASS"},
+ {"name": "all cell tests", "expect": "MGR\\|RESULT cells: PASS"}
+]

@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..f3c4225 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -205,7 +205,7 @@ fn blk_verdict(raw: &[u8; BLK_REQ_SIZE], disk_blocks: u64, read_only: bool) -> R
+     if block > disk_blocks || u64::from(count) > disk_blocks - block {
+         return Err(BlkRefuse::Blocks);
+     }
+-    if write && read_only {
++    if false && write && read_only {
+         return Err(BlkRefuse::ReadOnly);
+     }
+     let data = DATA_OFF + offset;

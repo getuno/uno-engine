@@ -1,0 +1,120 @@
+Uno Foundation, patch 0007 (foundation/nvme): blk_virt gives a client its partition by GPT name.
+
+An index is a guess on a real machine; a name is not. foundation/nvme/meta.py writes the names into the
+section .fnd_virt_config (fnd_virt_config.h); the virt looks each name up in the GPT entries (UTF-16LE),
+takes that partition (saying so when the index in the config differs) and refuses to serve the client when
+there is no such partition or more than one. Clients without a name keep the upstream index.
+
+diff -ruN sddf-stage7/blk/components/fnd_virt_config.h sddf-patch7/blk/components/fnd_virt_config.h
+--- a/blk/components/fnd_virt_config.h	1970-01-01 00:00:00.000000000 +0000
++++ b/blk/components/fnd_virt_config.h	2026-10-23 21:41:54.241863754 +0000
+@@ -0,0 +1,47 @@
++/*
++ * Uno Foundation (foundation/nvme): a client's partition by GPT name.
++ *
++ * Upstream blk_virt gives each client the GPT partition with the index in its sdfgen config. On a real
++ * machine an index is a guess (it moves when somebody adds a partition); a name does not. foundation/nvme/meta.py
++ * packs this struct into the section .fnd_virt_config (struct.pack, little-endian, no padding): per client an
++ * ASCII name (empty: the upstream index). The virt looks the name up in the GPT entries (UTF-16LE), uses that
++ * partition and says so; no partition of that name, or two of them: the virt does not serve the client.
++ */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++#define FND_VIRT_CONFIG_MAGIC "FNDVIRTCFG01" /* 12 bytes, no terminator */
++#define FND_VIRT_MAX_NAMES 8
++#define FND_VIRT_NAME_LEN 36 /* GPT names are up to 36 UTF-16 code units */
++#define FND_VIRT_CONFIG_SIZE (12 + FND_VIRT_MAX_NAMES * FND_VIRT_NAME_LEN)
++
++typedef struct __attribute__((packed)) fnd_virt_config {
++    char magic[12];
++    char name[FND_VIRT_MAX_NAMES][FND_VIRT_NAME_LEN]; /* ASCII, NUL-padded; all NUL = use the index */
++} fnd_virt_config_t;
++
++_Static_assert(sizeof(fnd_virt_config_t) == FND_VIRT_CONFIG_SIZE, "fnd_virt_config_t layout (meta.py packs it)");
++
++static inline bool fnd_virt_config_check_magic(const fnd_virt_config_t *c)
++{
++    const char *m = FND_VIRT_CONFIG_MAGIC;
++    for (int i = 0; i < 12; i++) {
++        if (c->magic[i] != m[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* Does the GPT entry's UTF-16LE name equal this ASCII name? */
++static inline bool fnd_gpt_name_is(const char *utf16le, const char *ascii)
++{
++    int k = 0;
++    for (; k < FND_VIRT_NAME_LEN && ascii[k] != '\0'; k++) {
++        if (utf16le[2 * k] != ascii[k] || utf16le[2 * k + 1] != '\0') {
++            return false;
++        }
++    }
++    return k == FND_VIRT_NAME_LEN || (utf16le[2 * k] == '\0' && utf16le[2 * k + 1] == '\0');
++}
+diff -ruN sddf-stage7/blk/components/partitioning.c sddf-patch7/blk/components/partitioning.c
+--- a/blk/components/partitioning.c	2026-10-23 21:41:54.233863704 +0000
++++ b/blk/components/partitioning.c	2026-10-23 21:44:25.478810281 +0000
+@@ -6,6 +6,7 @@
+ #include "virt.h"
+ #include "msdos_mbr.h"
+ #include "gpt.h"
++#include "fnd_virt_config.h"
+ 
+ #include <os/sddf.h>
+ #include <sddf/util/cache.h>
+@@ -79,11 +80,50 @@
+     }
+ }
+ 
++/* Uno Foundation: the clients' partitions by GPT name (fnd_virt_config.h); written by foundation/nvme/meta.py */
++__attribute__((__section__(".fnd_virt_config"))) fnd_virt_config_t fnd_virt_cfg;
++
++/* The index of the one GPT partition named `name`, or -1 (none, or more than one: both are refused). */
++static int fnd_gpt_find_by_name(const char *name, int client)
++{
++    int found = -1;
++    for (int p = 0; p < GPT_MAX_PARTITIONS; p++) {
++        if (gpt_meta.table[p].lba_start == 0 || !fnd_gpt_name_is(gpt_meta.table[p].name, name)) {
++            continue;
++        }
++        if (found >= 0) {
++            LOG_BLK_VIRT_ERR("FND: two GPT partitions named '%s' (%d and %d) for client %d: not serving it\n", name, found,
++                             p, client);
++            return -1;
++        }
++        found = p;
++    }
++    if (found < 0) {
++        LOG_BLK_VIRT_ERR("FND: no GPT partition named '%s' for client %d: not serving it\n", name, client);
++    }
++    return found;
++}
++
+ static bool gpt_partitions_init()
+ {
++    bool have_names = fnd_virt_config_check_magic(&fnd_virt_cfg);
+     for (int i = 0; i < config.num_clients; i++) {
+         blk_virt_config_client_t *client = &config.clients[i];
+         size_t client_partition = client->partition;
++        if (have_names && i < FND_VIRT_MAX_NAMES && fnd_virt_cfg.name[i][0] != '\0') {
++            int by_name = fnd_gpt_find_by_name(fnd_virt_cfg.name[i], i);
++            if (by_name < 0) {
++                gpt_partitions_dump();
++                return false;
++            }
++            if ((size_t)by_name != client_partition) {
++                sddf_dprintf("BLK_VIRT|FND: client %d: partition '%s' is index %d (the config said %zu): taking the name\n",
++                             i, fnd_virt_cfg.name[i], by_name, client_partition);
++            } else {
++                sddf_dprintf("BLK_VIRT|FND: client %d: partition '%s' is index %d\n", i, fnd_virt_cfg.name[i], by_name);
++            }
++            client_partition = (size_t)by_name;
++        }
+         if (gpt_meta.table[client_partition].lba_start == 0) {
+             /* Partition does not exist */
+             LOG_BLK_VIRT_ERR(

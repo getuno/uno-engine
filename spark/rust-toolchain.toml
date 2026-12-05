@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[toolchain]
+# Pinned for the Spark S0 stand (wasmtime 49 needs rustc >= 1.96). Installed side by side
+# with the user's default `stable`; does not change it.
+channel = "1.99.0"
+profile = "minimal"
+targets = ["aarch64-unknown-none", "wasm32-unknown-unknown", "x86_64-unknown-none"]

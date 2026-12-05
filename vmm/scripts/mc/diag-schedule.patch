@@ -1,0 +1,21 @@
+--- a/src/kernel/thread.c
++++ b/src/kernel/thread.c
+@@ -389,2 +389,18 @@
+             was_runnable = true;
++#if defined(ENABLE_SMP_SUPPORT) && defined(CONFIG_PRINTING)
++            /* uno-vmm diagnostic (scripts/mc/diag-schedule.patch, debug kernels only): the current
++             * thread was moved to another core during this kernel entry (a scheduling context of
++             * that core was donated to it); it is about to be queued there */
++            if (NODE_STATE(ksCurThread)->tcbAffinity != getCurrentCPUIndex()) {
++                static word_t uno_diag_n;
++                word_t to = NODE_STATE(ksCurThread)->tcbAffinity;
++                tcb_t *there = NODE_STATE_ON_CORE(ksCurThread, to);
++                if (uno_diag_n++ < 40) {
++                    printf("UNO-DIAG core %lu: running thread %s now belongs to core %lu, queued there; "
++                           "core %lu runs %s\n", (unsigned long)getCurrentCPUIndex(),
++                           TCB_PTR_DEBUG_PTR(NODE_STATE(ksCurThread))->tcbName, (unsigned long)to,
++                           (unsigned long)to, TCB_PTR_DEBUG_PTR(there)->tcbName);
++                }
++            }
++#endif
+             SCHED_ENQUEUE_CURRENT_TCB;

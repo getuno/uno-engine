@@ -1,0 +1,875 @@
+From 148a7228e09465b63f5399bf4c0e27e918559331 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 09:11:28 +0000
+Subject: [PATCH 2/4] virtio-vsock with the VMM as the host endpoint (uno-vmm
+ D1)
+
+A virtio-vsock device (virtio 1.2 5.10, stream sockets, PCI) whose host side, CID 2, is the VMM
+itself: there is no other host or guest behind it, packets for any other CID are refused with an
+RST. The VMM opens connections to guest ports (virtio_vsock_connect), can accept the guest's (ops),
+sends through a per-connection buffer within the guest's credit (buf_alloc - (sent - fwd_cnt)) and
+gets received bytes through a callback that consumes them at once, so its fwd_cnt advances right
+away; CREDIT_UPDATE on request or after half of its 256 KiB buffer. Close: the guest's
+SHUTDOWN(RCV|SEND) is answered with an RST; the VMM's own reset is one RST. Device reset or
+virtio_vsock_transport_reset() drop every connection (the latter also sends the TRANSPORT_RESET
+event, for a restored snapshot). Up to 16 connections, 16 KiB send buffer each.
+---
+ include/libvmm/virtio/vsock.h | 168 +++++++++
+ src/virtio/vsock.c            | 657 ++++++++++++++++++++++++++++++++++
+ vmm.mk                        |   1 +
+ 3 files changed, 826 insertions(+)
+ create mode 100644 include/libvmm/virtio/vsock.h
+ create mode 100644 src/virtio/vsock.c
+
+diff --git a/include/libvmm/virtio/vsock.h b/include/libvmm/virtio/vsock.h
+new file mode 100644
+index 0000000..0b3cd79
+--- /dev/null
++++ b/include/libvmm/virtio/vsock.h
+@@ -0,0 +1,168 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * uno-vmm D1: virtio-vsock device whose host side is the VMM itself (virtio 1.2 §5.10, stream
++ * sockets only). The guest talks to CID 2 (VMADDR_CID_HOST); there is no other host and no other
++ * guest behind this device: packets for any other CID are refused. The VMM is a stream endpoint:
++ * it opens connections to ports in the guest (virtio_vsock_connect), may accept connections the
++ * guest opens to it (ops.accept), sends with virtio_vsock_send and gets the received bytes through
++ * ops.data, which must consume them at once (the device credits them back to the guest right away).
++ *
++ * Flow control is the virtio one: the VMM never sends more than the guest's buffer has room for
++ * (buf_alloc - (sent - fwd_cnt)), and advertises VIRTIO_VSOCK_HOST_BUF_ALLOC itself. Bytes the
++ * guest has no room or no RX buffer for wait in the connection's send buffer (VIRTIO_VSOCK_TX_BUF).
++ *
++ * Everything runs in the VMM's single thread: from the guest's queue notifications (VM exits) and
++ * from virtio_vsock_poll(), which the VMM calls after its own events to push out what is waiting.
++ */
++#pragma once
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <libvmm/virtio/virtio.h>
++
++#define VIRTIO_DEVICE_ID_VSOCK 19
++
++#define VIRTIO_VSOCK_RX_QUEUE 0
++#define VIRTIO_VSOCK_TX_QUEUE 1
++#define VIRTIO_VSOCK_EVENT_QUEUE 2
++#define VIRTIO_VSOCK_NUM_VIRTQ 3
++
++#define VIRTIO_VSOCK_F_STREAM 0
++#define VIRTIO_VSOCK_F_SEQPACKET 1
++
++#define VIRTIO_VSOCK_HOST_CID 2
++
++#define VIRTIO_VSOCK_TYPE_STREAM 1
++
++enum virtio_vsock_op {
++    VIRTIO_VSOCK_OP_INVALID = 0,
++    VIRTIO_VSOCK_OP_REQUEST = 1,
++    VIRTIO_VSOCK_OP_RESPONSE = 2,
++    VIRTIO_VSOCK_OP_RST = 3,
++    VIRTIO_VSOCK_OP_SHUTDOWN = 4,
++    VIRTIO_VSOCK_OP_RW = 5,
++    VIRTIO_VSOCK_OP_CREDIT_UPDATE = 6,
++    VIRTIO_VSOCK_OP_CREDIT_REQUEST = 7,
++};
++
++#define VIRTIO_VSOCK_SHUTDOWN_RCV 1
++#define VIRTIO_VSOCK_SHUTDOWN_SEND 2
++
++#define VIRTIO_VSOCK_EVENT_TRANSPORT_RESET 0
++
++struct virtio_vsock_config {
++    uint64_t guest_cid;
++} __attribute__((packed));
++
++struct virtio_vsock_hdr {
++    uint64_t src_cid;
++    uint64_t dst_cid;
++    uint32_t src_port;
++    uint32_t dst_port;
++    uint32_t len;
++    uint16_t type;
++    uint16_t op;
++    uint32_t flags;
++    uint32_t buf_alloc;
++    uint32_t fwd_cnt;
++} __attribute__((packed));
++
++_Static_assert(sizeof(struct virtio_vsock_hdr) == 44, "virtio_vsock_hdr is 44 bytes");
++
++/* Connections of the VMM at a time; send buffer of each; receive buffer the VMM advertises */
++#define VIRTIO_VSOCK_MAX_CONNS 16
++#define VIRTIO_VSOCK_TX_BUF 0x4000
++#define VIRTIO_VSOCK_HOST_BUF_ALLOC 0x40000
++/* Payload of one packet the VMM sends (the guest's RX buffers are 4 KiB with the header) */
++#define VIRTIO_VSOCK_MAX_PKT_PAYLOAD 0x10000
++
++enum virtio_vsock_conn_state {
++    VSOCK_CONN_FREE = 0,
++    VSOCK_CONN_CONNECTING, /* REQUEST to send or sent, waiting for RESPONSE */
++    VSOCK_CONN_ESTABLISHED,
++    VSOCK_CONN_CLOSING,    /* RST to send: freed once it is out */
++};
++
++/* Control packets waiting for an RX buffer */
++#define VSOCK_PEND_REQUEST 0x1
++#define VSOCK_PEND_RESPONSE 0x2
++#define VSOCK_PEND_CREDIT 0x4
++#define VSOCK_PEND_SHUTDOWN 0x8
++#define VSOCK_PEND_RST 0x10
++
++struct virtio_vsock_conn {
++    uint32_t state;
++    uint32_t pending;           /* VSOCK_PEND_* */
++    uint32_t host_port, guest_port;
++    uint32_t shutdown_flags;    /* what the VMM said it will not do any more (SHUTDOWN to send) */
++    uint32_t peer_shutdown;     /* what the guest said */
++    /* flow control: ours */
++    uint32_t fwd_cnt;           /* bytes received and consumed */
++    uint32_t fwd_cnt_sent;      /* fwd_cnt the guest last heard */
++    /* flow control: the guest's */
++    uint32_t peer_buf_alloc, peer_fwd_cnt;
++    uint32_t tx_cnt;            /* bytes sent */
++    /* send buffer (ring) */
++    uint32_t tx_head, tx_len;
++    uint64_t opened_at;         /* for the VMM: its own timestamp */
++    uint8_t tx_buf[VIRTIO_VSOCK_TX_BUF];
++};
++
++struct virtio_vsock_device;
++
++struct virtio_vsock_ops {
++    /* A connection the VMM opened is up (ok) or was refused/reset before (!ok, it is freed). */
++    void (*connected)(struct virtio_vsock_device *vs, int conn, bool ok);
++    /* The guest connects to host_port: accept? NULL: refuse everything. */
++    bool (*accept)(struct virtio_vsock_device *vs, int conn, uint32_t host_port, uint32_t guest_port);
++    /* Bytes from the guest; they are consumed when this returns. */
++    void (*data)(struct virtio_vsock_device *vs, int conn, const uint8_t *buf, uint32_t len);
++    /* The guest will send nothing more (SHUTDOWN SEND, after all its data) */
++    void (*peer_done)(struct virtio_vsock_device *vs, int conn);
++    /* The connection is gone (reset by the guest, closed, device reset); `conn` is free after this. */
++    void (*closed)(struct virtio_vsock_device *vs, int conn, bool reset);
++};
++
++struct virtio_vsock_stats {
++    uint64_t opened, accepted, refused, closed, resets_rx, resets_tx;
++    uint64_t pkts_rx, pkts_tx, bytes_rx, bytes_tx, credit_updates_tx, dropped_rx, no_rx_buf;
++    uint64_t transport_resets;
++};
++
++struct virtio_vsock_device {
++    struct virtio_device virtio_device;
++    struct virtio_vsock_config config;
++    struct virtio_queue_handler vqs[VIRTIO_VSOCK_NUM_VIRTQ];
++    const struct virtio_vsock_ops *ops;
++    void *ctx;
++    uint32_t next_port;
++    bool event_pending; /* TRANSPORT_RESET waiting for an event buffer */
++    struct virtio_vsock_conn conns[VIRTIO_VSOCK_MAX_CONNS];
++    struct virtio_vsock_stats stats;
++};
++
++bool virtio_pci_vsock_init(struct virtio_vsock_device *vs, uint16_t pci_bus, uint16_t pci_dev,
++                           irq_routing_info_t irq_routing_info, uint64_t guest_cid,
++                           const struct virtio_vsock_ops *ops, void *ctx);
++
++/* Opens a stream connection from the VMM to guest_port; returns the connection, -1 if none is
++ * free or the driver is not ready. ops.connected tells how it went. */
++int virtio_vsock_connect(struct virtio_vsock_device *vs, uint32_t guest_port);
++/* Queues up to len bytes; returns how many fit into the send buffer. */
++uint32_t virtio_vsock_send(struct virtio_vsock_device *vs, int conn, const void *buf, uint32_t len);
++uint32_t virtio_vsock_send_room(struct virtio_vsock_device *vs, int conn);
++/* The VMM sends nothing more (SHUTDOWN SEND after the queued bytes). */
++void virtio_vsock_shutdown_send(struct virtio_vsock_device *vs, int conn);
++/* Ends the connection at once (RST to the guest); ops.closed is not called. */
++void virtio_vsock_reset_conn(struct virtio_vsock_device *vs, int conn);
++/* Every connection reset (ops.closed for each), and the guest gets a TRANSPORT_RESET event: what a
++ * VMM does after a snapshot was restored (the host side of the connections is gone). */
++void virtio_vsock_transport_reset(struct virtio_vsock_device *vs);
++/* Push out what is waiting (control packets, data within the guest's credit). */
++void virtio_vsock_poll(struct virtio_vsock_device *vs);
++uint32_t virtio_vsock_open_conns(struct virtio_vsock_device *vs);
+diff --git a/src/virtio/vsock.c b/src/virtio/vsock.c
+new file mode 100644
+index 0000000..1d3b158
+--- /dev/null
++++ b/src/virtio/vsock.c
+@@ -0,0 +1,657 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/* uno-vmm D1: virtio-vsock with the VMM as the host endpoint (see include/libvmm/virtio/vsock.h). */
++#include <stddef.h>
++#include <string.h>
++#include <libvmm/guest.h>
++#include <libvmm/virq.h>
++#include <libvmm/util/util.h>
++#include <libvmm/virtio/config.h>
++#include <libvmm/virtio/virtio.h>
++#include <libvmm/virtio/vsock.h>
++
++#if defined(DEBUG_VSOCK)
++#define LOG_VSOCK(...) do{ printf("VIRTIO(VSOCK): "); printf(__VA_ARGS__); }while(0)
++#else
++#define LOG_VSOCK(...) do{}while(0)
++#endif
++#define LOG_VSOCK_ERR(...) do{ printf("VIRTIO(VSOCK)|ERROR: "); printf(__VA_ARGS__); }while(0)
++
++#define HDR_SIZE sizeof(struct virtio_vsock_hdr)
++#define HOST_PORT_FIRST 0x40000000u
++
++static inline struct virtio_vsock_device *vsock_of(struct virtio_device *dev)
++{
++    return (struct virtio_vsock_device *)dev->device_data;
++}
++
++static bool driver_ok(struct virtio_vsock_device *vs)
++{
++    return (vs->virtio_device.regs.status & VIRTIO_CONFIG_S_DRIVER_OK) && vs->vqs[VIRTIO_VSOCK_RX_QUEUE].ready
++        && vs->vqs[VIRTIO_VSOCK_TX_QUEUE].ready;
++}
++
++static void raise_irq(struct virtio_vsock_device *vs)
++{
++    struct virtio_device *dev = &vs->virtio_device;
++    virtio_set_interrupt_status(dev, true, (dev->regs.interrupt_status & 2) != 0);
++    virtio_inject_interrupt(dev);
++}
++
++/* ---- connections ---- */
++
++static void conn_free(struct virtio_vsock_device *vs, int c)
++{
++    memset(&vs->conns[c], 0, offsetof(struct virtio_vsock_conn, tx_buf));
++}
++
++static int conn_find(struct virtio_vsock_device *vs, uint32_t host_port, uint32_t guest_port)
++{
++    for (int c = 0; c < VIRTIO_VSOCK_MAX_CONNS; c++) {
++        struct virtio_vsock_conn *k = &vs->conns[c];
++        if (k->state != VSOCK_CONN_FREE && k->host_port == host_port && k->guest_port == guest_port) {
++            return c;
++        }
++    }
++    return -1;
++}
++
++static int conn_alloc(struct virtio_vsock_device *vs)
++{
++    for (int c = 0; c < VIRTIO_VSOCK_MAX_CONNS; c++) {
++        if (vs->conns[c].state == VSOCK_CONN_FREE) {
++            conn_free(vs, c);
++            return c;
++        }
++    }
++    return -1;
++}
++
++static bool host_port_used(struct virtio_vsock_device *vs, uint32_t port)
++{
++    for (int c = 0; c < VIRTIO_VSOCK_MAX_CONNS; c++) {
++        if (vs->conns[c].state != VSOCK_CONN_FREE && vs->conns[c].host_port == port) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* What the guest can still take on this connection */
++static uint32_t peer_credit(struct virtio_vsock_conn *k)
++{
++    uint32_t in_flight = k->tx_cnt - k->peer_fwd_cnt;
++    return in_flight >= k->peer_buf_alloc ? 0 : k->peer_buf_alloc - in_flight;
++}
++
++/* ---- packets to the guest (RX queue) ---- */
++
++/* One packet into one RX buffer; false: no buffer (or a broken one, dropped). */
++static bool rx_put(struct virtio_vsock_device *vs, struct virtio_vsock_hdr *h, const uint8_t *payload,
++                   uint32_t *payload_len)
++{
++    struct virtio_queue_handler *vq = &vs->vqs[VIRTIO_VSOCK_RX_QUEUE];
++    uint16_t head;
++    if (!virtio_virtq_peek_avail(vq, &head)) {
++        vs->stats.no_rx_buf++;
++        return false;
++    }
++    uint64_t cap = virtio_desc_chain_payload_len(vq, head);
++    if (cap < HDR_SIZE) {
++        LOG_VSOCK_ERR("RX buffer of %lu bytes is smaller than a header\n", cap);
++        virtio_virtq_pop_avail(vq, &head);
++        virtio_virtq_add_used(vq, head, 0);
++        return false;
++    }
++    uint32_t n = 0;
++    if (payload_len) {
++        n = MIN(*payload_len, (uint32_t)MIN(cap - HDR_SIZE, VIRTIO_VSOCK_MAX_PKT_PAYLOAD));
++        *payload_len = n;
++    }
++    h->len = n;
++    virtio_virtq_pop_avail(vq, &head);
++    if (!virtio_write_data_to_desc_chain(vq, head, HDR_SIZE, 0, (char *)h)
++        || (n && !virtio_write_data_to_desc_chain(vq, head, n, HDR_SIZE, (char *)payload))) {
++        LOG_VSOCK_ERR("cannot write into the guest's RX buffer %u\n", head);
++        virtio_virtq_add_used(vq, head, 0);
++        return false;
++    }
++    virtio_virtq_add_used(vq, head, HDR_SIZE + n);
++    vs->stats.pkts_tx++;
++    vs->stats.bytes_tx += n;
++    return true;
++}
++
++static void hdr_for(struct virtio_vsock_device *vs, struct virtio_vsock_conn *k, uint16_t op,
++                    struct virtio_vsock_hdr *h)
++{
++    memset(h, 0, sizeof(*h));
++    h->src_cid = VIRTIO_VSOCK_HOST_CID;
++    h->dst_cid = vs->config.guest_cid;
++    h->src_port = k->host_port;
++    h->dst_port = k->guest_port;
++    h->type = VIRTIO_VSOCK_TYPE_STREAM;
++    h->op = op;
++    h->buf_alloc = VIRTIO_VSOCK_HOST_BUF_ALLOC;
++    h->fwd_cnt = k->fwd_cnt;
++}
++
++/* An RST for a packet that has no connection (refused REQUEST, unknown connection) */
++static bool rx_rst_for(struct virtio_vsock_device *vs, const struct virtio_vsock_hdr *in)
++{
++    struct virtio_vsock_hdr h = { .src_cid = VIRTIO_VSOCK_HOST_CID, .dst_cid = vs->config.guest_cid,
++                                  .src_port = in->dst_port, .dst_port = in->src_port,
++                                  .type = VIRTIO_VSOCK_TYPE_STREAM, .op = VIRTIO_VSOCK_OP_RST };
++    vs->stats.resets_tx++;
++    return rx_put(vs, &h, NULL, NULL);
++}
++
++/* Everything waiting on connection c; false: out of RX buffers. */
++static bool conn_flush(struct virtio_vsock_device *vs, int c)
++{
++    struct virtio_vsock_conn *k = &vs->conns[c];
++    struct virtio_vsock_hdr h;
++    if (k->pending & VSOCK_PEND_RST) {
++        hdr_for(vs, k, VIRTIO_VSOCK_OP_RST, &h);
++        if (!rx_put(vs, &h, NULL, NULL)) {
++            return false;
++        }
++        vs->stats.resets_tx++;
++        conn_free(vs, c);
++        return true;
++    }
++    if (k->pending & VSOCK_PEND_REQUEST) {
++        hdr_for(vs, k, VIRTIO_VSOCK_OP_REQUEST, &h);
++        if (!rx_put(vs, &h, NULL, NULL)) {
++            return false;
++        }
++        k->pending &= ~VSOCK_PEND_REQUEST;
++        k->fwd_cnt_sent = k->fwd_cnt;
++    }
++    if (k->pending & VSOCK_PEND_RESPONSE) {
++        hdr_for(vs, k, VIRTIO_VSOCK_OP_RESPONSE, &h);
++        if (!rx_put(vs, &h, NULL, NULL)) {
++            return false;
++        }
++        k->pending &= ~VSOCK_PEND_RESPONSE;
++        k->fwd_cnt_sent = k->fwd_cnt;
++    }
++    if (k->state != VSOCK_CONN_ESTABLISHED) {
++        return true;
++    }
++    while (k->tx_len) {
++        uint32_t credit = peer_credit(k);
++        if (!credit) {
++            break; /* the guest's CREDIT_UPDATE or RW (with fwd_cnt) will come */
++        }
++        /* contiguous part of the ring */
++        uint32_t n = MIN(MIN(k->tx_len, credit), VIRTIO_VSOCK_TX_BUF - k->tx_head);
++        hdr_for(vs, k, VIRTIO_VSOCK_OP_RW, &h);
++        if (!rx_put(vs, &h, &k->tx_buf[k->tx_head], &n)) {
++            return false;
++        }
++        k->tx_head = (k->tx_head + n) % VIRTIO_VSOCK_TX_BUF;
++        k->tx_len -= n;
++        k->tx_cnt += n;
++        k->fwd_cnt_sent = k->fwd_cnt;
++    }
++    if ((k->pending & VSOCK_PEND_SHUTDOWN) && !k->tx_len) {
++        hdr_for(vs, k, VIRTIO_VSOCK_OP_SHUTDOWN, &h);
++        h.flags = k->shutdown_flags;
++        if (!rx_put(vs, &h, NULL, NULL)) {
++            return false;
++        }
++        k->pending &= ~VSOCK_PEND_SHUTDOWN;
++        k->fwd_cnt_sent = k->fwd_cnt;
++    }
++    /* the guest gets our fwd_cnt with every packet; on its request, or when it has heard nothing
++     * for half of our buffer, a packet of its own */
++    if ((k->pending & VSOCK_PEND_CREDIT) || k->fwd_cnt - k->fwd_cnt_sent >= VIRTIO_VSOCK_HOST_BUF_ALLOC / 2) {
++        hdr_for(vs, k, VIRTIO_VSOCK_OP_CREDIT_UPDATE, &h);
++        if (!rx_put(vs, &h, NULL, NULL)) {
++            return false;
++        }
++        k->pending &= ~VSOCK_PEND_CREDIT;
++        k->fwd_cnt_sent = k->fwd_cnt;
++        vs->stats.credit_updates_tx++;
++    }
++    return true;
++}
++
++static void send_event_if_pending(struct virtio_vsock_device *vs)
++{
++    struct virtio_queue_handler *vq = &vs->vqs[VIRTIO_VSOCK_EVENT_QUEUE];
++    uint16_t head;
++    if (!vs->event_pending || !vq->ready || !virtio_virtq_pop_avail(vq, &head)) {
++        return;
++    }
++    uint32_t id = VIRTIO_VSOCK_EVENT_TRANSPORT_RESET;
++    if (virtio_write_data_to_desc_chain(vq, head, sizeof(id), 0, (char *)&id)) {
++        virtio_virtq_add_used(vq, head, sizeof(id));
++    } else {
++        virtio_virtq_add_used(vq, head, 0);
++    }
++    vs->event_pending = false;
++    vs->stats.transport_resets++;
++    raise_irq(vs);
++}
++
++void virtio_vsock_poll(struct virtio_vsock_device *vs)
++{
++    if (!driver_ok(vs)) {
++        return;
++    }
++    send_event_if_pending(vs);
++    struct virtq_used *used = virtio_get_used_ring(&vs->vqs[VIRTIO_VSOCK_RX_QUEUE].virtq);
++    uint16_t before = used ? used->idx : 0;
++    for (int c = 0; c < VIRTIO_VSOCK_MAX_CONNS; c++) {
++        if (vs->conns[c].state != VSOCK_CONN_FREE && !conn_flush(vs, c)) {
++            break;
++        }
++    }
++    if (used && used->idx != before) {
++        raise_irq(vs);
++    }
++}
++
++/* ---- packets from the guest (TX queue) ---- */
++
++static void conn_closed(struct virtio_vsock_device *vs, int c, bool reset)
++{
++    struct virtio_vsock_conn *k = &vs->conns[c];
++    uint32_t state = k->state;
++    conn_free(vs, c);
++    vs->stats.closed++;
++    if (state == VSOCK_CONN_CONNECTING) {
++        if (vs->ops->connected) {
++            vs->ops->connected(vs, c, false);
++        }
++    } else if (vs->ops->closed) {
++        vs->ops->closed(vs, c, reset);
++    }
++}
++
++static void handle_packet(struct virtio_vsock_device *vs, struct virtio_vsock_hdr *h, const uint8_t *payload)
++{
++    vs->stats.pkts_rx++;
++    if (h->src_cid != vs->config.guest_cid || h->dst_cid != VIRTIO_VSOCK_HOST_CID
++        || h->type != VIRTIO_VSOCK_TYPE_STREAM) {
++        /* another CID behind this device does not exist; seqpacket was not offered */
++        vs->stats.dropped_rx++;
++        if (h->op != VIRTIO_VSOCK_OP_RST) {
++            rx_rst_for(vs, h);
++        }
++        return;
++    }
++    int c = conn_find(vs, h->dst_port, h->src_port);
++    if (c < 0) {
++        if (h->op == VIRTIO_VSOCK_OP_REQUEST) {
++            c = conn_alloc(vs);
++            bool ok = c >= 0 && vs->ops->accept;
++            if (ok) {
++                struct virtio_vsock_conn *k = &vs->conns[c];
++                k->state = VSOCK_CONN_ESTABLISHED;
++                k->host_port = h->dst_port;
++                k->guest_port = h->src_port;
++                k->peer_buf_alloc = h->buf_alloc;
++                k->peer_fwd_cnt = h->fwd_cnt;
++                ok = vs->ops->accept(vs, c, h->dst_port, h->src_port);
++                if (ok) {
++                    k->pending |= VSOCK_PEND_RESPONSE;
++                    vs->stats.accepted++;
++                } else {
++                    conn_free(vs, c);
++                }
++            }
++            if (!ok) {
++                vs->stats.refused++;
++                rx_rst_for(vs, h);
++            }
++        } else if (h->op != VIRTIO_VSOCK_OP_RST) {
++            vs->stats.dropped_rx++;
++            rx_rst_for(vs, h);
++        }
++        return;
++    }
++    struct virtio_vsock_conn *k = &vs->conns[c];
++    k->peer_buf_alloc = h->buf_alloc;
++    k->peer_fwd_cnt = h->fwd_cnt;
++    switch (h->op) {
++    case VIRTIO_VSOCK_OP_RESPONSE:
++        if (k->state == VSOCK_CONN_CONNECTING) {
++            k->state = VSOCK_CONN_ESTABLISHED;
++            vs->stats.opened++;
++            if (vs->ops->connected) {
++                vs->ops->connected(vs, c, true);
++            }
++        } else {
++            k->pending |= VSOCK_PEND_RST;
++            k->state = VSOCK_CONN_CLOSING;
++        }
++        break;
++    case VIRTIO_VSOCK_OP_RW:
++        if (k->state != VSOCK_CONN_ESTABLISHED) {
++            break;
++        }
++        vs->stats.bytes_rx += h->len;
++        if (h->len && vs->ops->data) {
++            vs->ops->data(vs, c, payload, h->len);
++        }
++        k->fwd_cnt += h->len;
++        break;
++    case VIRTIO_VSOCK_OP_CREDIT_UPDATE:
++        break; /* buf_alloc and fwd_cnt taken above */
++    case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
++        k->pending |= VSOCK_PEND_CREDIT;
++        break;
++    case VIRTIO_VSOCK_OP_SHUTDOWN:
++        k->peer_shutdown |= h->flags & (VIRTIO_VSOCK_SHUTDOWN_RCV | VIRTIO_VSOCK_SHUTDOWN_SEND);
++        if ((h->flags & VIRTIO_VSOCK_SHUTDOWN_SEND) && k->state == VSOCK_CONN_ESTABLISHED && vs->ops->peer_done) {
++            vs->ops->peer_done(vs, c);
++            if (vs->conns[c].state == VSOCK_CONN_FREE) {
++                break; /* the VMM reset it from peer_done */
++            }
++        }
++        if (k->peer_shutdown == (VIRTIO_VSOCK_SHUTDOWN_RCV | VIRTIO_VSOCK_SHUTDOWN_SEND)) {
++            /* the guest is done in both directions: it waits for our RST to finish the close */
++            uint32_t state = k->state;
++            k->state = VSOCK_CONN_CLOSING;
++            k->pending = VSOCK_PEND_RST;
++            vs->stats.closed++;
++            if (state == VSOCK_CONN_ESTABLISHED && vs->ops->closed) {
++                vs->ops->closed(vs, c, false);
++            }
++        }
++        break;
++    case VIRTIO_VSOCK_OP_RST:
++        vs->stats.resets_rx++;
++        if (k->state == VSOCK_CONN_CLOSING) {
++            conn_free(vs, c);
++        } else {
++            conn_closed(vs, c, true);
++        }
++        break;
++    case VIRTIO_VSOCK_OP_REQUEST:
++    default:
++        /* a REQUEST on a live connection, or garbage: reset it */
++        k->pending |= VSOCK_PEND_RST;
++        k->state = VSOCK_CONN_CLOSING;
++        break;
++    }
++}
++
++static uint8_t pkt_buf[HDR_SIZE + VIRTIO_VSOCK_MAX_PKT_PAYLOAD];
++
++static bool handle_tx(struct virtio_vsock_device *vs)
++{
++    struct virtio_queue_handler *vq = &vs->vqs[VIRTIO_VSOCK_TX_QUEUE];
++    if (!vq->ready) {
++        return true;
++    }
++    bool any = false;
++    uint16_t head;
++    while (virtio_virtq_pop_avail(vq, &head)) {
++        any = true;
++        uint64_t len = virtio_desc_chain_payload_len(vq, head);
++        struct virtio_vsock_hdr h;
++        if (len < HDR_SIZE || !virtio_read_data_from_desc_chain(vq, head, HDR_SIZE, 0, (char *)&h)) {
++            LOG_VSOCK_ERR("TX packet of %lu bytes without a header\n", len);
++            vs->stats.dropped_rx++;
++        } else if (h.len > VIRTIO_VSOCK_MAX_PKT_PAYLOAD || h.len > len - HDR_SIZE
++                   || (h.len && !virtio_read_data_from_desc_chain(vq, head, h.len, HDR_SIZE, (char *)pkt_buf))) {
++            LOG_VSOCK_ERR("TX packet: payload %u bytes in a buffer of %lu\n", h.len, len);
++            vs->stats.dropped_rx++;
++        } else {
++            handle_packet(vs, &h, pkt_buf);
++        }
++        virtio_virtq_add_used(vq, head, 0);
++    }
++    if (any) {
++        raise_irq(vs);
++    }
++    return true;
++}
++
++/* ---- device interface ---- */
++
++static void vsock_regs_init(struct virtio_device *dev)
++{
++    dev->regs.device_id = VIRTIO_DEVICE_ID_VSOCK;
++    dev->regs.vendor_id = VIRTIO_DEV_VENDOR_ID;
++}
++
++static void drop_all(struct virtio_vsock_device *vs, bool tell)
++{
++    for (int c = 0; c < VIRTIO_VSOCK_MAX_CONNS; c++) {
++        if (vs->conns[c].state == VSOCK_CONN_FREE) {
++            continue;
++        }
++        if (tell && vs->conns[c].state != VSOCK_CONN_CLOSING) {
++            conn_closed(vs, c, true);
++        } else {
++            conn_free(vs, c);
++        }
++    }
++}
++
++static void vsock_reset(struct virtio_device *dev)
++{
++    struct virtio_vsock_device *vs = vsock_of(dev);
++    LOG_VSOCK("reset\n");
++    drop_all(vs, true);
++    vs->event_pending = false;
++    for (int i = 0; i < dev->num_vqs; i++) {
++        dev->vqs[i].ready = false;
++        dev->vqs[i].last_idx = 0;
++        dev->vqs[i].virtq.avail_gpa = 0;
++        dev->vqs[i].virtq.used_gpa = 0;
++        dev->vqs[i].virtq.desc_gpa = 0;
++        dev->vqs[i].virtq.num = 0;
++    }
++    virtio_set_interrupt_status(dev, false, false);
++    memset(&dev->regs, 0, sizeof(virtio_device_regs_t));
++    vsock_regs_init(dev);
++}
++
++static bool vsock_get_device_features(struct virtio_device *dev, uint32_t *features)
++{
++    switch (dev->regs.device_features_sel) {
++    case 0:
++        *features = BIT(VIRTIO_VSOCK_F_STREAM);
++        break;
++    case 1:
++        *features = BIT_HIGH(VIRTIO_F_VERSION_1);
++        break;
++    default:
++        *features = 0;
++    }
++    return true;
++}
++
++static bool vsock_set_driver_features(struct virtio_device *dev, uint32_t features)
++{
++    bool ok;
++    switch (dev->regs.driver_features_sel) {
++    case 0:
++        ok = (features & ~BIT(VIRTIO_VSOCK_F_STREAM)) == 0;
++        break;
++    case 1:
++        ok = features == BIT_HIGH(VIRTIO_F_VERSION_1);
++        break;
++    default:
++        ok = features == 0;
++    }
++    if (ok) {
++        dev->regs.driver_features = features;
++        dev->features_happy = 1;
++    } else {
++        LOG_VSOCK_ERR("driver features 0x%x (word %u) not offered\n", features, dev->regs.driver_features_sel);
++    }
++    return ok;
++}
++
++static bool vsock_get_device_config(struct virtio_device *dev, uint32_t offset, uint32_t *ret_val)
++{
++    struct virtio_vsock_device *vs = vsock_of(dev);
++    uint32_t aligned = offset & ~3u;
++    if (aligned + 4 > sizeof(vs->config)) {
++        LOG_VSOCK_ERR("config read at 0x%x\n", offset);
++        return false;
++    }
++    memcpy(ret_val, (uint8_t *)&vs->config + aligned, 4);
++    return true;
++}
++
++static bool vsock_set_device_config(struct virtio_device *dev, uint32_t offset, uint32_t val)
++{
++    LOG_VSOCK_ERR("config is read-only (write at 0x%x)\n", offset);
++    return false;
++}
++
++static bool vsock_queue_notify(struct virtio_device *dev)
++{
++    struct virtio_vsock_device *vs = vsock_of(dev);
++    switch (dev->regs.queue_notify) {
++    case VIRTIO_VSOCK_TX_QUEUE:
++        handle_tx(vs);
++        break;
++    case VIRTIO_VSOCK_RX_QUEUE:
++    case VIRTIO_VSOCK_EVENT_QUEUE:
++        /* new buffers: what waits for them goes out below */
++        break;
++    default:
++        LOG_VSOCK_ERR("notify on queue %u\n", dev->regs.queue_notify);
++        return false;
++    }
++    virtio_vsock_poll(vs);
++    return true;
++}
++
++static virtio_device_funs_t vsock_funs = {
++    .device_reset = vsock_reset,
++    .get_device_features = vsock_get_device_features,
++    .set_driver_features = vsock_set_driver_features,
++    .get_device_config = vsock_get_device_config,
++    .set_device_config = vsock_set_device_config,
++    .queue_notify = vsock_queue_notify,
++};
++
++bool virtio_pci_vsock_init(struct virtio_vsock_device *vs, uint16_t pci_bus, uint16_t pci_dev,
++                           irq_routing_info_t irq_routing_info, uint64_t guest_cid,
++                           const struct virtio_vsock_ops *ops, void *ctx)
++{
++    if (guest_cid <= VIRTIO_VSOCK_HOST_CID || guest_cid >= 0xffffffffull) {
++        LOG_VSOCK_ERR("guest CID %lu is reserved\n", guest_cid);
++        return false;
++    }
++    struct virtio_device *dev = &vs->virtio_device;
++    dev->transport_type = VIRTIO_TRANSPORT_PCI;
++    dev->funs = &vsock_funs;
++    dev->vqs = vs->vqs;
++    dev->num_vqs = VIRTIO_VSOCK_NUM_VIRTQ;
++    dev->irq_routing_info = irq_routing_info;
++    dev->device_data = vs;
++    vsock_regs_init(dev);
++    vs->config.guest_cid = guest_cid;
++    vs->ops = ops;
++    vs->ctx = ctx;
++    vs->next_port = HOST_PORT_FIRST;
++
++    dev->transport.pci.device_id = VIRTIO_PCI_MODERN_BASE_DEVICE_ID + VIRTIO_DEVICE_ID_VSOCK;
++    dev->transport.pci.vendor_id = VIRTIO_PCI_VENDOR_ID;
++    dev->transport.pci.device_class = PCI_CLASS_COMMUNICATION_OTHER;
++    return virtio_pci_register_device(dev, pci_bus, pci_dev, irq_routing_info);
++}
++
++/* ---- the VMM's side ---- */
++
++int virtio_vsock_connect(struct virtio_vsock_device *vs, uint32_t guest_port)
++{
++    if (!driver_ok(vs)) {
++        return -1;
++    }
++    int c = conn_alloc(vs);
++    if (c < 0) {
++        return -1;
++    }
++    uint32_t port;
++    do {
++        port = vs->next_port++;
++        if (vs->next_port == 0) {
++            vs->next_port = HOST_PORT_FIRST;
++        }
++    } while (host_port_used(vs, port));
++    struct virtio_vsock_conn *k = &vs->conns[c];
++    k->state = VSOCK_CONN_CONNECTING;
++    k->pending = VSOCK_PEND_REQUEST;
++    k->host_port = port;
++    k->guest_port = guest_port;
++    virtio_vsock_poll(vs);
++    return c;
++}
++
++uint32_t virtio_vsock_send_room(struct virtio_vsock_device *vs, int conn)
++{
++    struct virtio_vsock_conn *k = &vs->conns[conn];
++    if (k->state == VSOCK_CONN_FREE || k->state == VSOCK_CONN_CLOSING || (k->shutdown_flags & VIRTIO_VSOCK_SHUTDOWN_SEND)) {
++        return 0;
++    }
++    return VIRTIO_VSOCK_TX_BUF - k->tx_len;
++}
++
++uint32_t virtio_vsock_send(struct virtio_vsock_device *vs, int conn, const void *buf, uint32_t len)
++{
++    struct virtio_vsock_conn *k = &vs->conns[conn];
++    uint32_t n = MIN(len, virtio_vsock_send_room(vs, conn));
++    for (uint32_t i = 0; i < n; i++) {
++        k->tx_buf[(k->tx_head + k->tx_len + i) % VIRTIO_VSOCK_TX_BUF] = ((const uint8_t *)buf)[i];
++    }
++    k->tx_len += n;
++    return n;
++}
++
++void virtio_vsock_shutdown_send(struct virtio_vsock_device *vs, int conn)
++{
++    struct virtio_vsock_conn *k = &vs->conns[conn];
++    if (k->state == VSOCK_CONN_FREE || k->state == VSOCK_CONN_CLOSING) {
++        return;
++    }
++    k->shutdown_flags |= VIRTIO_VSOCK_SHUTDOWN_SEND;
++    k->pending |= VSOCK_PEND_SHUTDOWN;
++}
++
++void virtio_vsock_reset_conn(struct virtio_vsock_device *vs, int conn)
++{
++    struct virtio_vsock_conn *k = &vs->conns[conn];
++    if (k->state == VSOCK_CONN_FREE) {
++        return;
++    }
++    if (k->state == VSOCK_CONN_CONNECTING && (k->pending & VSOCK_PEND_REQUEST)) {
++        conn_free(vs, conn); /* the guest never heard of it */
++        return;
++    }
++    k->state = VSOCK_CONN_CLOSING;
++    k->pending = VSOCK_PEND_RST;
++    k->tx_len = 0;
++    vs->stats.closed++;
++}
++
++void virtio_vsock_transport_reset(struct virtio_vsock_device *vs)
++{
++    drop_all(vs, true);
++    vs->event_pending = true;
++    virtio_vsock_poll(vs);
++}
++
++uint32_t virtio_vsock_open_conns(struct virtio_vsock_device *vs)
++{
++    uint32_t n = 0;
++    for (int c = 0; c < VIRTIO_VSOCK_MAX_CONNS; c++) {
++        n += vs->conns[c].state != VSOCK_CONN_FREE;
++    }
++    return n;
++}
+diff --git a/vmm.mk b/vmm.mk
+index aeead43..dd503b6 100644
+--- a/vmm.mk
++++ b/vmm.mk
+@@ -69,6 +69,7 @@ ARCH_INDEP_FILES := \
+ 		    src/virtio/console.c \
+ 			src/virtio/block.c \
+ 			src/virtio/net.c \
++			src/virtio/vsock.c \
+ 		    src/virtio/virtio.c \
+ 			src/virtio/pci.c \
+ 			src/virtio/iterator.c \
+-- 
+2.43.0
+

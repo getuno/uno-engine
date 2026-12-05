@@ -1,0 +1,143 @@
+--- a/src/runtime/compact.cpp
++++ b/src/runtime/compact.cpp
+@@ -25,7 +25,7 @@
+ #ifdef __APPLE__
+ #include <mach-o/dyld.h>
+ #include <mach-o/getsect.h>
+-#elif !defined(LEAN_WINDOWS)
++#elif !defined(LEAN_WINDOWS) && !defined(LEAN_WASI)
+ #include <link.h>
+ #endif
+ 
+@@ -100,6 +100,8 @@
+         if (!name) continue;
+         libs.push_back({reinterpret_cast<size_t>(hdr), name});
+     }
++#elif defined(LEAN_WASI)
++    // one module, no shared libraries
+ #else
+     // Linux: use dl_iterate_phdr
+     dl_iterate_phdr([](struct dl_phdr_info * info, size_t, void * data) -> int {
+--- a/src/runtime/init_module.cpp
++++ b/src/runtime/init_module.cpp
+@@ -13,7 +13,11 @@
+ #include "runtime/process.h"
+ #include "runtime/mutex.h"
+ #include "runtime/init_module.h"
++#ifndef LEAN_WASI
+ #include "runtime/libuv.h"
++#else
++namespace lean { void initialize_libuv(); }
++#endif
+ 
+ namespace lean {
+ // idempotent as it may be called both by the generated `main` and, via `lean_initialize`,
+--- a/src/runtime/io.cpp
++++ b/src/runtime/io.cpp
+@@ -59,11 +59,25 @@
+ 
+ namespace lean {
+ 
++#if defined(LEAN_WASI)
++// compat/wasi_io.cpp: the standard streams of a Spark call (captured into its answer) and the
++// uncaught error, kept for the answer instead of printed.
++extern "C" FILE * lean_wasi_std_file(int fd);
++extern "C" void lean_wasi_note_error(char const * msg);
++#define LEAN_STD_FILE(fd, f) lean_wasi_std_file(fd)
++#else
++#define LEAN_STD_FILE(fd, f) (f)
++#endif
++
+ extern "C" LEAN_EXPORT void lean_io_result_show_error(b_obj_arg r) {
+     object * err = io_result_get_error(r);
+     inc_ref(err);
+     object * str = lean_io_error_to_string(err);
++#if defined(LEAN_WASI)
++    lean_wasi_note_error(string_cstr(str));
++#else
+     std::cerr << "uncaught exception: " << string_cstr(str) << std::endl;
++#endif
+     dec_ref(str);
+ }
+ 
+@@ -870,6 +884,15 @@
+ 
+ /* getRandomBytes (nBytes : USize) : IO ByteArray */
+ extern "C" LEAN_EXPORT obj_res lean_io_get_random_bytes (size_t nbytes) {
++#if defined(LEAN_WASI)
++    // WASI: random_get through getentropy (at most 256 bytes a call)
++    obj_res wres = lean_alloc_sarray(1, nbytes, nbytes);
++    for (size_t off = 0; off < nbytes; off += 256) {
++        size_t k = nbytes - off < 256 ? nbytes - off : 256;
++        if (getentropy(lean_sarray_cptr(wres) + off, k) != 0) { dec_ref(wres); return io_result_mk_error(decode_io_error(errno, NULL)); }
++    }
++    return io_result_mk_ok(wres);
++#endif
+     // Adapted from https://github.com/rust-random/getrandom/blob/30308ae845b0bf3839e5a92120559eaf56048c28/src/
+ 
+     if (nbytes == 0) return io_result_mk_ok(lean_alloc_sarray(1, 0, 0));
+@@ -1655,11 +1678,11 @@
+     _setmode(_fileno(stderr), _O_BINARY);
+     _setmode(_fileno(stdin), _O_BINARY);
+ #endif
+-    g_stream_stdout = lean_stream_of_handle(io_wrap_handle(stdout));
++    g_stream_stdout = lean_stream_of_handle(io_wrap_handle(LEAN_STD_FILE(1, stdout)));
+     mark_persistent(g_stream_stdout);
+-    g_stream_stderr = lean_stream_of_handle(io_wrap_handle(stderr));
++    g_stream_stderr = lean_stream_of_handle(io_wrap_handle(LEAN_STD_FILE(2, stderr)));
+     mark_persistent(g_stream_stderr);
+-    g_stream_stdin  = lean_stream_of_handle(io_wrap_handle(stdin));
++    g_stream_stdin  = lean_stream_of_handle(io_wrap_handle(LEAN_STD_FILE(0, stdin)));
+     mark_persistent(g_stream_stdin);
+ #if !defined(LEAN_WINDOWS) && !defined(LEAN_EMSCRIPTEN)
+     // We want to handle SIGPIPE ourselves
+--- a/src/runtime/memory.cpp
++++ b/src/runtime/memory.cpp
+@@ -75,6 +75,9 @@
+ 
+ namespace lean {
+ size_t get_peak_rss() {
++#if defined(LEAN_WASI)
++    return 0;
++#else
+     struct rusage rusage;
+     getrusage(RUSAGE_SELF, &rusage);
+ #if defined(__APPLE__)
+@@ -82,6 +85,7 @@
+ #else
+     return static_cast<size_t>(rusage.ru_maxrss) * static_cast<size_t>(1024);
+ #endif
++#endif
+ }
+ 
+ size_t get_current_rss() {
+--- a/src/runtime/stackinfo.cpp
++++ b/src/runtime/stackinfo.cpp
+@@ -50,6 +50,9 @@
+         return lthread::get_thread_stack_size();
+     }
+ }
++#elif defined(LEAN_WASI)
++// The shadow stack in linear memory: `-z stack-size` at link time (build-lean.sh).
++size_t get_stack_size(bool) { return LEAN_WASI_STACK; }
+ #elif defined(LEAN_EMSCRIPTEN)
+ size_t get_stack_size(bool main) {
+     if (main) {
+--- a/src/runtime/stack_overflow.h
++++ b/src/runtime/stack_overflow.h
+@@ -5,13 +5,13 @@
+ Author: Sebastian Ullrich
+ */
+ #pragma once
+-#ifndef LEAN_WINDOWS
++#if !defined(LEAN_WINDOWS) && !defined(LEAN_WASI)
+ #include <csignal>
+ #endif
+ 
+ namespace lean {
+ class stack_guard {
+-#ifndef LEAN_WINDOWS
++#if !defined(LEAN_WINDOWS) && !defined(LEAN_WASI)
+     // We need a separate signal stack since we can't use the overflowed stack
+     stack_t m_signal_stack;
+ #endif

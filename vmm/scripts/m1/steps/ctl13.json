@@ -1,0 +1,15 @@
+[
+ {"name": "v13: HELLO announces the features", "expect": "CTL\\|TEST v13: HELLO announces POWER, GUEST_ADDR, CONSOLE_RING and CPU_PROFILE: PASS", "timeout": 60},
+ {"name": "v13: VMs created", "expect": "CTL\\|TEST v13: VMs with and without a console ring are created and run: PASS", "timeout": 120},
+ {"name": "v13: SET_GUEST_ADDR", "expect": "CTL\\|TEST v13: SET_GUEST_ADDR takes both addresses, then half of them, refuses a multicast MAC: PASS", "timeout": 120},
+ {"name": "v13: VMM takes the addresses", "expect": "vmm\\|INFO: UNO_V13 filter mac=00:00:00:00:00:00 ip=10.0.0.160 half", "timeout": 120},
+ {"name": "v13: console ring found", "expect": "MGR\\|INFO: console ring of slot \\d+: UCON size \\d+", "timeout": 300},
+ {"name": "v13: guest lines through the ring", "expect": "VM\\d+\\| [^\\n]*UNO_GUEST shell is up", "timeout": 900},
+ {"name": "v13: ACPI button", "expect": "CTL\\|TEST v13: the ACPI power button powers the guest off, POWER_DONE says so: PASS", "timeout": 900},
+ {"name": "v13: Ctrl+Alt+Del", "expect": "CTL\\|TEST v13: Ctrl\\+Alt\\+Del on the keyboard controller reboots the guest, POWER_DONE says so: PASS", "timeout": 900},
+ {"name": "v13: pool back", "expect": "CTL\\|TEST v13: the two VMs are destroyed, the pool is back: PASS", "timeout": 120},
+ {"name": "v13: grace", "expect": "CTL\\|TEST v13: a guest that ignores the button is stopped when the grace runs out \\(POWER_FORCED\\): PASS", "timeout": 900},
+ {"name": "v13: CPU profile refused", "expect": "CTL\\|TEST v13: a CPU profile the VMM does not know stops the VM with CPU_PROFILE and says why: PASS", "timeout": 300},
+ {"name": "v13: nothing left", "expect": "CTL\\|TEST v13: nothing left behind: PASS", "timeout": 120},
+ {"name": "v13 result", "expect": "CTL\\|RESULT v13: PASS", "timeout": 60}
+]

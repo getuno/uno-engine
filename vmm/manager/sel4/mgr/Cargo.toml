@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-mgr"
+license = "GPL-3.0-or-later"
+description = "uno-vmm VM manager protection domain: creates and destroys VM cells at run time (docs/M1_BACKEND_DESIGN.md)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+# rust-sel4 dbe6445 + Spark's patches, as unpacked by scripts/linux/make-spark-mirror.sh (deps.lock)
+sel4 = { path = "../../../vendor/spark/vendor/cells/rust-sel4/rust-sel4-dbe6445d56059ed9a757e53c7137892aece1d179/crates/sel4", default-features = false, features = ["state", "non-thread-local-state", "single-threaded"] }
+uno-arena = { path = "../../arena" }
+uno-ctl = { path = "../../uno-ctl" }
+# R2 of gap 2.3: the ring window's layout (the header the manager writes)
+uno-ring = { path = "../../ring" }
+vm-model = { path = "../../vm-model" }
+# docs/AB_SLOTS.md: the A/B record on uno-state (no_std, no dependencies); the installer writes it, the manager (healthy,
+# a staged update) reads and writes it
+uno-abstate = { path = "../../../image/abstate" }
+# docs/IMAGE_SIGNING.md: the signed image's envelope, header and component hashes. Pulls ed25519-dalek and sha2: the
+# one allowed exception to "no external crates" (lead, 26.11), only where an image is verified (the installer, the
+# update module) — feature `ab`.
+uno-image = { path = "../../../image/verify", optional = true }
+
+[features]
+# docs/INSTALLER.md, docs/AB_STAND.md (m1.mk M1_INSTALL=1 / M1_AB=1): the manager's disk side of A/B — the installer
+# (the payload of manager/sys/payload.S to the disk) and the A/B flow (health, a staged update, reset). Off everywhere else.
+ab = ["dep:uno-image"]
+# uno-vmm P2: the kernel has the AMD-Vi backend (kernel-patches/amdvi): read the IOMMU's event log
+# (seL4_X86_IOSpace_GetEvent). Off for the M1 stand's kernel, which has no such call.
+amd-vi = []
+# uno-vmm P3: the kernel has VT-d with interrupt remapping and 2 MiB I/O pages (kernel-patches/vtx/0015,
+# 0017): read its fault records (seL4_X86_IOSpace_GetEvent, VT-d layout), a domain is two I/O page
+# tables at I/O address 0 (3-level VT-d tables), not AMD-Vi's three.
+vt-d = []
+# gap 1.1 on hardware, stand 64 (make m1-hw M1HW_TESTS=64, docs/M1_HW.md): the service VM's cell may send console
+# lines (its guest's verdict lines, drawn on the test server's screen by manager/sys/mgr_hw.c); every cell's console
+# is buffered, lines up to 256 bytes. Off everywhere else.
+hw-screen = []
+# docs/X1_G1_HW.md day 3 (M1S_QUIET_WAKE=1, M1HW_QUIET_WAKE=1): the manager's lines of a RESTORE into the service VM's
+# snapshot window are held until the service VM's next call 1 s or more later (src/dbg.rs quiet), off the wake's path.
+# Off everywhere else.
+quiet-wake = []

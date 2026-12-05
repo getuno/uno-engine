@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/shared.rs b/manager/uno-ctl/src/shared.rs
+index 4fc51c4..74794ef 100644
+--- a/manager/uno-ctl/src/shared.rs
++++ b/manager/uno-ctl/src/shared.rs
+@@ -116,7 +116,7 @@ pub mod raw {
+ 
+     impl ReqWindow for RawReqWindow {
+         fn load(&self, word: usize) -> u64 {
+-            if word >= REQ_WORDS {
++            if word > REQ_WORDS {
+                 return 0;
+             }
+             // SAFETY: `base` is non-null, aligned and valid for `REQ_WORDS` words (contract of

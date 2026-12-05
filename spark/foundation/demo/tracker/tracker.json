@@ -1,0 +1,13 @@
+{
+  "tables": {
+    "members": { "invariants": ["required name", "required role", "role in [\"manager\",\"member\"]"] },
+    "tasks":   { "invariants": ["required title", "required project", "required status", "status in [\"todo\",\"doing\",\"done\"]"] }
+  },
+  "ops": {
+    "set_status": {
+      "reads":  ["tasks/{task}"],
+      "writes": ["tasks/{task}.status"],
+      "lang":   "js"
+    }
+  }
+}

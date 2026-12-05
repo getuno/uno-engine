@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The apps' secrets (spark-seal, docs/SECRETS_NODE.md) and TLS: the portable code paths of
+# curve25519-dalek, poly1305 and chacha20. Otherwise they pick AVX2 at run time on CPUs that have
+# it - a path the emulator (QEMU TCG has no AVX2 by default) never runs but the hardware would -
+# and rustc 1.99 crashes (SIGILL) compiling poly1305's AVX2 code for x86_64-unknown-none.
+[build]
+rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\"", "--cfg", "poly1305_force_soft", "--cfg", "chacha20_force_soft"]

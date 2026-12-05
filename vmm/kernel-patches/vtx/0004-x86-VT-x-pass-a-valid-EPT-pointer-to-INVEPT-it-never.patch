@@ -1,0 +1,79 @@
+From 0ce622585e1f2bceae20d0c13481d8409ca5e1a8 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 22:35:27 +0000
+Subject: [PATCH] x86/VT-x: pass a valid EPT pointer to INVEPT (it never
+ invalidated anything)
+
+invept() gave the single-context INVEPT a descriptor that holds the bare
+physical address of the EPT PML4. The descriptor is an EPT pointer, and the
+instruction fails with VMfail(invalid operand) unless that value would be
+valid for VM entry (Intel SDM, INVEPT: page-walk length 3 in bits 5:3, a
+supported memory type in bits 2:0). VMfail is only RFLAGS.CF/ZF, which nobody
+looked at, so every invept() in the kernel was a no-op: after unmapping a
+frame, a page table, a page directory or a PDPT from an EPT the guest kept
+its cached translations and with them access to the memory.
+
+Build the descriptor the way setEPTRoot() builds the EPT pointer. If the
+instruction still reports failure, fall back to the all-context type so that
+a stale translation is never left behind.
+
+Found with the G1 benchmark's self-check (g1/bench.c, selfcheck_unmap) under
+QEMU+KVM with nested VT-x, where KVM emulates INVEPT with the same validity
+check as the SDM describes. Not yet run on hardware.
+---
+ src/arch/x86/object/vcpu.c | 36 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7fa5531..8655d0d 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1627,14 +1627,40 @@ void invept(ept_pml4e_t *ept_pml4)
+             return;
+         }
+ 
+-        address.parts[0] = pptr_to_paddr((void *)ept_pml4);
++        /* uno-vmm: the descriptor of a single-context INVEPT is an EPT pointer, and the
++         * instruction fails (VMfail, which is only a flag) unless that value would be valid
++         * for VM entry: page-walk length and memory type as in setEPTRoot(). The bare
++         * physical address that was passed here before has both fields zero, so the
++         * instruction never invalidated anything: a guest kept every translation that an
++         * unmap operation was supposed to take away. The accessed/dirty flag of the EPTP does
++         * not select mappings (they are associated with bits 51:12) and 0 is always valid. */
++        vmx_eptp_t eptp = vmx_eptp_new(
++                              pptr_to_paddr((void *)ept_pml4),
++                              0,              /* accessed and dirty flags */
++                              3,              /* depth (4) minus 1 of desired table walking */
++                              6               /* write back memory type */
++                          );
++        uint8_t failed;
++        address.parts[0] = eptp.words[0];
+         address.parts[1] = 0;
+         asm volatile(
+-            "invept %0, %1"
+-            :
+-            : "m"(address),  "r"(type)
+-            : "memory"
++            "invept %[desc], %[type]\n\t"
++            "setbe %[failed]"
++            : [failed] "=qm"(failed)
++            : [desc] "m"(address), [type] "r"(type)
++            : "cc", "memory"
+         );
++        if (unlikely(failed) && type == 1 && vmx_ept_vpid_cap_msr_get_invept_all_context(vpid_capability)) {
++            /* never leave stale translations behind: invalidate for every EPT pointer */
++            type = 2;
++            address.parts[0] = 0;
++            asm volatile(
++                "invept %[desc], %[type]"
++                :
++                : [desc] "m"(address), [type] "r"(type)
++                : "cc", "memory"
++            );
++        }
+     }
+ }
+ 
+-- 
+2.43.0
+

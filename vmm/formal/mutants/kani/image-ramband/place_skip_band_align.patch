@@ -1,0 +1,13 @@
+diff --git a/image/ramband/src/lib.rs b/image/ramband/src/lib.rs
+--- a/image/ramband/src/lib.rs
++++ b/image/ramband/src/lib.rs
+@@ -89,8 +89,7 @@ pub fn place<T: Copy, I>(entries: I, need: u64, floor: u64, limit: u64, band: (u
+         let Some(mut at) = page_up(s.max(floor)) else { continue };
+         if overlaps(at, at.saturating_add(need), band) {
+             // past the band, on a page boundary even when the band ends inside a page
+-            let Some(after) = page_up(band.1) else { continue };
+-            at = at.max(after);
++            at = at.max(band.1);
+         }
+         if e > at && e - at >= need && best.map_or(true, |b| at < b) {
+             best = Some(at);

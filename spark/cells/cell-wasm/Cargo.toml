@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-cell-wasm"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark cell program: Wasmtime runtime (AOT, no compiler) inside a dynamically created seL4 PD"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+dlmalloc = { version = "0.2.14", default-features = false }
+# Same runtime build as crates/spark-core (no compiler, no std, no signals).
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+# Own workspace: not a member of the root workspace (another agent works there).
+[workspace]

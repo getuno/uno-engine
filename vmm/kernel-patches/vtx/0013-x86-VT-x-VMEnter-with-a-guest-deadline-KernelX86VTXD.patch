@@ -1,0 +1,401 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 23:30:00 +0000
+Subject: [PATCH] x86: VT-x: VMEnter with a guest deadline
+ (KernelX86VTXDeadline)
+
+A VMM on VMX drove its guest's timer ticks with the VMX-preemption timer by
+writing the timer value (and the pin-based and exit controls) with
+WriteVMCS after every VM exit it handled: libvmm's guest_time_maintenance()
+made three system calls per exit, five on a timer exit. The timer also
+stops while the thread is out of the guest, so the VMM had to recompute it
+after every exit, and time the kernel spent elsewhere (another thread on
+the core, an interrupt) was not counted at all.
+
+With KernelX86VTXDeadline (needs KernelVTX, not KernelX86SVM) a VMM may pass
+an absolute host TSC deadline with every VMEnter, as with
+KernelX86SVMDeadline: bit 32 of the primary-controls message register
+(SEL4_VMX_VMENTER_DEADLINE) says the deadline register
+SEL4_VMENTER_CALL_VMX_DEADLINE_MR (in the IPC buffer, after every register
+a VM exit writes) is valid; 0 means no deadline. Every VMEnter states its
+deadline, nothing is kept from an earlier one.
+
+- While the bit is set the kernel owns the VMX-preemption timer: before
+  every VM entry (restoreVMCS(): SysVMEnter and each resume of the guest
+  after an interrupt) it loads the timer with what is left until the
+  deadline, rounded up so that it never fires early, and turns the
+  pin-based control on (off without a deadline).
+- A timer exit ends the VMEnter only once the deadline has passed
+  (SEL4_VMX_EXIT_DEADLINE = the exit reason 52; QUALIFICATION = TSC when
+  seen, GUEST_PHYSICAL = the deadline); an early one resumes the guest.
+- A deadline that passed while the thread was out of the guest ends the
+  VMEnter before VM entry (SysVMEnter, and activateThread() for a RunningVM
+  thread): the guest executes nothing, the event to inject comes back.
+- The bit is echoed in the controls register; the deadline register is
+  zeroed in the IPC buffer with the deadline exit (one exit per deadline).
+- No state is shared between cores (VCPU and its VMCS only).
+
+Without the option the kernel is unchanged (all code under
+CONFIG_X86_VTX_DEADLINE). Tested under nested KVM only: uno-vmm g1
+selfcheck_dl, x1, x2-vmx.
+---
+ include/arch/x86/arch/object/vcpu.h          |  16 +++
+ libsel4/arch_include/x86/sel4/arch/vmenter.h |  26 ++++
+ src/arch/x86/c_traps.c                       |   4 +
+ src/arch/x86/config.cmake                    |   8 ++
+ src/arch/x86/object/vcpu.c                   | 144 +++++++++++++++++++
+ src/kernel/thread.c                          |   7 +
+ 6 files changed, 205 insertions(+)
+
+diff --git a/include/arch/x86/arch/object/vcpu.h b/include/arch/x86/arch/object/vcpu.h
+index 8dd2ab8..1ed8f07 100644
+--- a/include/arch/x86/arch/object/vcpu.h
++++ b/include/arch/x86/arch/object/vcpu.h
+@@ -344,6 +344,15 @@ struct vcpu {
+      * exit and put back before the next VM entry (vcpu.c, finishVmexitSaving/restoreVMCS). */
+     word_t guest_cr2;
+ 
++#ifdef CONFIG_X86_VTX_DEADLINE
++    /* uno-vmm (KernelX86VTXDeadline): the absolute TSC deadline passed with the last VMEnter (0:
++     * none), whether that VMEnter asked for deadlines at all (the kernel then owns the
++     * VMX-preemption timer), and whether the kernel turned the timer on in the VMCS. */
++    uint64_t deadline;
++    bool_t deadline_on;
++    bool_t deadline_armed;
++#endif
++
+ #ifndef CONFIG_KERNEL_SKIM_WINDOW
+     /* Last set host cr3 */
+     word_t last_host_cr3;
+@@ -412,6 +421,13 @@ bool_t vtx_ept_ad_supported(void);
+ /* Removes any IO port mappings that have been cached for the given VPID */
+ void clearVPIDIOPortMappings(vpid_t vpid, uint16_t first, uint16_t last);
+ 
++#ifdef CONFIG_X86_VTX_DEADLINE
++/* With the kernel lock held, right before the current thread `tcb` (re-)enters its guest: if its
++ * VMEnter deadline has passed, end the VMEnter with SEL4_VMX_EXIT_DEADLINE instead (the thread
++ * becomes Running). Does nothing unless the thread is RunningVM. (restoreVMCS() arms the timer.) */
++void vtx_deadline_resume(tcb_t *tcb);
++#endif
++
+ #if defined(CONFIG_X86_64_VTX_64BIT_GUESTS) && !defined(CONFIG_X86_SVM)
+ void vcpu_restore_guest_msrs(vcpu_t *vcpu);
+ void vcpu_restore_host_msrs(void);
+diff --git a/libsel4/arch_include/x86/sel4/arch/vmenter.h b/libsel4/arch_include/x86/sel4/arch/vmenter.h
+index 0762c77..cc56bb0 100644
+--- a/libsel4/arch_include/x86/sel4/arch/vmenter.h
++++ b/libsel4/arch_include/x86/sel4/arch/vmenter.h
+@@ -79,6 +79,32 @@ typedef enum kernel_fault_context {
+ #define SEL4_VMENTER_CALL_SVM_DEADLINE_MR  SEL4_VMENTER_NUM_FAULT_MSGS
+ #endif
+ #endif
++#ifdef CONFIG_X86_VTX_DEADLINE
++/*
++ * VMEnter with a deadline on Intel VMX (KernelX86VTXDeadline). Set SEL4_VMX_VMENTER_DEADLINE in
++ * SEL4_VMENTER_CALL_CONTROL_PPC_MR (above the 32 bits of the primary processor-based controls) and
++ * put an absolute host TSC value into SEL4_VMENTER_CALL_VMX_DEADLINE_MR (0: no deadline). Every
++ * VMEnter states its deadline anew; nothing is kept from an earlier one.
++ *  - While the bit is set the kernel owns the VMX-preemption timer: it turns the pin-based control
++ *    on and loads the timer for the deadline before every VM entry (also when it resumes the guest
++ *    after an interrupt), and off when there is no deadline. What the VMM writes there is replaced.
++ *  - The deadline has passed: VMEnter returns a fault with SEL4_VMENTER_FAULT_REASON_MR =
++ *    SEL4_VMX_EXIT_DEADLINE (the VMX-preemption timer exit reason, 52), QUALIFICATION = the TSC when
++ *    the kernel saw it, GUEST_PHYSICAL = the deadline, INSTRUCTION_LEN = 0; RIP, registers and the
++ *    event still owed (INTERRUPT_INFO) as with any exit. Never before the deadline. The kernel
++ *    zeroes SEL4_VMENTER_CALL_VMX_DEADLINE_MR in the IPC buffer: one deadline, one exit.
++ *  - Passed already at VMEnter: the same exit at once, before VM entry (the guest executes nothing,
++ *    the event in INTERRUPT_INFO comes back untouched).
++ *  - The kernel echoes the bit in CONTROL_PPC whenever it returns that register, so a VMM that
++ *    passes the register back keeps deadlines on. A kernel that cannot (no VMX-preemption timer)
++ *    does not echo it and ignores the deadline.
++ * The deadline register is placed after every register a VM exit writes: it stays in the IPC
++ * buffer across exits.
++ */
++#define SEL4_VMX_VMENTER_DEADLINE          (1ull << 32)
++#define SEL4_VMENTER_CALL_VMX_DEADLINE_MR  SEL4_VMENTER_NUM_FAULT_MSGS
++#define SEL4_VMX_EXIT_DEADLINE             0x34
++#endif
+ #endif
+ /*
+  * After performing a seL4_SysVMEnter the msgInfo register is set to indicate
+diff --git a/src/arch/x86/c_traps.c b/src/arch/x86/c_traps.c
+index 2f4682e..912cf35 100644
+--- a/src/arch/x86/c_traps.c
++++ b/src/arch/x86/c_traps.c
+@@ -113,6 +113,10 @@ void NORETURN slowpath(syscall_t syscall)
+ #ifdef CONFIG_X86_SVM_DEADLINE
+             /* uno-vmm: a deadline that has already passed ends the VMEnter right here */
+             svm_deadline_resume(NODE_STATE(ksCurThread));
++#endif
++#ifdef CONFIG_X86_VTX_DEADLINE
++            /* uno-vmm: a deadline that has already passed ends the VMEnter right here */
++            vtx_deadline_resume(NODE_STATE(ksCurThread));
+ #endif
+             restore_user_context();
+         }
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index 7c396e1..02b1f1c 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -87,6 +87,14 @@ config_option(KernelX86SVM X86_SVM "AMD SVM (AMD-V) backend for x86 virtualisati
+ config_option(KernelX86SVMDeadline X86_SVM_DEADLINE "SVM: VMEnter with a guest deadline" DEFAULT OFF
+               DEPENDS "KernelX86SVM;KernelIsMCS")
+ 
++# uno-vmm: "VMEnter with a deadline" for Intel VMX. A VMM may pass an absolute TSC deadline with every
++# VMEnter (as with KernelX86SVMDeadline); the kernel arms the VMX-preemption timer for it before every
++# VM entry, including the ones that resume the guest after an interrupt, and ends VMEnter with a
++# VMX-preemption-timer exit once the deadline has passed. The VMM no longer writes the timer with a
++# WriteVMCS of its own for every new deadline. Off: the kernel is byte for byte the one without it.
++config_option(KernelX86VTXDeadline X86_VTX_DEADLINE "VMX: VMEnter with a guest deadline" DEFAULT OFF
++              DEPENDS "KernelSel4ArchX86_64;KernelVTX;NOT KernelX86SVM;NOT KernelVerificationBuild")
++
+ config_option(KernelIOMMU IOMMU "IOMMU support for VT-d enabled chipset" DEFAULT ON
+               DEPENDS "KernelPlatPC99; NOT KernelVerificationBuild" DEFAULT_DISABLED OFF)
+ 
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 2598485..7c95727 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -150,6 +150,12 @@ static uint32_t cr4_low;
+ static bool_t vmx_feature_vpid;
+ static bool_t vmx_feature_load_perf_global_ctrl;
+ static bool_t vmx_feature_ack_on_exit;
++#ifdef CONFIG_X86_VTX_DEADLINE
++/* uno-vmm: the VMX-preemption timer can be used (pin-based control 6 may be 1), and it counts
++ * down once every 2^vtx_ptimer_shift TSC ticks (IA32_VMX_MISC bits 4:0) */
++static bool_t vtx_deadline_ok;
++static word_t vtx_ptimer_shift;
++#endif
+ 
+ static vcpu_t *x86KSVPIDTable[VPID_LAST + 1];
+ static vpid_t x86KSNextVPID = VPID_FIRST;
+@@ -544,6 +550,11 @@ void vcpu_init(vcpu_t *vcpu)
+     vcpu->cr0_shadow = 0;
+     vcpu->cr0_mask = VTX_CR0_HOST_OWNED;
+     vcpu->guest_cr2 = 0;
++#ifdef CONFIG_X86_VTX_DEADLINE
++    vcpu->deadline = 0;
++    vcpu->deadline_on = false;
++    vcpu->deadline_armed = false;
++#endif
+     vcpu->exception_bitmap = 0;
+     vcpu->vpid = VPID_INVALID;
+ #ifdef ENABLE_SMP_SUPPORT
+@@ -1200,11 +1211,22 @@ void vcpu_update_state_sysvmenter(vcpu_t *vcpu)
+     if (ARCH_NODE_STATE(x86KSCurrentVCPU) != vcpu) {
+         switchVCPU(vcpu);
+     }
++#ifdef CONFIG_X86_VTX_DEADLINE
++    /* uno-vmm: every VMEnter states its deadline; nothing is kept from an earlier one */
++    vcpu->deadline = 0;
++    vcpu->deadline_on = false;
++#endif
+     buffer = lookupIPCBuffer(false, NODE_STATE(ksCurThread));
+     if (!buffer) {
+         userError("No IPC buffer.");
+         return;
+     }
++#ifdef CONFIG_X86_VTX_DEADLINE
++    if (vtx_deadline_ok && (getSyscallArg(1, buffer) & SEL4_VMX_VMENTER_DEADLINE)) {
++        vcpu->deadline_on = true;
++        vcpu->deadline = getSyscallArg(SEL4_VMENTER_CALL_VMX_DEADLINE_MR, buffer);
++    }
++#endif
+     vmwrite(VMX_GUEST_RIP, getSyscallArg(0, buffer));
+     vmwrite(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS, applyFixedBits(getSyscallArg(1, buffer), primary_control_high,
+                                                                    primary_control_low));
+@@ -1226,7 +1248,12 @@ void vcpu_sysvmenter_reply_to_user(tcb_t *tcb)
+     }
+ 
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_EIP_MR, vmread(VMX_GUEST_RIP));
++#ifdef CONFIG_X86_VTX_DEADLINE
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_CONTROL_PPC_MR,
++          vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS) | (vcpu->deadline_on ? SEL4_VMX_VMENTER_DEADLINE : 0));
++#else
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_CONTROL_PPC_MR, vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS));
++#endif
+ 
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_INTERRUPT_INFO_MR,
+           vmread(VMX_CONTROL_ENTRY_INTERRUPTION_INFO));
+@@ -1321,6 +1348,15 @@ BOOT_CODE bool_t vtx_init(void)
+         printf("vt-x: cores have inconsistent features\n");
+         return false;
+     }
++#ifdef CONFIG_X86_VTX_DEADLINE
++    /* uno-vmm: VMEnter with a deadline needs the VMX-preemption timer; without it the deadline
++     * bit is ignored (and not echoed) */
++    vtx_ptimer_shift = x86_rdmsr_low(IA32_VMX_MISC_MSR) & MASK(5);
++    vtx_deadline_ok = !!(pin_control_low & BIT(6));
++    if (!vtx_deadline_ok) {
++        printf("vt-x: no VMX-preemption timer, VMEnter deadlines are ignored\n");
++    }
++#endif
+     write_cr4(read_cr4() | CR4_VMXE);
+     /* we are required to set the VMCS region in the VMXON region */
+     vmxon_region.revision = vmcs_revision;
+@@ -1377,8 +1413,14 @@ static void setMRs_vmexit(uint32_t reason, word_t qualification)
+     buffer = lookupIPCBuffer(true, NODE_STATE(ksCurThread));
+ 
+     setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_CALL_EIP_MR, vmread(VMX_GUEST_RIP));
++#ifdef CONFIG_X86_VTX_DEADLINE
++    setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_CALL_CONTROL_PPC_MR,
++          vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS)
++          | (NODE_STATE(ksCurThread)->tcbArch.tcbVCPU->deadline_on ? SEL4_VMX_VMENTER_DEADLINE : 0));
++#else
+     setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_CALL_CONTROL_PPC_MR,
+           vmread(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS));
++#endif
+     setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_CALL_INTERRUPT_INFO_MR,
+           vmread(VMX_CONTROL_ENTRY_INTERRUPTION_INFO));
+     setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_FAULT_REASON_MR, reason);
+@@ -1411,6 +1453,89 @@ static void handleVmxFault(uint32_t reason, word_t qualification)
+     activateThread();
+ }
+ 
++#ifdef CONFIG_X86_VTX_DEADLINE
++/* ---- VMEnter with a deadline (KernelX86VTXDeadline) ----
++ *
++ * The VMM passes an absolute host TSC deadline with each VMEnter (vcpu->deadline). While it asks
++ * for deadlines (vcpu->deadline_on) the kernel owns the VMX-preemption timer of the VCPU: before
++ * every VM entry - SysVMEnter and every resume of the guest after an interrupt - restoreVMCS()
++ * loads the timer with what is left until the deadline, so the time the thread spends outside the
++ * guest counts too (the timer itself only counts in VMX non-root operation). The VMM writes no
++ * timer field for a new deadline any more: that was one system call per guest timer tick.
++ * The timer exit (VMX_PREEMPTION_TIMER) ends the VMEnter only once the deadline has passed; an
++ * early one (the timer is 32 bits wide) resumes the guest. A deadline that passed while the
++ * thread was out of the guest ends the VMEnter before VM entry (vtx_deadline_resume()), without
++ * entering the guest. Nothing here is shared between cores: the state is in the VCPU and its
++ * VMCS, which only the core running its thread touches. */
++
++/* The fault message of a deadline exit: as for a hardware exit, then what is special. */
++static void vtx_deadline_exit(vcpu_t *vcpu, uint64_t now)
++{
++    uint64_t deadline = vcpu->deadline;
++    word_t *buffer = lookupIPCBuffer(true, NODE_STATE(ksCurThread));
++    vcpu->deadline = 0;
++    setRegister(NODE_STATE(ksCurThread), msgInfoRegister, SEL4_VMENTER_RESULT_FAULT);
++    setMRs_vmexit(VMX_PREEMPTION_TIMER, now);
++    setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_FAULT_INSTRUCTION_LEN_MR, 0);
++    setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_FAULT_GUEST_PHYSICAL_MR, deadline);
++    /* One exit per deadline: a VMM that enters again without writing a new one gets none */
++    setMR(NODE_STATE(ksCurThread), buffer, SEL4_VMENTER_CALL_VMX_DEADLINE_MR, 0);
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Running);
++}
++
++void vtx_deadline_resume(tcb_t *tcb)
++{
++    if (thread_state_ptr_get_tsType(&tcb->tcbState) != ThreadState_RunningVM) {
++        return;
++    }
++    vcpu_t *vcpu = tcb->tcbArch.tcbVCPU;
++    if (!vcpu || !vcpu->deadline_on || !vcpu->deadline) {
++        return;
++    }
++    uint64_t now = x86_rdtsc();
++    if (now < vcpu->deadline) {
++        return;
++    }
++    assert(tcb == NODE_STATE(ksCurThread));
++    if (ARCH_NODE_STATE(x86KSCurrentVCPU) != vcpu) {
++        switchVCPU(vcpu);
++    }
++    vtx_deadline_exit(vcpu, now);
++}
++
++/* Right before VM entry (restoreVMCS(), interrupts off): the VMX-preemption timer for the deadline
++ * of this VMEnter, or off. The timer counts down by one whenever bit vtx_ptimer_shift of the TSC
++ * changes, so a value v ends the guest more than (v - 1) << shift ticks later: rounded up by one
++ * more, it never fires before the deadline. A deadline that has just passed loads 0: the guest
++ * exits before its first instruction. */
++static void vtx_deadline_arm(vcpu_t *vcpu)
++{
++    uint32_t pin = vmread(VMX_CONTROL_PIN_EXECUTION_CONTROLS);
++    if (vcpu->deadline_on && vcpu->deadline) {
++        uint64_t now = x86_rdtsc();
++        uint64_t left = vcpu->deadline > now ? vcpu->deadline - now : 0;
++        uint64_t value = 0;
++        if (left) {
++            value = ((left + MASK(vtx_ptimer_shift)) >> vtx_ptimer_shift) + 1;
++            if (value > 0xffffffffull) {
++                value = 0xffffffffull; /* fires early: handleVmexit() resumes the guest */
++            }
++        }
++        vmwrite(VMX_GUEST_PREEMPTION_TIMER_VALUE, value);
++        if (!(pin & BIT(6))) {
++            vmwrite(VMX_CONTROL_PIN_EXECUTION_CONTROLS, pin | BIT(6));
++        }
++        vcpu->deadline_armed = true;
++    } else {
++        /* no deadline, or the VMM stopped asking for deadlines after the kernel had armed one */
++        if (pin & BIT(6)) {
++            vmwrite(VMX_CONTROL_PIN_EXECUTION_CONTROLS, pin & ~BIT(6));
++        }
++        vcpu->deadline_armed = false;
++    }
++}
++#endif /* CONFIG_X86_VTX_DEADLINE */
++
+ #ifdef ENABLE_SMP_SUPPORT
+ /* uno-vmm: EPT invalidation requests of other cores, see invept() */
+ static void vmx_enter_guest_flush(void);
+@@ -1495,6 +1620,20 @@ exception_t handleVmexit(void)
+ 
+     NODE_LOCK_SYS;
+ 
++#ifdef CONFIG_X86_VTX_DEADLINE
++    if (reason == VMX_PREEMPTION_TIMER && NODE_STATE(ksCurThread)->tcbArch.tcbVCPU->deadline_on) {
++        vcpu_t *vcpu = NODE_STATE(ksCurThread)->tcbArch.tcbVCPU;
++        uint64_t now = x86_rdtsc();
++        if (vcpu->deadline && now >= vcpu->deadline) {
++            vtx_deadline_exit(vcpu, now);
++            activateThread(); /* as handleVmxFault() does */
++        }
++        /* else early (or no deadline any more): the thread is still RunningVM and goes straight
++         * back into the guest, restoreVMCS() loads the timer again */
++        return EXCEPTION_NONE;
++    }
++#endif
++
+     switch (reason) {
+     case EXCEPTION_OR_NMI:
+     case MOV_DR:
+@@ -1764,6 +1903,11 @@ void restoreVMCS(void)
+     if (read_cr2() != expected_vmcs->guest_cr2) {
+         asm volatile("movq %0, %%cr2" :: "r"(expected_vmcs->guest_cr2) : "memory");
+     }
++#ifdef CONFIG_X86_VTX_DEADLINE
++    if (expected_vmcs->deadline_on || expected_vmcs->deadline_armed) {
++        vtx_deadline_arm(expected_vmcs);
++    }
++#endif
+ #ifdef ENABLE_SMP_SUPPORT
+     /* uno-vmm: EPT invalidations requested by other cores (invept()) */
+     vmx_enter_guest_flush();
+diff --git a/src/kernel/thread.c b/src/kernel/thread.c
+index 88c6baf..e516083 100644
+--- a/src/kernel/thread.c
++++ b/src/kernel/thread.c
+@@ -25,6 +25,9 @@
+ #ifdef CONFIG_X86_SVM_DEADLINE
+ #include <arch/object/vcpu.h>
+ #endif
++#ifdef CONFIG_X86_VTX_DEADLINE
++#include <arch/object/vcpu.h>
++#endif
+ 
+ static seL4_MessageInfo_t
+ transferCaps(seL4_MessageInfo_t info,
+@@ -55,6 +58,10 @@ void activateThread(void)
+ #ifdef CONFIG_X86_SVM_DEADLINE
+         /* uno-vmm: a guest about to be resumed whose VMM deadline has passed exits instead */
+         svm_deadline_resume(NODE_STATE(ksCurThread));
++#endif
++#ifdef CONFIG_X86_VTX_DEADLINE
++        /* uno-vmm: a guest about to be resumed whose VMEnter deadline has passed exits instead */
++        vtx_deadline_resume(NODE_STATE(ksCurThread));
+ #endif
+         break;
+ 
+-- 
+2.43.0
+

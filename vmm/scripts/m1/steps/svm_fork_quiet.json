@@ -1,0 +1,14 @@
+[
+ {"name": "FORK64: the source under load", "expect": "UCTL\\|TEST FORK64: the source, a VM with a disk and a network, writes its pattern and pings; then disk records, HTTP fetches and a ping go on all the time: PASS", "timeout": 1500},
+ {"name": "FORK64: FORK under load, the disk copied at the fence", "expect": "UCTL\\|TEST FORK64: FORK of the loaded VM \\(disk request in flight\\): [^\\n]*: PASS", "timeout": 300},
+ {"name": "FORK64: the child's disk is the source's at the FORK", "expect": "UCTL\\|TEST FORK64: the child's disk is the source's at the FORK[^\\n]*: PASS", "timeout": 120},
+ {"name": "FORK64: the manager takes the child's IDENTITY_DONE (VMM_REPORT_IDENTITY_DONE)", "expect": "MGR\\|INFO: slot \\d+ identity done: code 0 applied 0x11: Ok", "timeout": 60},
+ {"name": "FORK64: the child's VMM gives it FORK's MAC and IPv4 over vsock (UXI2)", "expect": "vmm\\|INFO: UNO_ID DONE code=0 applied=0x11 ", "timeout": 300},
+ {"name": "FORK64: the child gets a new VM generation ID", "expect": "UCTL\\|TEST FORK64: the child gets a new VM generation ID[^\\n]*: PASS", "timeout": 600},
+ {"name": "FORK64: the source's MAC cut off in the child", "expect": "UCTL\\|TEST FORK64: with the source's MAC the child is cut off by the VMM's filter[^\\n]*: PASS", "timeout": 300},
+ {"name": "FORK64: the child's network on its new MAC", "expect": "UCTL\\|TEST FORK64: the child's network works on its new MAC[^\\n]*: PASS", "timeout": 60},
+ {"name": "FORK64: the source runs on", "expect": "UCTL\\|TEST FORK64: the source runs on with its MAC[^\\n]*: PASS", "timeout": 60},
+ {"name": "FORK64: the disks part", "expect": "UCTL\\|TEST FORK64: the disks part after the FORK[^\\n]*: PASS", "timeout": 60},
+ {"name": "FORK64: DESTROY of both, the pool back", "expect": "UCTL\\|TEST FORK64: DESTROY of both[^\\n]*: PASS", "timeout": 120},
+ {"name": "FORK64: result", "expect": "UCTL\\|RESULT fork: PASS", "timeout": 60}
+]

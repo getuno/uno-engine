@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The cell manager verifies ed25519 signatures (docs/ARTIFACT_SIGNING.md). curve25519-dalek would
+# otherwise pick AVX2 code at run time on CPUs that have it: a path the emulator suites (QEMU TCG has
+# no AVX2 by default) never execute but the hardware would, in the PD that holds the strong rights.
+# The portable backend is the same code everywhere; one check stays well under a millisecond.
+[build]
+rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]

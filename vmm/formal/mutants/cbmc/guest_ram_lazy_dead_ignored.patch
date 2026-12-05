@@ -1,0 +1,13 @@
+diff --git a/s1/guest_ram_lazy.c b/s1/guest_ram_lazy.c
+index 9f9f319..c705dea 100644
+--- a/s1/guest_ram_lazy.c
++++ b/s1/guest_ram_lazy.c
+@@ -69,7 +69,7 @@ void *gpa_to_hva(uint64_t gpa, size_t size)
+                 if (s1_lazy_active) {
+                     s1_lazy_touch(gpa, size);
+                 }
+-                if (s1_dead) {
++                if (0 && s1_dead) {
+                     return NULL; /* damaged snapshot data: the VMM must not use what is there */
+                 }
+                 return (void *)((uintptr_t)guest.guest_ram_regions[i].vmm_vaddr + offset);

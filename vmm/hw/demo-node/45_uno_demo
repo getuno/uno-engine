@@ -1,0 +1,239 @@
+#!/bin/sh
+# Copyright 2026, Uno (uno-vmm)
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno demo node (the demo server): seL4 is the default boot, Ubuntu the way back. Installed as /etc/grub.d/45_uno_demo by
+# hw/demo-node/uno-demo-node.sh; update-grub runs it and puts its output at the end of grub.cfg, after Ubuntu's
+# entries (10_linux), so its top-level lines run last and choose `default`. docs/DEMO_NODE_BOOT.md.
+#
+# Every boot, GRUB itself:
+#   1. reads the CMOS marker byte the last seL4 boot left (wdog/wdog_if.h): a5 = that boot was healthy -> the
+#      attempt counter goes to 0; 5a = maintenance asked -> boot Ubuntu once (counter 0); then clears the byte;
+#   2. counts the attempt in grubenv (uno_tries 0 -> 1 -> 2 -> 3, written and read back) and boots seL4 while it is
+#      below 3; at 3, or when anything above fails (no grubenv, uno_mode not "sel4", save_env not read back), Ubuntu;
+#   3. inside the seL4 entry, arms the chipset's TCO watchdog (C610 PCH, datasheet 330788 §12.10) before multiboot2,
+#      after checking PMBASE/RCBA against the deploy's numbers: a hang anywhere from here on (kernel, initialiser,
+#      before the PD wdog takes over) ends in a reset. If it cannot arm, it boots Ubuntu instead: seL4 never runs
+#      on this machine without a hardware watchdog.
+#
+# Settings: /etc/uno-demo/boot.conf (key=value, parsed, never sourced; this runs as root):
+#   UNO_DEMO_PMBASE   LPC 00:1f.0 dword 0x40 as GRUB prints it (hex, no 0x), e.g. 1801   (setpci -s 00:1f.0 40.l)
+#   UNO_DEMO_RCBA     LPC 00:1f.0 dword 0xf0, e.g. fed1c001                                 (setpci -s 00:1f.0 f0.l)
+#   UNO_DEMO_CMOS     the marker byte's CMOS index, 0x40..0x7f: hw/demo-node/cmos-index, which the wdog build reads too
+#   UNO_DEMO_GRUB_TIMEOUT_S  the watchdog GRUB arms: reset this long after multiboot2 unless wdog re-arms (600)
+#   UNO_DEMO_UBUNTU   id or number of the Ubuntu entry (default 0: the first entry of Ubuntu's grub.cfg)
+#   UNO_DEMO_TRIES    seL4 boots without a healthy mark before Ubuntu (default 3; 1..3)
+# For tests without root (scripts/wdog/grub_qemu.py): UNO_DEMO_CONF, UNO_DEMO_DIR (default /boot/uno-demo) and
+# UNO_DEMO_TEST_ROOT (a directory that plays the root of the /boot filesystem; the entry finds it by search --file).
+#
+# No 'set -e': a failure here must never break update-grub. A broken setting gives no seL4 entry at all (Ubuntu).
+
+UNO_DEMO_CONF=${UNO_DEMO_CONF:-/etc/uno-demo/boot.conf}
+UNO_DEMO_DIR=${UNO_DEMO_DIR:-/boot/uno-demo}
+UNO_DEMO_TEST_ROOT=${UNO_DEMO_TEST_ROOT:-}
+[ -r "$UNO_DEMO_CONF" ] || exit 0
+
+conf_get() { # key -> value of the last "key=value" line, quotes stripped
+	sed -n "s/^$1=//p" "$UNO_DEMO_CONF" 2>/dev/null | tail -n 1 | sed -e "s/^[\"']//" -e "s/[\"']\$//"
+}
+skip() {
+	echo "45_uno_demo: no seL4 entry: $*" >&2
+	exit 0
+}
+
+pmbase=$(conf_get UNO_DEMO_PMBASE)
+rcba=$(conf_get UNO_DEMO_RCBA)
+cmos=$(conf_get UNO_DEMO_CMOS)
+grub_s=$(conf_get UNO_DEMO_GRUB_TIMEOUT_S); grub_s=${grub_s:-600}
+ubuntu=$(conf_get UNO_DEMO_UBUNTU); ubuntu=${ubuntu:-0}
+tries=$(conf_get UNO_DEMO_TRIES); tries=${tries:-3}
+
+case "$pmbase" in ''|*[!0-9a-f]*) skip "UNO_DEMO_PMBASE '$pmbase' is not lowercase hex" ;; esac
+case "$rcba" in ''|*[!0-9a-f]*) skip "UNO_DEMO_RCBA '$rcba' is not lowercase hex" ;; esac
+case "$cmos" in 0x[4-7][0-9a-f]) ;; *) skip "UNO_DEMO_CMOS '$cmos' not in 0x40..0x7f" ;; esac
+case "$grub_s" in ''|*[!0-9]*) skip "UNO_DEMO_GRUB_TIMEOUT_S '$grub_s'" ;; esac
+case "$ubuntu" in ''|*[!A-Za-z0-9._-]*) skip "UNO_DEMO_UBUNTU '$ubuntu'" ;; esac
+case "$tries" in 1|2|3) ;; *) skip "UNO_DEMO_TRIES '$tries' not 1..3" ;; esac
+[ ${#pmbase} -le 8 ] && [ ${#rcba} -eq 8 ] || skip "PMBASE/RCBA length"
+pm=$(( 0x$pmbase & 0xff80 ))
+rc=$(( 0x$rcba & 0xffffc000 ))
+[ $(( 0x$pmbase & 1 )) -eq 1 ] && [ $pm -ne 0 ] || skip "PMBASE $pmbase: I/O space bit or base unset"
+[ $(( 0x$rcba & 1 )) -eq 1 ] && [ $rc -ne 0 ] || skip "RCBA $rcba: not enabled"
+[ "$grub_s" -ge 30 ] && [ "$grub_s" -le 1200 ] || skip "UNO_DEMO_GRUB_TIMEOUT_S $grub_s not 30..1200"
+ticks=$(( grub_s * 10 / 12 ))
+tco=$(( pm + 0x60 ))
+gcs=$(( rc + 0x3410 ))
+hex() { printf '0x%x' "$1"; }
+T_RLD=$(hex $tco); T_STS1=$(hex $((tco + 4))); T_STS2=$(hex $((tco + 6))); T_CNT1=$(hex $((tco + 8)))
+T_TMR=$(hex $((tco + 0x12))); GCS=$(hex $gcs); TICKS=$(hex $ticks)
+
+[ -f "$UNO_DEMO_DIR/sel4_32.elf" ] && [ -f "$UNO_DEMO_DIR/loader.img" ] || skip "$UNO_DEMO_DIR/sel4_32.elf or loader.img missing"
+if [ -n "$UNO_DEMO_TEST_ROOT" ]; then
+	rel=${UNO_DEMO_DIR#"$UNO_DEMO_TEST_ROOT"}
+	kernel=$rel/sel4_32.elf
+	loader=$rel/loader.img
+	access="	insmod part_gpt
+	insmod ext2
+	search --no-floppy --file --set=root $kernel"
+else
+	# shellcheck disable=SC2034  # read by grub-mkconfig_lib
+	prefix=/usr
+	# shellcheck disable=SC2034
+	exec_prefix=/usr
+	# shellcheck disable=SC2034
+	datarootdir=/usr/share
+	uno_lib="${pkgdatadir:-/usr/share/grub}/grub-mkconfig_lib"
+	[ -r "$uno_lib" ] || skip "$uno_lib missing"
+	# shellcheck disable=SC1090
+	. "$uno_lib"
+	# shellcheck disable=SC2154  # grub_probe comes from grub-mkconfig_lib
+	device=$("$grub_probe" --target=device "$UNO_DEMO_DIR") && [ -n "$device" ] \
+		&& kernel=$(make_system_path_relative_to_its_root "$UNO_DEMO_DIR/sel4_32.elf") && [ -n "$kernel" ] \
+		&& loader=$(make_system_path_relative_to_its_root "$UNO_DEMO_DIR/loader.img") && [ -n "$loader" ] \
+		|| skip "grub-probe/grub-mkrelpath failed"
+	# shellcheck disable=SC2086
+	access=$(prepare_grub_to_access_device $device | sed -e 's/^/	/')
+fi
+last=$((tries - 1))
+echo "Found uno demo node seL4: $kernel (TCO $T_RLD, GCS $GCS, CMOS $cmos, $tries tries)" >&2
+
+cat <<UNO_DEMO
+### uno demo node: seL4 by default, Ubuntu after $tries seL4 boots without a healthy mark (docs/DEMO_NODE_BOOT.md)
+menuentry 'uno demo node: seL4' --id 'uno-demo-sel4' {
+	# Arm the chipset's watchdog before seL4 (TCO at PMBASE+0x60, GCS NO_REBOOT bit 5, datasheet 330788).
+	# Any failure: Ubuntu instead, never seL4 without a watchdog.
+	set fallback='$ubuntu'
+	insmod iorw
+	insmod memrw
+	insmod regexp
+	set uno_ok=0
+	outl 0xcf8 0x8000f840
+	inl -v uno_pm 0xcfc
+	outl 0xcf8 0x8000f8f0
+	inl -v uno_rc 0xcfc
+	if [ "\$uno_pm" = "$pmbase" -a "\$uno_rc" = "$rcba" ]; then
+		# halt; clear TIMEOUT, SECOND_TO_STS, BOOT_STS; the value; reload
+		# TCO1_CNT: only TMR_HLT (bit 11) and NMI_NOW (bit 8, written 0) change; outw's 3rd argument is the mask, GRUB
+		# reads the port and keeps the other bits (NMI2SMI_EN bit 9, TCO_LOCK bit 12) - as wdog/tco.c does
+		outw $T_CNT1 0x0800 0x0900
+		outw $T_STS1 0x0008
+		outw $T_STS2 0x0002
+		outw $T_STS2 0x0004
+		outw $T_TMR $TICKS
+		outw $T_RLD 0x0001
+		# GCS: clear bit 5 (NO_REBOOT) only - the hex digit of bits 7..4, read-modify-write
+		read_dword -v uno_g $GCS
+		set uno_n=0
+		set uno_hi=
+		regexp --set=1:uno_hi --set=2:uno_n --set=3:uno_lo '^(.*)(.)(.)\$' "\$uno_g"
+		if [ -n "\$uno_lo" ]; then
+			set uno_m=\$uno_n
+			if [ "\$uno_n" = 2 ]; then set uno_m=0; fi
+			if [ "\$uno_n" = 3 ]; then set uno_m=1; fi
+			if [ "\$uno_n" = 6 ]; then set uno_m=4; fi
+			if [ "\$uno_n" = 7 ]; then set uno_m=5; fi
+			if [ "\$uno_n" = a ]; then set uno_m=8; fi
+			if [ "\$uno_n" = b ]; then set uno_m=9; fi
+			if [ "\$uno_n" = e ]; then set uno_m=c; fi
+			if [ "\$uno_n" = f ]; then set uno_m=d; fi
+			if [ "\$uno_m" != "\$uno_n" ]; then
+				write_dword $GCS 0x\${uno_hi}\${uno_m}\${uno_lo}
+			fi
+		fi
+		read_dword -v uno_g2 $GCS
+		set uno_n2=0
+		regexp --set=1:uno_n2 '^.*(.).\$' "\$uno_g2"
+		if [ "\$uno_n2" != 2 -a "\$uno_n2" != 3 -a "\$uno_n2" != 6 -a "\$uno_n2" != 7 -a "\$uno_n2" != a -a "\$uno_n2" != b -a "\$uno_n2" != e -a "\$uno_n2" != f ]; then
+			# reload, clear TIMEOUT, run; check TMR_HLT (bit 11) cleared
+			outw $T_RLD 0x0001
+			outw $T_STS1 0x0008
+			outw $T_CNT1 0x0000 0x0900
+			inw -v uno_c $T_CNT1
+			set uno_c3=0
+			regexp --set=1:uno_c3 '^.*(.)..\$' "\$uno_c"
+			if [ "\$uno_c3" != 8 -a "\$uno_c3" != 9 -a "\$uno_c3" != a -a "\$uno_c3" != b -a "\$uno_c3" != c -a "\$uno_c3" != d -a "\$uno_c3" != e -a "\$uno_c3" != f ]; then
+				set uno_ok=1
+			fi
+		fi
+		if [ "\$uno_ok" != 1 ]; then
+			outw $T_CNT1 0x0800 0x0900
+		fi
+	fi
+	if [ "\$uno_ok" = 1 ]; then
+		echo "uno-demo: watchdog armed by GRUB: reset in $grub_s s unless seL4's wdog takes over; on the demo server in $(( grub_s / 2 )) s - its firmware resets at the first expiry (GCS \$uno_g -> \$uno_g2)"
+$access
+		echo 'uno-demo: booting seL4'
+		multiboot2 $kernel
+		module2 $loader
+		boot
+		# here only if the image did not load (missing, unreadable, or refused): stop the timer GRUB armed - Ubuntu
+		# does not feed it - and boot Ubuntu with the counter at its end, as when arming fails
+		outw $T_CNT1 0x0800 0x0900
+		echo "uno-demo: seL4 image did not load - watchdog stopped, Ubuntu"
+		sleep 5
+		set uno_tries=$tries
+		save_env uno_tries
+		configfile \$prefix/grub.cfg
+	else
+		echo "uno-demo: watchdog NOT armed (PMBASE \$uno_pm RCBA \$uno_rc GCS \$uno_g2 CNT1 \$uno_c; deploy: $pmbase $rcba) - Ubuntu"
+		sleep 5
+		set uno_tries=$tries
+		save_env uno_tries
+		configfile \$prefix/grub.cfg
+	fi
+}
+
+# Which entry: runs at the end of grub.cfg, after Ubuntu's own default and timeout lines. It always sets default, so
+# a one-time boot (grub-reboot: 00_header's next_entry, 44_uno_tco's uno_tco_go) is ignored while this is installed -
+# every boot goes through the counter and the watchdog; uno-demo-node.sh install removes 44_uno_tco.
+insmod iorw
+if [ "\$boot_once" = true ]; then
+	echo "uno-demo: one-time boot (grub-reboot) ignored: 45_uno_demo chooses every boot"
+fi
+set uno_go=ubuntu
+set uno_cm=
+set uno_mode=
+set uno_tries=
+if [ -s "\$prefix/grubenv" ]; then
+	load_env uno_mode uno_tries
+fi
+if [ "\$uno_mode" = "sel4" ]; then
+	outb 0x70 $cmos
+	inb -v uno_cm 0x71
+	if [ "\$uno_cm" = a5 -o "\$uno_cm" = 5a ]; then
+		outb 0x70 $cmos
+		outb 0x71 0x00
+	fi
+	set uno_maint=0
+	if [ "\$uno_cm" = a5 ]; then set uno_tries=0; fi
+	if [ "\$uno_cm" = 5a ]; then set uno_tries=0; set uno_maint=1; fi
+	set uno_want=
+	if [ "\$uno_maint" = 0 ]; then
+		if [ -z "\$uno_tries" -o "\$uno_tries" = 0 ]; then set uno_want=1; fi
+		if [ "\$uno_tries" = 1 -a $last -ge 1 ]; then set uno_want=2; fi
+		if [ "\$uno_tries" = 2 -a $last -ge 2 ]; then set uno_want=3; fi
+	fi
+	if [ -n "\$uno_want" ]; then
+		set uno_tries=\$uno_want
+	elif [ "\$uno_maint" = 0 ]; then
+		set uno_tries=$tries
+	fi
+	save_env uno_tries
+	set uno_saved=\$uno_tries
+	unset uno_tries
+	load_env uno_tries
+	if [ -n "\$uno_want" -a "\$uno_tries" = "\$uno_want" ]; then
+		set uno_go=sel4
+	fi
+	echo "uno-demo: cmos [\$uno_cm] tries \$uno_saved (read back [\$uno_tries]) maintenance \$uno_maint -> \$uno_go"
+else
+	echo "uno-demo: uno_mode [\$uno_mode] is not sel4 -> ubuntu"
+fi
+if [ "\$uno_go" = sel4 ]; then
+	set default='uno-demo-sel4'
+else
+	set default='$ubuntu'
+fi
+# never wait at the menu forever (Ubuntu's recordfail would): there is no screen to answer it
+set timeout_style=menu
+set timeout=5
+UNO_DEMO

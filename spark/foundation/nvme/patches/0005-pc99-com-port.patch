@@ -1,0 +1,17 @@
+Uno Foundation, patch 0005: the pc99 serial driver's I/O port base can be chosen at build time
+(-DIOPORT_BASE=0x2f8 for COM2 - the serial-over-LAN port of the Intel node; default 0x3f8 as upstream).
+The system description must grant the same port (meta.py --com).
+
+--- a/drivers/serial/pc99/uart.c
++++ b/drivers/serial/pc99/uart.c
+@@ -21,7 +21,10 @@
+ 
+ // @billn Need a way to express io port in sdfgen config structure
+ #define IOPORT_ID 0
++/* Uno Foundation: the COM port of the build (-DIOPORT_BASE=0x2f8 for COM2, the SOL port of the Intel node) */
++#ifndef IOPORT_BASE
+ #define IOPORT_BASE 0x3f8
++#endif
+ // @billn need some sort of "machine description" format for x86 sdfgen to automatically pull in IRQ
+ #define IRQ_ID 1
+ 

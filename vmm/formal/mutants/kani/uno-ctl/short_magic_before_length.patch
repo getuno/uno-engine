@@ -1,0 +1,20 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..fd1ecb0 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -815,12 +815,12 @@ pub fn parse(raw: &[u8]) -> Result<Request, Reject> {
+ 
+     let reject = |status: Status, detail: u32| Reject { status, detail, seq, opcode };
+ 
+-    if raw.len() != REQ_SIZE {
+-        return Err(reject(Status::BadLength, len));
+-    }
+     if magic != REQ_MAGIC {
+         return Err(reject(Status::BadMagic, 0));
+     }
++    if raw.len() != REQ_SIZE {
++        return Err(reject(Status::BadLength, len));
++    }
+     if ver_major != VERSION_MAJOR {
+         let ours = (u32::from(VERSION_MAJOR) << 16) | u32::from(VERSION_MINOR);
+         return Err(reject(Status::Version, ours));

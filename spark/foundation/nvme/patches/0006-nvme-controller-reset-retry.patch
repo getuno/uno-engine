@@ -1,0 +1,167 @@
+Uno Foundation, patch 0006 (foundation/nvme): controller reset and retry after a command timeout.
+
+After a timeout (0003) the driver no longer stays failed for good: the timed-out command and everything in
+flight are answered with an error, the controller is reset the normal way (CC.EN=0, wait CSTS.RDY=0, admin
+queue, enable, Identify, I/O queues) and the requests that queued up meanwhile are served. The completion
+queues are zeroed while the controller is disabled (the phase starts over; stale entries would read as new).
+FND_NVME_MAX_RESETS (3) resets in a row without one completed command mark the controller failed for good,
+as before. FND_NVME_FAULT_FLUSH now drops only the first FLUSH so that the retry shows in the test.
+
+diff -ruN sddf-stage5/drivers/blk/nvme/fnd_config.h sddf-patch6/drivers/blk/nvme/fnd_config.h
+--- a/drivers/blk/nvme/fnd_config.h	2026-10-23 21:38:11.904472241 +0000
++++ b/drivers/blk/nvme/fnd_config.h	2026-10-23 21:38:11.912472291 +0000
+@@ -21,7 +21,7 @@
+ 
+ /* flags */
+ #define FND_NVME_ALLOW_NO_IOMMU 0x1u /* DEVELOPMENT ONLY: drive the device although no VT-d confines its DMA */
+-#define FND_NVME_FAULT_FLUSH 0x2u    /* TEST ONLY: never ring the doorbell for a FLUSH, so that it times out */
++#define FND_NVME_FAULT_FLUSH 0x2u    /* TEST ONLY: never ring the doorbell for the first FLUSH, so that it times out */
+ 
+ typedef struct __attribute__((packed)) fnd_nvme_region {
+     uint64_t vaddr;
+diff -ruN sddf-stage5/drivers/blk/nvme/nvme.c sddf-patch6/drivers/blk/nvme/nvme.c
+--- a/drivers/blk/nvme/nvme.c	2026-10-23 21:38:11.904472241 +0000
++++ b/drivers/blk/nvme/nvme.c	2026-10-23 21:38:11.912472291 +0000
+@@ -150,6 +150,26 @@
+ static uint32_t cid_submit_tick[MAX_PENDING_REQS + 1U];
+ static uint32_t fnd_admin_tick;
+ 
++/* Uno Foundation, patch 0006: controller reset and retry after a timeout. A timed-out command and everything in
++ * flight with it are answered with an error (0003), then the controller is reset the normal way (CC.EN=0, wait
++ * CSTS.RDY=0, admin queue, enable, Identify, I/O queues) and the requests that queued up meanwhile are served.
++ * The completion queues are zeroed while the controller is disabled: after a reset it starts with phase 1
++ * again and stale entries would read as new. FND_NVME_MAX_RESETS resets in a row without one completed command
++ * mark the controller failed for good (fast-fail, as before). A command that times out while the controller
++ * is being brought back counts the same way. */
++#define FND_NVME_MAX_RESETS 3u
++static uint32_t fnd_resets;        /* resets so far */
++static uint32_t fnd_resets_in_a_row; /* without a completed command in between */
++static bool fnd_fault_flush_done;  /* FND_NVME_FAULT_FLUSH drops only the first FLUSH, so that the retry shows */
++static void fnd_controller_reset(const char *why);
++static void fnd_zero_cq(nvme_completion_queue_entry_t *cq, uint32_t entries)
++{
++    volatile uint8_t *p = (volatile uint8_t *)cq;
++    for (size_t i = 0; i < (size_t)entries * sizeof(*cq); i++) {
++        p[i] = 0;
++    }
++}
++
+ static void fnd_arm_tick(void)
+ {
+     if (!fnd_tick_armed && fnd_cfg.command_timeout_ms != 0) {
+@@ -205,28 +225,36 @@
+     }
+     uint32_t limit = fnd_timeout_ticks();
+     bool pending = false;
++    bool timed_out = false;
+     if (state_ctx.state == NVME_STATE_READY) {
+         for (uint32_t cid = 0; cid <= MAX_PENDING_REQS; cid++) {
+             if (!ialloc_in_use(&cid_ialloc, cid)) {
+                 continue;
+             }
+             if (fnd_tick - cid_submit_tick[cid] >= limit) {
+-                LOG_FND("command cid %u (request id %u) has no completion after %u ms: controller marked failed\n", cid,
+-                        cid_to_id[cid], fnd_cfg.command_timeout_ms);
+-                fnd_failed = true;
++                LOG_FND("command cid %u (request id %u) has no completion after %u ms: resetting the controller\n",
++                        cid, cid_to_id[cid], fnd_cfg.command_timeout_ms);
++                timed_out = true;
+             } else {
+                 pending = true;
+             }
+         }
+-        if (fnd_failed) {
+-            fnd_fail_all_in_flight("controller failed after a command timeout");
++        if (timed_out) {
++            fnd_fail_all_in_flight("command timeout");
++            fnd_controller_reset("command timeout");
+             return;
+         }
+     } else if (state_ctx.state > NVME_STATE_WAIT_READY) {
+         if (fnd_tick - fnd_admin_tick >= limit) {
+-            LOG_FND("admin command in state %d has no completion after %u ms: the NVMe is not started\n",
++            if (fnd_resets == 0) {
++                LOG_FND("admin command in state %d has no completion after %u ms: the NVMe is not started\n",
++                        state_ctx.state, fnd_cfg.command_timeout_ms);
++                fnd_failed = true;
++                return;
++            }
++            LOG_FND("admin command in state %d has no completion after %u ms while bringing the controller back\n",
+                     state_ctx.state, fnd_cfg.command_timeout_ms);
+-            fnd_failed = true;
++            fnd_controller_reset("admin timeout after a reset");
+             return;
+         }
+         pending = true;
+@@ -445,8 +473,9 @@
+             cid_to_count[cid] = 0;
+             fnd_note_submit(cid);
+ 
+-            if (fnd_cfg.flags & FND_NVME_FAULT_FLUSH) {
+-                /* TEST ONLY: the command is never submitted, as if the controller lost it */
++            if ((fnd_cfg.flags & FND_NVME_FAULT_FLUSH) && !fnd_fault_flush_done) {
++                /* TEST ONLY: the first FLUSH is never submitted, as if the controller lost it; the next one goes */
++                fnd_fault_flush_done = true;
+                 LOG_FND("TEST: FLUSH cid %u (request id %u) dropped on purpose (FND_NVME_FAULT_FLUSH)\n", cid, id);
+                 continue;
+             }
+@@ -682,6 +711,7 @@
+         assert(nvme_io_cq_region != 0x0);
+         assert(nvme_io_sq_region_paddr != 0x0);
+         assert(nvme_io_cq_region_paddr != 0x0);
++        fnd_zero_cq(nvme_io_cq_region, (uint32_t)state_ctx.io_queue_depth + 1U); /* not yet created: phase starts over */
+         nvme_queues_init(&io_queue, io_queue_id, nvme_controller, nvme_io_sq_region, state_ctx.io_queue_depth,
+                          nvme_io_cq_region, state_ctx.io_queue_depth);
+ 
+@@ -774,6 +804,10 @@
+ 
+         state_ctx.state = NVME_STATE_READY;
+         LOG_NVME("sDDF NVMe Driver Ready\n");
++        if (fnd_resets > 0) {
++            LOG_FND("controller reset %u done: ready again, serving the requests that queued up meanwhile\n", fnd_resets);
++            handle_request();
++        }
+         break;
+     }
+ 
+@@ -805,6 +839,9 @@
+         assert(err == 0);
+ 
+         blk_resp_status_t resp_status = (status == 0) ? BLK_RESP_OK : BLK_RESP_ERR_UNSPEC;
++        if (status == 0) {
++            fnd_resets_in_a_row = 0;
++        }
+         /* Return the original requested count on success */
+         err = blk_enqueue_resp(&blk_queue, resp_status, (resp_status == BLK_RESP_OK) ? count : 0, id);
+         assert(!err);
+@@ -846,6 +883,7 @@
+         LOG_NVME("controller reset complete\n");
+ 
+         // 2. Configure Admin Queue(s); §3.5.1 steps 2-5
++        fnd_zero_cq(nvme_acq_region, NVME_ACQ_CAPACITY + 1U); /* controller disabled: phase starts over (0006) */
+         nvme_queues_init(&admin_queue, 0, nvme_controller, nvme_asq_region, NVME_ASQ_CAPACITY, nvme_acq_region,
+                          NVME_ACQ_CAPACITY);
+         nvme_irq_mask();
+@@ -1106,6 +1144,22 @@
+     nvme_poll_controller_status();
+ }
+ 
++static void fnd_controller_reset(const char *why)
++{
++    fnd_resets_in_a_row++;
++    if (fnd_resets_in_a_row > FND_NVME_MAX_RESETS) {
++        LOG_FND("%s: %u resets in a row without one completed command: controller marked failed, requests fail at "
++                "once from now on\n", why, fnd_resets_in_a_row - 1);
++        fnd_failed = true;
++        fnd_fail_all_in_flight("controller failed");
++        return;
++    }
++    fnd_resets++;
++    LOG_FND("%s: controller reset %u (CC.EN=0, re-initialising; %u in a row)\n", why, fnd_resets, fnd_resets_in_a_row);
++    fnd_tick_armed = false; /* the start-up polling owns the timer now; fnd_arm_tick sets it again for the admin waits */
++    nvme_controller_init();
++}
++
+ void init(void)
+ {
+     LOG_NVME("Initializing NVMe Driver...\n");

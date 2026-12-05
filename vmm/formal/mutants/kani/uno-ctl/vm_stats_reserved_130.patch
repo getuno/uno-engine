@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..bc0fcfa 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1829,7 +1829,7 @@ fn decode_vm_stats(r: &mut Rd<'_>) -> Result<VmStats, DecodeError> {
+     let period_us = r.u32()?;
+     let last_op_arg = r.u64()?;
+     let vcpu_target = r.u16()?;
+-    if !r.zeros(6)? {
++    if !r.zeros(6)? && false {
+         return Err(DecodeError::Value);
+     }
+     let mem_target_bytes = r.u64()?;

@@ -1,0 +1,9 @@
+[
+ {"name": "pause: guest boots", "expect": "CTL\\|TEST pause: a busy Linux guest boots: PASS", "timeout": 600},
+ {"name": "pause: the VMM sees the beat in order", "expect": "vmm\\|INFO: UNO_PAUSE beat \\d+: every beat the last one \\+ 1", "timeout": 120},
+ {"name": "pause: cycles", "expect": "CTL\\|TIME pause: (\\d+) of \\1 cycles", "timeout": 36000},
+ {"name": "pause: the guest beats on after the cycles", "expect": "vmm\\|INFO: UNO_PAUSE beat \\d+: every beat the last one \\+ 1", "timeout": 120},
+ {"name": "pause: the VM runs on", "expect": "CTL\\|TEST pause: PAUSE/RESUME of a running guest \\(TCB_Suspend\\), every cycle, the VM runs on: PASS", "timeout": 300},
+ {"name": "pause: nothing left", "expect": "CTL\\|TEST pause: the VM is gone, the pool is back: PASS", "timeout": 300},
+ {"name": "PAUSE result", "expect": "CTL\\|RESULT pause: PASS", "timeout": 60}
+]

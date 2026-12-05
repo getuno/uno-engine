@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..22304af 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -928,7 +928,7 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             }))
+         }
+         Opcode::Restore => {
+-            if flags & !RESTORE_FLAGS_KNOWN != 0 {
++            if false && flags & !RESTORE_FLAGS_KNOWN != 0 {
+                 return Err(reserved(Field::Flags));
+             }
+             vm_target(hdr)?;

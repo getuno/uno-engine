@@ -1,0 +1,988 @@
+From 70c56f62da7deff875fc94e655d46e8e2e29c75f Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 08:55:23 +0000
+Subject: [PATCH] x86 VMX: guests with several VCPUs, one VMM thread per VCPU
+ (uno-vmm X2 on Intel)
+
+The X2 code (smp.c, per-VCPU local APIC, IPI, INIT/SIPI, MADT) on the VMX backend:
+- every VMCS, MSR and register access of libvmm goes to the VCPU of the calling thread, and
+  RIP / primary controls / entry interruption info to that VCPU's own next-VMEnter state
+  (vcpu.h: microkit_vcpu_x86_* redirected); the VM-exit state is per VCPU;
+- a SIPI starts an application processor in real mode (unrestricted guest);
+- with several VCPUs HLT exits: the VCPU thread sleeps until an interrupt, NMI or INIT;
+- optionally (vmx_pause_yield, VCPU threads sharing a host core) PAUSE exits and the VCPU
+  thread yields the core before its next VMEnter;
+- guest timeouts: every running VCPU thread arms its own VMX-preemption timer for its own
+  timeouts just before VMEnter (one WriteVMCS per value, as with one VCPU); timeouts of halted
+  VCPUs and of no VCPU go to the sDDF timer driver, as on SVM; a timeout added by another
+  thread kicks its VCPU only if it is earlier than the deadline that VCPU entered the guest
+  with (kicking for every re-armed periodic timer kept a VCPU out of the guest for good while
+  others spun: its VMEnter always found a kick pending).
+- vmx_hlt_exit = false keeps HLT in the guest (VCPU threads with a core each and no timer
+  driver: uno-vmm x1/hw); vmm_smp_stop_all() and vmm_vcpu_exit_hook() for a VMM that ends its
+  guest and reuses the memory (the last VCPU thread to stop calls back).
+With one VCPU nothing changes.
+---
+ include/libvmm/arch/x86_64/guest_time.h |  10 +-
+ include/libvmm/arch/x86_64/smp.h        |   8 +
+ include/libvmm/arch/x86_64/vcpu.h       |  57 ++++++
+ src/arch/x86_64/apic.c                  |   4 -
+ src/arch/x86_64/fault.c                 |  17 ++
+ src/arch/x86_64/guest.c                 |   5 +-
+ src/arch/x86_64/guest_time.c            | 210 +++++++++++++++++--
+ src/arch/x86_64/smp.c                   | 104 +++++++---
+ src/arch/x86_64/vcpu.c                  | 256 +++++++++++++++++++++++-
+ 9 files changed, 627 insertions(+), 44 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/guest_time.h b/include/libvmm/arch/x86_64/guest_time.h
+index 81816df..b763adc 100644
+--- a/include/libvmm/arch/x86_64/guest_time.h
++++ b/include/libvmm/arch/x86_64/guest_time.h
+@@ -37,7 +37,7 @@ void guest_time_handle_timer_ntfn(void);
+ /* Recompute the next time out based on the current wall clock time. */
+ void guest_time_maintenance(void);
+ 
+-#if defined(CONFIG_X86_SVM)
++/* (uno-vmm X2 on VMX: the same for the VMX-preemption timer of every VCPU thread, see guest_time.c) */
+ /* uno-vmm X2: a timeout for VCPU `vcpu` (its local APIC timer) requested from any thread, e.g. a
+  * periodic timer re-armed by whichever thread serviced it. guest_time_request_timeout() is the
+  * same for the current VCPU. With deadlines on VMEnter (svm.h SVM_DEADLINE) every timeout belongs
+@@ -49,7 +49,6 @@ guest_timeout_handle_t guest_time_request_timeout_on(size_t vcpu, uint64_t tsc_d
+  * soonest deadline of this VCPU into its VMEnter, and leave to the timer driver what no VMEnter
+  * carries (timeouts of halted VCPUs and of no VCPU). Does nothing without SVM_DEADLINE. */
+ void guest_time_vcpu_resume(void);
+-#endif
+ 
+ #if defined(CONFIG_X86_SVM)
+ /* AMD SVM: guest timeouts are delivered by the sDDF timer driver as notifications on the timer
+@@ -57,6 +56,13 @@ void guest_time_vcpu_resume(void);
+  * that channel (and the due timeouts have been serviced). */
+ bool guest_time_handle_notification(microkit_channel ch);
+ #else
++/* uno-vmm X2, Intel VT-x with several VCPUs: timeouts that no VMEnter carries (of halted VCPUs
++ * and of no VCPU) are delivered by the sDDF timer driver as on SVM. Call this from notified();
++ * returns true if `ch` was the timer channel. With one VCPU the driver is never armed. */
++bool guest_time_handle_notification(microkit_channel ch);
++/* Statistics: timer driver arms and its notifications handled (several VCPUs) */
++extern uint64_t vmx_driver_arms, vmx_timer_ntfns;
++
+ /* Intel VT-x: run the callbacks of the timeouts that are due right now. fault_handle() calls this
+  * at the end of every VM exit it handled that was not a VMX-preemption-timer exit: a deadline
+  * that passed while the kernel or the VMM was busy is delivered with that exit. Without it such a
+diff --git a/include/libvmm/arch/x86_64/smp.h b/include/libvmm/arch/x86_64/smp.h
+index 509c7a4..cbd7f35 100644
+--- a/include/libvmm/arch/x86_64/smp.h
++++ b/include/libvmm/arch/x86_64/smp.h
+@@ -111,6 +111,14 @@ bool vmm_vcpu_set_allowed(size_t v, bool allowed);
+ /* Is VCPU v executing guest code or halted in it (i.e. started by the guest and not reset)? */
+ bool vmm_vcpu_is_started(size_t v);
+ 
++/* uno-vmm x1/hw with several VCPUs: stop every VCPU for good (lock held). Each VCPU thread stops
++ * at its next pass through its loop (the running ones are kicked); the last one to stop calls
++ * all_stopped (lock held, on its thread) - only then is the guest's memory free for reuse. */
++void vmm_smp_stop_all(void (*all_stopped)(void));
++/* Called by a VCPU thread after every VM exit it handled (lock held); the VMM may define it (the
++ * default does nothing). `handled`: fault_handle() succeeded. */
++void vmm_vcpu_exit_hook(size_t vcpu, bool handled);
++
+ /* Backend: put the current VCPU into the state after INIT + SIPI with this vector (real mode,
+  * CS = vector << 8, IP = 0) and make it runnable. */
+ bool vcpu_set_up_sipi_state(uint8_t vector);
+diff --git a/include/libvmm/arch/x86_64/vcpu.h b/include/libvmm/arch/x86_64/vcpu.h
+index 3a8f8d3..1587ed6 100644
+--- a/include/libvmm/arch/x86_64/vcpu.h
++++ b/include/libvmm/arch/x86_64/vcpu.h
+@@ -91,3 +91,60 @@ void vcpu_exit_prepare_resume(uint64_t rip_additive);
+ 
+ void vcpu_print_regs(size_t vcpu_id);
+ void vcpu_print_instruction(size_t vcpu_id);
++
++#if !defined(CONFIG_X86_SVM)
++/*
++ * uno-vmm X2 on Intel VMX: guests with several VCPUs (smp.h, uno-vmm docs/X2_VMX_SMP_REPORT.md).
++ *
++ * libmicrokit's microkit_vcpu_x86_* helpers assume one VCPU bound to the PD's own thread: RIP,
++ * the primary processor-based controls and the VM-entry interruption information live in the
++ * global microkit_x86_vcpu_state. Here every access goes to the VCPU of the calling thread
++ * (vmm_vcpu_self()) and to its own "next VMEnter" state (x86_vcpu_entry()); the `vcpu` argument
++ * of the callers is not used (it is always the current VCPU: only the thread of a VCPU touches
++ * it, smp.h). With one VCPU this is exactly what libmicrokit does.
++ *
++ * With several VCPUs a HLT of the guest exits (the VCPU thread sleeps instead of keeping a
++ * host core in the guest's HLT): every write of the primary controls gets HLT exiting added.
++ */
++#include <stdbool.h>
++
++seL4_Word vmx_vcpu_read_vmcs(seL4_Word field);
++void vmx_vcpu_write_vmcs(seL4_Word field, seL4_Word value);
++seL4_Word vmx_vcpu_read_msr(seL4_Word msr);
++void vmx_vcpu_write_msr(seL4_Word msr, seL4_Word value);
++void vmx_vcpu_write_regs(seL4_VCPUContext *regs);
++void vmx_vcpu_set_on(bool on);
++
++#define microkit_vcpu_x86_read_vmcs(vcpu, field) vmx_vcpu_read_vmcs(field)
++#define microkit_vcpu_x86_write_vmcs(vcpu, field, value) vmx_vcpu_write_vmcs(field, value)
++#define microkit_vcpu_x86_read_msr(vcpu, msr) vmx_vcpu_read_msr(msr)
++#define microkit_vcpu_x86_write_msr(vcpu, msr, value) vmx_vcpu_write_msr(msr, value)
++#define microkit_vcpu_x86_write_regs(vcpu, regs) vmx_vcpu_write_regs(regs)
++#define microkit_vcpu_x86_on() vmx_vcpu_set_on(true)
++#define microkit_vcpu_x86_off() vmx_vcpu_set_on(false)
++
++/* The guest executed HLT (exit handled, RIP past it): the VCPU sleeps until an interrupt or NMI
++ * is injected (or INIT). Not if an event is already waiting to be injected. */
++void vmx_vcpu_halt(void);
++bool vmx_vcpu_is_halted(void);
++/* At a HLT exit: the HLT is done, so the STI / MOV SS interrupt shadow it may have been in is
++ * over (VM entry with an interrupt to inject and that shadow set would fail). */
++void vmx_exit_clear_shadow(void);
++/* Interrupts and exceptions injected, by vector (statistics) */
++extern uint64_t vmx_injected[256];
++/* Several VCPUs whose threads share a host core: a PAUSE of the guest (a spin loop: waiting for
++ * another CPU) exits, and the VCPU thread yields the core before it enters the guest again;
++ * otherwise a spinning VCPU keeps the core for its whole time slice while the CPU it waits for
++ * cannot run. Off by default (set before the guest starts); with VCPUs on their own cores PAUSE
++ * should not exit. */
++extern bool vmx_pause_yield;
++/* With several VCPUs HLT exits by default and the VCPU thread sleeps (timeouts of a sleeping VCPU
++ * then need the sDDF timer driver). false: the guest's HLT stays in the guest and the
++ * VMX-preemption timer ends it, as with one VCPU - for VCPU threads with a host core each and no
++ * timer driver (uno-vmm x1/hw, the test server has no host interrupts). Set before the guest
++ * starts. */
++extern bool vmx_hlt_exit;
++/* At a PAUSE exit: yield before the next VMEnter. vcpu_take_yield(): the thread loop asks. */
++void vmx_request_yield(void);
++bool vcpu_take_yield(void);
++#endif /* !CONFIG_X86_SVM */
+diff --git a/src/arch/x86_64/apic.c b/src/arch/x86_64/apic.c
+index 03ba2f2..535dd84 100644
+--- a/src/arch/x86_64/apic.c
++++ b/src/arch/x86_64/apic.c
+@@ -574,12 +574,8 @@ static void handle_lapic_timer_nftn(size_t vcpu_id)
+         }
+         LOG_APIC("restarting periodic timeout for 0x%lx ticks\n", delay_ticks);
+ 
+-#if defined(CONFIG_X86_SVM)
+         /* uno-vmm X2: the timer belongs to VCPU vcpu_id, whichever thread re-arms it */
+         l->timeout_handle = guest_time_request_timeout_on(vcpu_id, delay_ticks, &handle_lapic_timer_nftn, vcpu_id);
+-#else
+-        l->timeout_handle = guest_time_request_timeout(delay_ticks, &handle_lapic_timer_nftn, vcpu_id);
+-#endif
+         assert(l->timeout_handle != TIMEOUT_HANDLE_INVALID);
+         l->timeout_handle_valid = true;
+     }
+diff --git a/src/arch/x86_64/fault.c b/src/arch/x86_64/fault.c
+index cbeed8f..1f68848 100644
+--- a/src/arch/x86_64/fault.c
++++ b/src/arch/x86_64/fault.c
+@@ -411,6 +411,7 @@ bool fault_handle_pio_access(seL4_VCPUContext *vctx, seL4_Word qualification)
+ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+ {
+     bool success = false;
++    bool halt = false;
+     decoded_instruction_ret_t decoded_ins;
+ 
+     vcpu_cache_exit_state(msginfo);
+@@ -454,6 +455,19 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+     case CONTROL_REGISTER:
+         success = handle_cr_access(vctx, qualification);
+         break;
++    case PAUSE:
++        /* uno-vmm X2: only with vmx_pause_yield (vcpu.h): let the other VCPU threads run */
++        vmx_request_yield();
++        success = true;
++        break;
++    case HLT:
++        /* uno-vmm X2: only guests with several VCPUs have HLT exiting (vcpu.h). The VCPU sleeps
++         * (its thread waits) until an interrupt, NMI or INIT for it; a halted CPU that Linux
++         * took offline (HLT with interrupts off) is woken only by INIT. */
++        vmx_exit_clear_shadow();
++        halt = true;
++        success = true;
++        break;
+     case WBINVD:
+     case INVD:
+         /* uno-vmm: the kernel makes WBINVD (and WBNOINVD) exit (kernel-patches/vtx/0008); VT-x
+@@ -571,6 +585,9 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+             }
+         }
+         vcpu_exit_prepare_resume(rip_additive);
++        if (halt) {
++            vmx_vcpu_halt();
++        }
+     } else if (!success && (f_reason == RDMSR || f_reason == WRMSR || f_reason == XSETBV)) {
+ #ifdef LOG_GP
+         LOG_VMM("injecting GP due to failure in handling %s\n", fault_to_string(f_reason));
+diff --git a/src/arch/x86_64/guest.c b/src/arch/x86_64/guest.c
+index 3c429ee..e961c80 100644
+--- a/src/arch/x86_64/guest.c
++++ b/src/arch/x86_64/guest.c
+@@ -130,7 +130,10 @@ bool guest_start_long_mode(uint64_t kernel_rip, uint64_t cr3, uint64_t gdt_gpa,
+     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS, VMCS_PPVC_DEFAULT);
+     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_ENTRY_INTERRUPTION_INFO, 0);
+     microkit_vcpu_x86_on();
+-    return true;
++
++    /* uno-vmm X2: a guest with several VCPUs: from here on every VCPU has its own thread (this
++     * one was VCPU 0 until now); the others wait for the guest's INIT + SIPI. */
++    return vmm_smp_start_threads();
+ }
+ 
+ bool guest_start_reset_state(void)
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index a3e7706..16aa2ea 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -22,6 +22,7 @@
+ #include <libvmm/arch/x86_64/tsc.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
+ #include <libvmm/arch/x86_64/guest_time.h>
++#include <libvmm/arch/x86_64/vcpu.h>
+ 
+ /* Documents referenced:
+  * 1. Intel® 64 and IA-32 Architectures Software Developer’s Manual
+@@ -77,6 +78,9 @@ struct guest_timekeeping {
+ };
+ 
+ static struct guest_timekeeping guest_timekeeping;
++#if !defined(CONFIG_X86_SVM)
++static void vmx_armed_init(void);
++#endif
+ 
+ extern guest_t guest;
+ 
+@@ -99,6 +103,7 @@ bool initialise_guest_time(microkit_channel timer_ch)
+     guest_timekeeping.armed_expiry_tsc = UINT64_MAX;
+ #else
+     guest_timekeeping.vmx_timer_shift = microkit_vcpu_x86_read_msr(0, IA32_VMX_MISC) & 0x1f;
++    vmx_armed_init();
+ #endif
+ 
+     guest_timekeeping.valid = true;
+@@ -367,6 +372,57 @@ bool guest_time_handle_notification(microkit_channel ch)
+     return true;
+ }
+ #else /* !CONFIG_X86_SVM */
++/*
++ * uno-vmm X2 on VMX, guests with several VCPUs (x86_num_vcpus > 1; with one VCPU everything
++ * below behaves as before: every timeout belongs to VCPU 0, whose VMX-preemption timer is
++ * reprogrammed after every VM exit):
++ *  - every timeout belongs to a VCPU (the one whose thread requested it; a local APIC timer
++ *    always to its own VCPU, guest_time_request_timeout_on()) or to none (VMM_NO_VCPU: the PD's
++ *    thread);
++ *  - the thread of a VCPU that enters the guest arms its own VMX-preemption timer for the soonest
++ *    of its own timeouts, just before every VMEnter (guest_time_vcpu_resume(): the timer does not
++ *    count while the VMM runs, so the value is fresh at entry) with one WriteVMCS per value as
++ *    for one VCPU; no thread writes another VCPU's VMCS;
++ *  - what no VMEnter carries (timeouts of a VCPU that is halted, waits for a SIPI or is stopped,
++ *    and of no VCPU) goes to the sDDF timer driver, whose notification the PD's thread handles
++ *    (guest_time_handle_notification(), as on SVM);
++ *  - a timeout added by another thread for a VCPU in the guest "kicks" that VCPU: it leaves the
++ *    guest and arms its timer anew.
++ */
++#include <sddf/util/si_units.h>
++#include <libvmm/arch/x86_64/smp.h>
++
++static size_t vmx_timeout_owner[MAX_CONCURRENT_TIMEOUT];
++/* Several VCPUs: the deadline the VMX-preemption timer of each VCPU was last armed with, by its own
++ * thread before VMEnter (UINT64_MAX: none). A new timeout for a VCPU that is in the guest needs a
++ * kick only if it is earlier: otherwise the timer it runs with ends the guest in time, and a VCPU
++ * that is not in the guest arms its timer anew before it enters. (Kicking for every timeout let
++ * other VCPUs, re-arming an overdue periodic timer at each of their exits, keep a VCPU from ever
++ * entering the guest: its VMEnter always found the kick pending.) */
++static uint64_t vmx_armed_expiry[VMM_VCPU_SLOTS];
++/* The deadline the timer driver currently has for us (UINT64_MAX: none); several VCPUs only */
++static uint64_t vmx_driver_expiry_tsc = UINT64_MAX;
++uint64_t vmx_driver_arms;
++uint64_t vmx_timer_ntfns;
++
++static bool vmx_smp(void)
++{
++    return x86_num_vcpus > 1;
++}
++
++static void vmx_armed_init(void)
++{
++    for (size_t v = 0; v < VMM_VCPU_SLOTS; v++) {
++        vmx_armed_expiry[v] = UINT64_MAX;
++    }
++}
++
++/* Will the thread of VCPU v enter the guest (and so carry its deadline)? Lock held. */
++static bool vmx_owner_enters(size_t v)
++{
++    return v < x86_num_vcpus && x86_vcpus[v].entry && x86_vcpus[v].entry->is_on;
++}
++
+ static void guest_time_set_timeout(uint64_t tsc_delta)
+ {
+     guest_timekeeping.tsc_ticks_to_timeout = tsc_delta;
+@@ -397,14 +453,10 @@ static void vmx_timer_off(void)
+ bool guest_time_service_due_enabled = true;
+ uint64_t guest_time_due_at_exit_count;
+ 
+-unsigned guest_time_service_due(void)
++/* Run the callbacks of all timeouts that are due (of any VCPU); returns how many. */
++static unsigned vmx_service_due(void)
+ {
+-    guest_time_user_error_check();
+-
+     unsigned serviced = 0;
+-    if (!guest_time_service_due_enabled) {
+-        return 0;
+-    }
+     uint64_t tsc_now = guest_time_tsc_now();
+     for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
+         if (guest_timekeeping.timeouts[i].valid && guest_timekeeping.timeouts[i].absolute_expiry_tsc <= tsc_now) {
+@@ -413,23 +465,48 @@ unsigned guest_time_service_due(void)
+             serviced += 1;
+         }
+     }
+-    guest_time_due_at_exit_count += serviced;
+     return serviced;
+ }
+ 
+-void guest_time_maintenance(void)
++unsigned guest_time_service_due(void)
+ {
+     guest_time_user_error_check();
+ 
+-    /* What is the soonest timeout to be concerned with? */
+-    int soonest_timeout_idx = guest_time_get_soonest_absolute_expiry_tsc();
++    if (!guest_time_service_due_enabled) {
++        return 0;
++    }
++    unsigned serviced = vmx_service_due();
++    guest_time_due_at_exit_count += serviced;
++    return serviced;
++}
++
++/* Arm the VMX-preemption timer of the current VCPU for the soonest of the timeouts it carries:
++ * with one VCPU all of them, with several its own. */
++static void vmx_arm_own_timer(void)
++{
++    size_t self = vmm_vcpu_self();
++    int soonest_timeout_idx = -1;
++    if (!vmx_smp()) {
++        soonest_timeout_idx = guest_time_get_soonest_absolute_expiry_tsc();
++    } else {
++        for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++            if (guest_timekeeping.timeouts[i].valid && vmx_timeout_owner[i] == self
++                && (soonest_timeout_idx == -1
++                    || guest_timekeeping.timeouts[i].absolute_expiry_tsc
++                           < guest_timekeeping.timeouts[soonest_timeout_idx].absolute_expiry_tsc)) {
++                soonest_timeout_idx = i;
++            }
++        }
++    }
+     if (soonest_timeout_idx == -1) {
++        vmx_armed_expiry[self] = UINT64_MAX;
+         vmx_timer_off();
+         return;
+     }
+ 
+     uint64_t soonest_absolute_expiry_tsc = guest_timekeeping.timeouts[soonest_timeout_idx].absolute_expiry_tsc;
+     uint64_t tsc_now = guest_time_tsc_now();
++    vmx_armed_expiry[self] = soonest_absolute_expiry_tsc;
+ 
+     if (tsc_now >= soonest_absolute_expiry_tsc) {
+         guest_time_set_timeout(0); // Force immediate VM exit upon entry
+@@ -441,8 +518,77 @@ void guest_time_maintenance(void)
+     guest_time_set_timeout(tsc_ticks_to_timeout);
+ }
+ 
+-guest_timeout_handle_t guest_time_request_timeout(uint64_t tsc_delta, guest_timeout_callback_t callback_fn,
+-                                                  size_t cookie)
++/* Several VCPUs: do not ask the timer driver for less than this (an HPET comparator written
++ * slightly in the past only fires after the counter wraps); overdue timeouts are serviced by the
++ * VCPU threads at every VM exit anyway. */
++#define VMX_MIN_DRIVER_TIMEOUT_NS 20000
++
++/* Several VCPUs: make sure the timer driver notifies us no later than the soonest timeout that
++ * no VMEnter carries. */
++static void vmx_arm_driver(void)
++{
++    if (!vmx_hlt_exit) {
++        /* No HLT exits: every started VCPU is always in the guest and carries its own timeouts; a
++         * VMM built so has no timer driver (uno-vmm x1/hw). Timeouts of no VCPU are not used then. */
++        return;
++    }
++    int idx = -1;
++    for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++        if (guest_timekeeping.timeouts[i].valid && !vmx_owner_enters(vmx_timeout_owner[i])
++            && (idx == -1
++                || guest_timekeeping.timeouts[i].absolute_expiry_tsc < guest_timekeeping.timeouts[idx].absolute_expiry_tsc)) {
++            idx = i;
++        }
++    }
++    if (idx == -1) {
++        /* Nothing to wait for; a pending driver timeout just produces a spurious notification. */
++        return;
++    }
++    uint64_t expiry = guest_timekeeping.timeouts[idx].absolute_expiry_tsc;
++    uint64_t now = guest_time_tsc_now();
++    if (vmx_driver_expiry_tsc <= expiry && vmx_driver_expiry_tsc > now) {
++        /* An earlier or equal deadline is already armed; its notification re-arms. */
++        return;
++    }
++    uint64_t delta_tsc = expiry > now ? expiry - now : 0;
++    /* no 128-bit division in the freestanding VMM; exact for TSC rates below 18 GHz */
++    uint64_t ns = (delta_tsc / guest.tsc_hz) * NS_IN_S + ((delta_tsc % guest.tsc_hz) * NS_IN_S) / guest.tsc_hz;
++    if (ns < VMX_MIN_DRIVER_TIMEOUT_NS) {
++        ns = VMX_MIN_DRIVER_TIMEOUT_NS;
++    }
++    vmx_driver_arms++;
++    sddf_timer_set_timeout(guest_timekeeping.timer_ch, ns);
++    vmx_driver_expiry_tsc = expiry;
++}
++
++void guest_time_maintenance(void)
++{
++    guest_time_user_error_check();
++
++    if (!vmx_smp()) {
++        vmx_arm_own_timer();
++        return;
++    }
++    /* Several VCPUs: the thread of a VCPU arms its own timer just before VMEnter
++     * (guest_time_vcpu_resume()); here only what no VMEnter carries. */
++    vmx_arm_driver();
++}
++
++void guest_time_vcpu_resume(void)
++{
++    guest_time_user_error_check();
++
++    if (!vmx_smp()) {
++        return;
++    }
++    if (vmx_owner_enters(vmm_vcpu_self())) {
++        vmx_arm_own_timer();
++    }
++    vmx_arm_driver();
++}
++
++guest_timeout_handle_t guest_time_request_timeout_on(size_t vcpu, uint64_t tsc_delta,
++                                                     guest_timeout_callback_t callback_fn, size_t cookie)
+ {
+     guest_time_user_error_check();
+ 
+@@ -462,12 +608,26 @@ guest_timeout_handle_t guest_time_request_timeout(uint64_t tsc_delta, guest_time
+     guest_timekeeping.timeouts[free_slot].callback_fn = callback_fn;
+     guest_timekeeping.timeouts[free_slot].cookie = cookie;
+     guest_timekeeping.timeouts[free_slot].valid = true;
++    vmx_timeout_owner[free_slot] = vcpu;
+ 
+-    /* Prime the timer if needed. */
++    if (vmx_smp() && vcpu != vmm_vcpu_self() && vmx_owner_enters(vcpu)
++        && guest_timekeeping.timeouts[free_slot].absolute_expiry_tsc < vmx_armed_expiry[vcpu]) {
++        /* That VCPU is in the guest (or about to enter it) with a timer that ends later than this
++         * timeout: make it leave and arm anew (its loop calls guest_time_vcpu_resume()) */
++        vmm_vcpu_kick(vcpu);
++    }
++
++    /* Prime the timer if needed (several VCPUs: the timer driver, if no VMEnter carries it). */
+     guest_time_maintenance();
+     return free_slot;
+ }
+ 
++guest_timeout_handle_t guest_time_request_timeout(uint64_t tsc_delta, guest_timeout_callback_t callback_fn,
++                                                  size_t cookie)
++{
++    return guest_time_request_timeout_on(vmm_vcpu_self(), tsc_delta, callback_fn, cookie);
++}
++
+ bool guest_time_cancel_timeout(guest_timeout_handle_t handle)
+ {
+     guest_time_user_error_check();
+@@ -479,6 +639,11 @@ bool guest_time_cancel_timeout(guest_timeout_handle_t handle)
+         return false;
+     }
+     guest_timekeeping.timeouts[handle].valid = false;
++    if (vmx_smp()) {
++        /* The owner re-arms before its next VMEnter; a timer exit that comes anyway finds
++         * nothing due, which is fine (guest_time_handle_timer_ntfn()). */
++        return true;
++    }
+     vmx_timer_off();
+     guest_time_maintenance();
+     return true;
+@@ -487,8 +652,27 @@ bool guest_time_cancel_timeout(guest_timeout_handle_t handle)
+ void guest_time_handle_timer_ntfn(void)
+ {
+     guest_time_user_error_check();
++    if (vmx_smp()) {
++        /* A VMX-preemption timer exit of this VCPU: its timeout may have been serviced or
++         * cancelled by another thread in the meantime */
++        vmx_service_due();
++        guest_time_maintenance();
++        return;
++    }
+     vmx_timer_off();
+     guest_time_service_timeouts();
+     guest_time_maintenance();
+ }
++
++bool guest_time_handle_notification(microkit_channel ch)
++{
++    if (!guest_timekeeping.valid || ch != guest_timekeeping.timer_ch) {
++        return false;
++    }
++    vmx_timer_ntfns++;
++    vmx_driver_expiry_tsc = UINT64_MAX;
++    vmx_service_due();
++    vmx_arm_driver();
++    return true;
++}
+ #endif /* !CONFIG_X86_SVM */
+diff --git a/src/arch/x86_64/smp.c b/src/arch/x86_64/smp.c
+index b3dcfa5..f0a377c 100644
+--- a/src/arch/x86_64/smp.c
++++ b/src/arch/x86_64/smp.c
+@@ -18,6 +18,7 @@
+ #include <libvmm/arch/x86_64/guest_time.h>
+ #include <libvmm/arch/x86_64/smp.h>
+ #include <libvmm/arch/x86_64/vcpu.h>
++#include <libvmm/arch/x86_64/vmcs.h>
+ #include <sel4/arch/vmenter.h>
+ #include <sddf/util/printf.h>
+ 
+@@ -201,6 +202,51 @@ void vmm_vcpu_sync(void)
+ 
+ /* ---- VCPU threads (guests with several VCPUs) ---- */
+ 
++static bool vmm_smp_stop_req;
++static size_t vmm_smp_stopped_n;
++static bool vmm_smp_stopped[VMM_VCPU_SLOTS];
++static void (*vmm_smp_all_stopped)(void);
++
++void vmm_smp_stop_all(void (*all_stopped)(void))
++{
++    if (vmm_smp_stop_req) {
++        return;
++    }
++    vmm_smp_stop_req = true;
++    vmm_smp_all_stopped = all_stopped;
++    for (size_t v = 0; v < x86_num_vcpus; v++) {
++        if (v != vmm_vcpu_self()) {
++            vmm_vcpu_kick(v);
++        }
++    }
++}
++
++__attribute__((weak)) void vmm_vcpu_exit_hook(size_t vcpu, bool handled)
++{
++}
++
++#if defined(DEBUG_SMP_RING) && !defined(CONFIG_X86_SVM)
++/* Debug (-DDEBUG_SMP_RING, VMX): the last VMEnter returns of every VCPU with the guest's RIP, RSP,
++ * RFLAGS, interruptibility and activity state; vmm_smp_ring_print() (x2/client_vmm.c heartbeat) */
++#define VMM_RING 8
++struct vmm_ring_ent {
++    uint64_t rip, irq, ppc, info, reason, tsc, rsp, rflags, intr, act;
++};
++static struct vmm_ring_ent vmm_ring[VMM_VCPU_SLOTS][VMM_RING];
++static uint64_t vmm_ring_pos[VMM_VCPU_SLOTS];
++
++void vmm_smp_ring_print(size_t v)
++{
++    uint64_t now = guest_time_tsc_now();
++    for (uint64_t i = vmm_ring_pos[v] > VMM_RING ? vmm_ring_pos[v] - VMM_RING : 0; i < vmm_ring_pos[v]; i++) {
++        struct vmm_ring_ent *r = &vmm_ring[v][i % VMM_RING];
++        LOG_VMM("ring VCPU %lu #%lu: %s reason 0x%lx rip 0x%lx irq 0x%lx ppc 0x%lx rsp 0x%lx fl 0x%lx int %lx act %lx, %lu us ago\n", v, i,
++                r->info == SEL4_VMENTER_RESULT_FAULT ? "exit" : "notif", r->reason, r->rip, r->irq, r->ppc,
++                r->rsp, r->rflags, r->intr, r->act, (now - r->tsc) / (guest_time_tsc_hz() / 1000000));
++    }
++}
++#endif
++
+ static void vmm_vcpu_thread(void)
+ {
+     size_t v = vmm_vcpu_self();
+@@ -209,15 +255,28 @@ static void vmm_vcpu_thread(void)
+     vmm_lock();
+     for (;;) {
+         vmm_vcpu_sync();
++        if (vmm_smp_stop_req) {
++            c->entry->is_on = seL4_False;
++            if (!vmm_smp_stopped[v]) {
++                vmm_smp_stopped[v] = true;
++                if (++vmm_smp_stopped_n == x86_num_vcpus && vmm_smp_all_stopped) {
++                    vmm_smp_all_stopped();
++                }
++            }
++        }
+         bool on = c->entry->is_on;
+-#if defined(CONFIG_X86_SVM)
+-        /* With deadlines on VMEnter: this VCPU's soonest deadline into its VMEnter, or (halted,
+-         * waiting for a SIPI) its timeouts to the timer driver */
++        /* SVM with deadlines on VMEnter: this VCPU's soonest deadline into its VMEnter; VMX: into
++         * its VMX-preemption timer. Halted, waiting for a SIPI: its timeouts to the timer driver */
+         guest_time_vcpu_resume();
+-#endif
+         vmm_unlock();
+ 
+         seL4_Word badge = 0, info = 0;
++#if !defined(CONFIG_X86_SVM)
++        if (vcpu_take_yield()) {
++            /* the guest spins (PAUSE exit): let the other threads of this core run first */
++            seL4_Yield();
++        }
++#endif
+         if (on) {
+             /* As libmicrokit's x86_vcpu_resume(): RIP, the controls / intercepts and the event
+              * to inject go in and come back in MR0..MR2; on a VM exit MR3 is the exit reason
+@@ -226,6 +285,21 @@ static void vmm_vcpu_thread(void)
+             x64_sys_send_recv(seL4_SysVMEnter, 0, &badge, 0, &info, &c->entry->rip, &c->entry->prim_proc_ctl,
+                               &c->entry->irq_info, &reason, 0);
+             vmm_lock();
++#if defined(DEBUG_SMP_RING) && !defined(CONFIG_X86_SVM)
++            {
++                struct vmm_ring_ent *r = &vmm_ring[v][vmm_ring_pos[v]++ % VMM_RING];
++                r->rip = c->entry->rip;
++                r->irq = c->entry->irq_info;
++                r->ppc = c->entry->prim_proc_ctl;
++                r->info = info;
++                r->reason = reason;
++                r->tsc = guest_time_tsc_now();
++                r->rsp = microkit_vcpu_x86_read_vmcs(v, VMX_GUEST_RSP);
++                r->rflags = microkit_vcpu_x86_read_vmcs(v, VMX_GUEST_RFLAGS);
++                r->intr = microkit_vcpu_x86_read_vmcs(v, VMX_GUEST_INTERRUPTABILITY);
++                r->act = microkit_vcpu_x86_read_vmcs(v, VMX_GUEST_ACTIVITY);
++            }
++#endif
+             if (info == SEL4_VMENTER_RESULT_FAULT) {
+                 seL4_SetMR(SEL4_VMENTER_CALL_EIP_MR, c->entry->rip);
+                 seL4_SetMR(SEL4_VMENTER_CALL_CONTROL_PPC_MR, c->entry->prim_proc_ctl);
+@@ -240,9 +314,11 @@ static void vmm_vcpu_thread(void)
+                 if (!c->tsc_first_exit) {
+                     c->tsc_first_exit = guest_time_tsc_now();
+                 }
+-                if (!fault_handle(v, microkit_msginfo_new(0, SEL4_VMENTER_NUM_FAULT_MSGS))) {
++                bool handled = fault_handle(v, microkit_msginfo_new(0, SEL4_VMENTER_NUM_FAULT_MSGS));
++                if (!handled) {
+                     c->entry->is_on = seL4_False;
+                 }
++                vmm_vcpu_exit_hook(v, handled);
+             } else {
+                 c->kicks++;
+             }
+@@ -266,12 +342,6 @@ bool vmm_smp_init(size_t num_vcpus)
+                     GUEST_MAX_NUM_VCPUS);
+         return false;
+     }
+-#if !defined(CONFIG_X86_SVM)
+-    if (num_vcpus > 1) {
+-        LOG_VMM_ERR("several VCPUs are only implemented for the AMD SVM backend\n");
+-        return false;
+-    }
+-#endif
+     x86_num_vcpus = num_vcpus;
+     if (num_vcpus == 1) {
+         return true;
+@@ -323,15 +393,3 @@ bool vmm_smp_start_threads(void)
+     return true;
+ }
+ 
+-#if !defined(CONFIG_X86_SVM)
+-/* Intel VMX: only one VCPU so far (vmm_smp_init() refuses more). */
+-bool vcpu_set_up_sipi_state(uint8_t vector)
+-{
+-    return false;
+-}
+-
+-bool vcpu_event_pending(void)
+-{
+-    return microkit_x86_vcpu_state.irq_info & BIT(31);
+-}
+-#endif
+diff --git a/src/arch/x86_64/vcpu.c b/src/arch/x86_64/vcpu.c
+index f73a5e4..a732812 100644
+--- a/src/arch/x86_64/vcpu.c
++++ b/src/arch/x86_64/vcpu.c
+@@ -15,6 +15,7 @@
+ #include <libvmm/arch/x86_64/vcpu.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
+ #include <libvmm/arch/x86_64/fault.h>
++#include <libvmm/arch/x86_64/smp.h>
+ #include <sel4/arch/vmenter.h>
+ 
+ /* Intel VMX backend; with an AMD SVM kernel (CONFIG_X86_SVM) svm.c provides this interface. */
+@@ -38,7 +39,165 @@ struct vcpu_fault_state {
+     seL4_VCPUContext vctx;
+ };
+ 
+-static struct vcpu_fault_state vcpu_fault_state;
++/* uno-vmm X2: one per VCPU, the one of the calling thread (smp.h) */
++static struct vcpu_fault_state vcpu_fault_states[VMM_VCPU_SLOTS];
++#define vcpu_fault_state (vcpu_fault_states[vmm_vcpu_self()])
++
++/* ---- uno-vmm X2: the current VCPU's VMCS, registers and "next VMEnter" state (vcpu.h) ---- */
++
++/* [1] "Table 25-6. Definitions of Primary Processor-Based VM-Execution Controls": bits 7, 30 */
++#define VMCS_PPVC_HLT_EXIT BIT(7)
++#define VMCS_PPVC_PAUSE_EXIT BIT(30)
++
++bool vmx_pause_yield;
++bool vmx_hlt_exit = true;
++static bool vmx_yield[VMM_VCPU_SLOTS];
++
++void vmx_request_yield(void)
++{
++    vmx_yield[vmm_vcpu_self()] = true;
++}
++
++bool vcpu_take_yield(void)
++{
++    bool y = vmx_yield[vmm_vcpu_self()];
++    vmx_yield[vmm_vcpu_self()] = false;
++    return y;
++}
++
++/* The guest executed HLT and waits for an interrupt: the VCPU is off until one is injected. */
++static bool vmx_halted[VMM_VCPU_SLOTS];
++uint64_t vmx_injected[256];
++
++static seL4_CPtr vmx_vcpu_cap(void)
++{
++    size_t v = vmm_vcpu_self();
++    if (v >= x86_num_vcpus) {
++        /* Only the thread of a VCPU may touch it (smp.h): a VMM bug */
++        LOG_VMM_ERR("VCPU access from a thread that is no VCPU (%lu)\n", v);
++        assert(false);
++        v = 0;
++    }
++    return BASE_VCPU_CAP + v;
++}
++
++seL4_Word vmx_vcpu_read_vmcs(seL4_Word field)
++{
++    struct microkit_x86_vcpu_state *e = x86_vcpu_entry();
++    switch (field) {
++    /* passed to the kernel with the next VMEnter (as libmicrokit does) */
++    case VMX_GUEST_RIP:
++        return e->rip;
++    case VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS:
++        return e->prim_proc_ctl;
++    case VMX_CONTROL_ENTRY_INTERRUPTION_INFO:
++        return e->irq_info;
++    default: {
++        seL4_X86_VCPU_ReadVMCS_t ret = seL4_X86_VCPU_ReadVMCS(vmx_vcpu_cap(), field);
++        if (ret.error != seL4_NoError) {
++            LOG_VMM_ERR("ReadVMCS 0x%lx: error %d\n", field, (int)ret.error);
++            microkit_internal_crash(ret.error);
++        }
++        return ret.value;
++    }
++    }
++}
++
++void vmx_vcpu_write_vmcs(seL4_Word field, seL4_Word value)
++{
++    struct microkit_x86_vcpu_state *e = x86_vcpu_entry();
++    switch (field) {
++    case VMX_GUEST_RIP:
++        e->rip = value;
++        break;
++    case VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS:
++        e->prim_proc_ctl = value | (x86_num_vcpus > 1 && vmx_hlt_exit ? VMCS_PPVC_HLT_EXIT : 0)
++                         | (x86_num_vcpus > 1 && vmx_pause_yield ? VMCS_PPVC_PAUSE_EXIT : 0);
++        break;
++    case VMX_CONTROL_ENTRY_INTERRUPTION_INFO:
++        e->irq_info = value;
++        break;
++    default: {
++        seL4_X86_VCPU_WriteVMCS_t ret = seL4_X86_VCPU_WriteVMCS(vmx_vcpu_cap(), field, value);
++        if (ret.error != seL4_NoError) {
++            LOG_VMM_ERR("WriteVMCS 0x%lx: error %d\n", field, (int)ret.error);
++            microkit_internal_crash(ret.error);
++        }
++        break;
++    }
++    }
++}
++
++seL4_Word vmx_vcpu_read_msr(seL4_Word msr)
++{
++    seL4_X86_VCPU_ReadMSR_t ret = seL4_X86_VCPU_ReadMSR(vmx_vcpu_cap(), msr);
++    if (ret.error != seL4_NoError) {
++        LOG_VMM_ERR("ReadMSR 0x%lx: error %d\n", msr, (int)ret.error);
++        microkit_internal_crash(ret.error);
++    }
++    return ret.value;
++}
++
++void vmx_vcpu_write_msr(seL4_Word msr, seL4_Word value)
++{
++    seL4_X86_VCPU_WriteMSR_t ret = seL4_X86_VCPU_WriteMSR(vmx_vcpu_cap(), msr, value);
++    if (ret.error != seL4_NoError) {
++        LOG_VMM_ERR("WriteMSR 0x%lx: error %d\n", msr, (int)ret.error);
++        microkit_internal_crash(ret.error);
++    }
++}
++
++void vmx_vcpu_write_regs(seL4_VCPUContext *regs)
++{
++    int err = seL4_X86_VCPU_WriteRegisters(vmx_vcpu_cap(), regs);
++    if (err != seL4_NoError) {
++        LOG_VMM_ERR("WriteRegisters: error %d\n", err);
++        microkit_internal_crash(err);
++    }
++}
++
++void vmx_vcpu_set_on(bool on)
++{
++    x86_vcpu_entry()->is_on = on ? seL4_True : seL4_False;
++}
++
++static void vmx_wake(void)
++{
++    if (vmx_halted[vmm_vcpu_self()]) {
++        vmx_halted[vmm_vcpu_self()] = false;
++        vmx_vcpu_set_on(true);
++    }
++}
++
++void vmx_vcpu_halt(void)
++{
++    if (vcpu_exit_get_irq() & BIT(31)) {
++        /* an event is injected with the next entry anyway */
++        return;
++    }
++    vmx_halted[vmm_vcpu_self()] = true;
++    vmx_vcpu_set_on(false);
++}
++
++bool vmx_vcpu_is_halted(void)
++{
++    return vmx_halted[vmm_vcpu_self()];
++}
++
++void vmx_exit_clear_shadow(void)
++{
++    assert(vcpu_fault_state.valid);
++    /* [1] "Table 25-3. Format of Interruptibility State": bit 0 blocking by STI, bit 1 by MOV SS */
++    if (vcpu_fault_state.interruptability & 0x3) {
++        vcpu_fault_state.interruptability &= ~(uint64_t)0x3;
++        microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_INTERRUPTABILITY, vcpu_fault_state.interruptability);
++    }
++}
++
++bool vcpu_event_pending(void)
++{
++    return vcpu_exit_get_irq() & BIT(31);
++}
+ 
+ /* Document referenced:
+  * [1] Title: Intel® 64 and IA-32 Architectures Software Developer’s Manual Combined Volumes: 1, 2A, 2B, 2C, 2D, 3A, 3B, 3C, 3D, and 4
+@@ -304,6 +463,96 @@ bool vcpu_set_up_reset_state(void)
+     return true;
+ }
+ 
++/* uno-vmm X2: the current VCPU (an application processor) received INIT and then a SIPI with this
++ * vector: [1] "10.1 Initialization Overview" / "Table 10-1. IA-32 and Intel 64 Processor States
++ * Following Power-up, Reset, or INIT", and the MP start-up sequence: real mode at
++ * CS:IP = (vector << 8):0, i.e. CS.base = vector << 12. Real mode under VT-x needs
++ * "unrestricted guest" ([1] 26.6.2; Westmere and later, with EPT). The guest reads CR0 as after
++ * INIT (CD | NW | ET) through the read shadow; the CR0 the processor uses keeps NE set (fixed to 1
++ * in VMX operation) and never CD/NW (kernel-patches/vtx/0007). MSRs and the FPU state survive
++ * INIT; the guest's AP trampoline sets EFER, CR4, CR3 and CR0 itself (WRMSR and CR0 writes exit
++ * and are emulated as for the boot VCPU). */
++bool vcpu_set_up_sipi_state(uint8_t vector)
++{
++    assert(!vcpu_fault_state.valid);
++
++    if (!vcpu_set_up_vm_exec_controls(VMCS_PPVC_DEFAULT, VMCS_SPC_DEFAULT | VMCS_SPC_UNRESTRICTED_GUEST)) {
++        LOG_VMM_ERR("SIPI: failed to set up the VM-execution controls (unrestricted guest?)\n");
++        return false;
++    }
++    if (!vcpu_set_up_control_registers(CR0_ET | CR0_NE, 0, 0)) {
++        LOG_VMM_ERR("SIPI: failed to set up the control registers\n");
++        return false;
++    }
++    microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_CR0_READ_SHADOW, CR0_RESET);
++    microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_CR4_READ_SHADOW, 0);
++    if (!vcpu_set_up_context_switching(VMCS_VENC_RESET, VMCS_VEXC_DEFAULT)) {
++        LOG_VMM_ERR("SIPI: failed to set up the entry and exit controls\n");
++        return false;
++    }
++
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_RFLAGS, RFLAGS_DEFAULT);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_EFER, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_PAT, PAT_RESET_VALUE);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_CR3, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_RSP, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_DR7, 0x400);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_INTERRUPTABILITY, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_ACTIVITY, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_PENDING_DEBUG_EXCEPTIONS, 0);
++
++    /* See "Format of Access Rights" and "Checks on Guest Segment Registers" (as for reset) */
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_CS_SELECTOR, (uint64_t)vector << 8);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_CS_BASE, (uint64_t)vector << 12);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_CS_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_CS_ACCESS_RIGHTS, 11 | BIT(4) | BIT(7));
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_SS_SELECTOR, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_SS_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_SS_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_SS_ACCESS_RIGHTS, 3 | BIT(4) | BIT(7));
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_DS_SELECTOR, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_DS_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_DS_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_DS_ACCESS_RIGHTS, 3 | BIT(4) | BIT(7));
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_ES_SELECTOR, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_ES_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_ES_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_ES_ACCESS_RIGHTS, 3 | BIT(4) | BIT(7));
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_FS_SELECTOR, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_FS_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_FS_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_FS_ACCESS_RIGHTS, 3 | BIT(4) | BIT(7));
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_GS_SELECTOR, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_GS_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_GS_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_GS_ACCESS_RIGHTS, 3 | BIT(4) | BIT(7));
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_GDTR_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_GDTR_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_IDTR_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_IDTR_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_LDTR_SELECTOR, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_LDTR_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_LDTR_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_LDTR_ACCESS_RIGHTS, 2 | BIT(7));
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_TR_SELECTOR, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_TR_BASE, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_TR_LIMIT, 0xffff);
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_TR_ACCESS_RIGHTS, 11 | BIT(7));
++
++    /* EDX = processor signature, the other general-purpose registers 0 */
++    seL4_VCPUContext vctx;
++    memset(&vctx, 0, sizeof(seL4_VCPUContext));
++    vctx.edx = 0x00050600;
++    microkit_vcpu_x86_write_regs(0, &vctx);
++
++    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_RIP, 0);
++    microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS, VMCS_PPVC_DEFAULT);
++    microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_ENTRY_INTERRUPTION_INFO, 0);
++    vmx_halted[vmm_vcpu_self()] = false;
++    microkit_vcpu_x86_on();
++    return true;
++}
++
+ void vcpu_cache_exit_state(microkit_msginfo msginfo)
+ {
+     /* Prevent state overwriting, if this goes off then you probably called this or didn't call
+@@ -374,6 +623,11 @@ void vcpu_exit_inject_irq(uint64_t irq)
+     } else {
+         microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_ENTRY_INTERRUPTION_INFO, irq);
+     }
++    if (irq & BIT(31)) {
++        vmx_injected[irq & 0xff]++;
++        /* uno-vmm X2: an interrupt or NMI ends a HLT */
++        vmx_wake();
++    }
+ }
+ 
+ uint64_t vcpu_exit_get_reason(void)
+-- 
+2.43.0
+

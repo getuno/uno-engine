@@ -1,0 +1,172 @@
+--- /work/build/x64-proven/out.pristine/kernel_all_pp.norm.c	2026-10-30 05:18:20.284817561 +0000
++++ /work/build/x64-proven/out.spark/kernel_all_pp.norm.c	2026-10-30 05:18:23.468836516 +0000
+@@ -1202,6 +1202,15 @@
+ };
+ typedef struct vm_attributes vm_attributes_t;
+ static inline uint64_t __attribute__((__const__))
++vm_attributes_get_x86ExecuteNever(vm_attributes_t vm_attributes) {
++    uint64_t ret;
++    ret = (vm_attributes.words[0] & 0x8ull) >> 3;
++    if (__builtin_expect(!!(0 && (ret & (1ull << (47)))), 0)) {
++        ret |= 0x0;
++    }
++    return ret;
++}
++static inline uint64_t __attribute__((__const__))
+ vm_attributes_get_x86PATBit(vm_attributes_t vm_attributes) {
+     uint64_t ret;
+     ret = (vm_attributes.words[0] & 0x4ull) >> 2;
+@@ -7017,7 +7026,7 @@
+ static pdpte_t __attribute__((__const__)) makeUserPDPTEHugePage(paddr_t paddr, vm_attributes_t vm_attr, vm_rights_t vm_rights)
+ {
+     return pdpte_pdpte_1g_new(
+-               0,
++               vm_attributes_get_x86ExecuteNever(vm_attr),
+                paddr,
+                0,
+                0,
+@@ -7059,7 +7068,7 @@
+ pde_t __attribute__((__const__)) makeUserPDELargePage(paddr_t paddr, vm_attributes_t vm_attr, vm_rights_t vm_rights)
+ {
+     return pde_pde_large_new(
+-               0,
++               vm_attributes_get_x86ExecuteNever(vm_attr),
+                paddr,
+                vm_attributes_get_x86PATBit(vm_attr),
+                0,
+@@ -7101,7 +7110,7 @@
+ pte_t __attribute__((__const__)) makeUserPTE(paddr_t paddr, vm_attributes_t vm_attr, vm_rights_t vm_rights)
+ {
+     return pte_new(
+-               0,
++               vm_attributes_get_x86ExecuteNever(vm_attr),
+                paddr,
+                0,
+                vm_attributes_get_x86PATBit(vm_attr),
+@@ -7501,8 +7510,17 @@
+ }
+ static exception_t performX64ModeMap(cap_t cap, cte_t *ctSlot, pdpte_t pdpte, pdpte_t *pdptSlot, vspace_root_t *vspace)
+ {
++    bool_t tlbflush_required = pdpte_ptr_get_page_size(pdptSlot) == pdpte_pdpte_1g &&
++                               pdpte_pdpte_1g_ptr_get_present(pdptSlot);
++    exception_t status;
+     ctSlot->cap = cap;
+-    return updatePDPTE(cap_frame_cap_get_capFMappedASID(cap), pdpte, pdptSlot, vspace);
++    status = updatePDPTE(cap_frame_cap_get_capFMappedASID(cap), pdpte, pdptSlot, vspace);
++    if (tlbflush_required) {
++        invalidateTranslationSingleASID(cap_frame_cap_get_capFMappedAddress(cap),
++                                        cap_frame_cap_get_capFMappedASID(cap),
++                                        0);
++    }
++    return status;
+ }
+ struct create_mapping_pdpte_return {
+     exception_t status;
+@@ -7910,7 +7928,7 @@
+ {
+     return ((pml4e_t *)(vtable_cap.words[1]));
+ }
+-static inline word_t cap_pml4_cap_get_capPML4MappedASID_fp(cap_t vtable_cap)
++static inline word_t vspace_root_getMappedASID_fp(cap_t vtable_cap)
+ {
+     return (uint32_t)vtable_cap.words[0];
+ }
+@@ -9737,11 +9755,21 @@
+     invalidatePageStructureCacheASID(addrFromPPtr(find_ret.vspace_root), asid,
+                                      0);
+ }
++static void invalidateRemappedFrame(cap_t cap, vspace_root_t *vspace)
++{
++    invalidateTranslationSingleASID(cap_frame_cap_get_capFMappedAddress(cap),
++                                    cap_frame_cap_get_capFMappedASID(cap),
++                                    0);
++}
+ static exception_t performX86PageInvocationMapPTE(cap_t cap, cte_t *ctSlot, pte_t *ptSlot, pte_t pte,
+                                                   vspace_root_t *vspace)
+ {
++    bool_t tlbflush_required = pte_ptr_get_present(ptSlot);
+     ctSlot->cap = cap;
+     *ptSlot = pte;
++    if (tlbflush_required) {
++        invalidateRemappedFrame(cap, vspace);
++    }
+     invalidatePageStructureCacheASID(addrFromPPtr(vspace), cap_frame_cap_get_capFMappedASID(cap),
+                                      0);
+     return EXCEPTION_NONE;
+@@ -9749,8 +9777,13 @@
+ static exception_t performX86PageInvocationMapPDE(cap_t cap, cte_t *ctSlot, pde_t *pdSlot, pde_t pde,
+                                                   vspace_root_t *vspace)
+ {
++    bool_t tlbflush_required = pde_ptr_get_page_size(pdSlot) == pde_pde_large &&
++                               pde_pde_large_ptr_get_present(pdSlot);
+     ctSlot->cap = cap;
+     *pdSlot = pde;
++    if (tlbflush_required) {
++        invalidateRemappedFrame(cap, vspace);
++    }
+     invalidatePageStructureCacheASID(addrFromPPtr(vspace), cap_frame_cap_get_capFMappedASID(cap),
+                                      0);
+     return EXCEPTION_NONE;
+@@ -11351,7 +11384,13 @@
+     if (__builtin_expect(!!(! isValidVTableRoot_fp(newVTable)), 0)) {
+         slowpath(SysCall);
+     }
+-    stored_hw_asid.words[0] = cap_pml4_cap_get_capPML4MappedASID_fp(newVTable);
++    asid_t asid = vspace_root_getMappedASID_fp(newVTable);
++    asid_map_t asid_map = findMapForASID(asid);
++    if (__builtin_expect(!!(asid_map_get_type(asid_map) != asid_map_asid_map_vspace || (vspace_root_t *)asid_map_asid_map_vspace_get_vspace_root(asid_map) != cap_pd), 0)
++                                                                                               ) {
++        slowpath(SysCall);
++    }
++    stored_hw_asid.words[0] = asid;
+     dom = maxDom ? ksCurDomain : 0;
+     if (__builtin_expect(!!(dest->tcbPriority < ksCurThread->tcbPriority && !isHighestPrio(dom, dest->tcbPriority)), 0)
+                                                         ) {
+@@ -11438,7 +11477,13 @@
+     if (__builtin_expect(!!(! isValidVTableRoot_fp(newVTable)), 0)) {
+         slowpath(SysReplyRecv);
+     }
+-    stored_hw_asid.words[0] = cap_pml4_cap_get_capPML4MappedASID(newVTable);
++    asid_t asid = vspace_root_getMappedASID_fp(newVTable);
++    asid_map_t asid_map = findMapForASID(asid);
++    if (__builtin_expect(!!(asid_map_get_type(asid_map) != asid_map_asid_map_vspace || (vspace_root_t *)asid_map_asid_map_vspace_get_vspace_root(asid_map) != cap_pd), 0)
++                                                                                               ) {
++        slowpath(SysReplyRecv);
++    }
++    stored_hw_asid.words[0] = asid;
+     dom = maxDom ? ksCurDomain : 0;
+     if (__builtin_expect(!!(!isHighestPrio(dom, caller->tcbPriority)), 0)) {
+         slowpath(SysReplyRecv);
+@@ -16387,7 +16432,7 @@
+ {
+     return *(volatile uint32_t *)((word_t)((0xffffffffc0000000ul + (1ul << (12))) + ioapic * (1ul << (12))) + reg);
+ }
+-static void single_ioapic_init(word_t ioapic, cpu_id_t delivery_cpu)
++static void single_ioapic_init(word_t ioapic)
+ {
+     uint32_t i;
+     uint32_t nirqs;
+@@ -16399,13 +16444,7 @@
+         halt();
+     }
+     for (i = 0; i < nirqs; i++) {
+-        ioapic_write(ioapic, 0x00, ((0x10 + (i) * 2) + 1));
+-        ioapic_write(ioapic, 0x10, (ioapic_read(ioapic,
+-                                                         0x10) & ((1ul << (24)) - 1ul)) | (delivery_cpu << 24));
+-        ioredtbl_state[i] = (1ul << (16));
+-        ioapic_write(ioapic, 0x00, (0x10 + (i) * 2));
+-        ioredtbl_state[i] |= ioapic_read(ioapic, 0x10) & ~((1ul << (16)) - 1ul);
+-        ioapic_write(ioapic, 0x10, ioredtbl_state[i]);
++        ioapic_map_pin_to_vector(ioapic, i, 0, 0, 0);
+     }
+ }
+ static cpu_id_t ioapic_target_cpu = 0;
+@@ -16415,7 +16454,7 @@
+     num_ioapics = num_ioapic;
+     ioapic_target_cpu = cpu_list[0];
+     for (ioapic = 0; ioapic < num_ioapic; ioapic++) {
+-        single_ioapic_init(ioapic, cpu_list[0]);
++        single_ioapic_init(ioapic);
+     }
+ }
+ void ioapic_mask(bool_t mask, uint32_t ioapic, uint32_t pin)

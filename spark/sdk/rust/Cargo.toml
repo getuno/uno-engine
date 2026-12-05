@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[package]
+name = "uno-spark"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark SDK for Rust guests (ABI spark v1). Build with --target wasm32-wasip1 or wasm32-unknown-unknown"
+
+[dependencies]
+serde_json = "1"

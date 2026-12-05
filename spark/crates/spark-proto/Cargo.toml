@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-proto"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Spark wire protocol between the gateway (spark-gw) and a cell (seL4 or spark-native): host calls, invocations, results"
+
+[features]
+default = []
+# Blocking frame transport over a byte stream (gateway side). The cell side stays no_std.
+std = []
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# tests/json_cost.rs: a `Value` as the guardian PD and the manager build it (no_std: `alloc`, BTreeMap maps)
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

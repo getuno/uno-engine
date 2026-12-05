@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm X1 for hardware: the guest tests itself. Packed into the initrd as an init script
+# (/etc/init.d/S99guest_selftest); there is no console input on the test server, so nobody types
+# commands: this script runs the checks and reports through /dev/kmsg, which the kernel prints on
+# its early serial console, which the VMM (x1/hw/vmm_hw.c) shows on the screen and parses:
+#   X1T BEGIN ...          user space is up
+#   X1T OK <check>         X1T FAIL <check> <details>
+#   X1T SLEEP0 / SLEEP1    around "sleep 5": the VMM times it with the host HPET
+#   X1T END <ok>/<total>   done; the VMM adds its own check and gives the verdict
+# The VMM expects exactly 5 OK lines (X1HW_GUEST_CHECKS), 8 with several VCPUs.
+# The expected values below are plain arithmetic: they do not depend on the machine.
+[ "${1:-start}" = start ] || exit 0
+
+say() { echo "<2>X1T $*" > /dev/kmsg; }
+pass=0
+total=0
+ok() { pass=$((pass + 1)); total=$((total + 1)); say "OK $1"; }
+bad() { total=$((total + 1)); say "FAIL $*"; }
+
+say "BEGIN linux $(uname -r), $(grep -c '^processor' /proc/cpuinfo) cpu, $(awk '/MemTotal/{print $2}' /proc/meminfo) kB"
+
+# 1. cpu: the guest must not see VMX or SVM (no nested virtualisation is offered), vendor is real
+n=$(grep -c -w -E 'vmx|svm' /proc/cpuinfo)
+v=$(grep -m1 '^vendor_id' /proc/cpuinfo | sed 's/.*: *//')
+if [ "$n" = 0 ] && [ "$v" = GenuineIntel ]; then ok cpu; else bad cpu "vmx/svm=$n vendor=$v"; fi
+
+# 2. integer arithmetic: 20000 steps of a multiply-add-modulo chain
+i=0
+s=7
+while [ $i -lt 20000 ]; do
+	s=$(( (s * 31 + i * i) % 1000003 ))
+	i=$((i + 1))
+done
+if [ "$s" = 373655 ]; then ok arith; else bad arith "got=$s"; fi
+
+# 3. memory: 48 MiB of a known pattern written to RAM (tmpfs), read back twice
+mkdir -p /x1t
+mount -t tmpfs -o size=64m none /x1t 2>/dev/null
+yes "uno-x1-hw 0123456789abcdef" | head -c 50331648 > /x1t/pat
+m1=$(md5sum < /x1t/pat | cut -d' ' -f1)
+m2=$(md5sum < /x1t/pat | cut -d' ' -f1)
+rm -f /x1t/pat
+if [ "$m1" = 0d1921cbb3486f7acc30775e7c16d15b ] && [ "$m2" = "$m1" ]; then ok mem; else bad mem "md5=$m1/$m2"; fi
+
+# 4. FPU: two floating-point computations at the same time (their FPU state is switched between
+#    the two processes on the one VCPU); only + - * /, so the result is exact IEEE double
+awk 'BEGIN{s=0; for(i=1;i<=300000;i++) s+=i/7.0+1.0/i; printf "%.3f\n", s}' > /x1t/a &
+awk 'BEGIN{s=1; for(i=1;i<=200000;i++) s=s*1.0000001+(i+0.5)/3; printf "%.3f\n", s}' > /x1t/b &
+wait
+a=$(cat /x1t/a)
+b=$(cat /x1t/b)
+if [ "$a" = 6428592870.332 ] && [ "$b" = 6711401226.226 ]; then ok fpu; else bad fpu "got=$a/$b"; fi
+
+# 5. timers: "sleep 5" must take 5 s by the guest's clock (the VMM checks the same 5 s
+#    against the host HPET between the two marks)
+t0=$(cut -d' ' -f1 /proc/uptime)
+say SLEEP0
+sleep 5
+say SLEEP1
+t1=$(cut -d' ' -f1 /proc/uptime)
+d=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.0f", (b - a) * 100}')
+if [ "$d" -ge 497 ] && [ "$d" -le 560 ]; then ok sleep; else bad sleep "centiseconds=$d"; fi
+
+# 6-8. several CPUs (uno-vmm X2 on VT-x: the VMM puts x1t.cpus=N on the command line and then
+#      expects three more OK lines): every CPU is up, a load with checksums ran on every CPU
+#      (x2load, a static helper in /root), and every CPU took timer and IPI interrupts
+want=$(sed -n 's/.*x1t\.cpus=\([0-9]*\).*/\1/p' /proc/cmdline)
+if [ -n "$want" ]; then
+	n=$(grep -c '^processor' /proc/cpuinfo)
+	o=$(cat /sys/devices/system/cpu/online)
+	if [ "$n" = "$want" ] && [ "$o" = "0-$((want - 1))" ]; then ok cpus; else bad cpus "want=$want processors=$n online=$o"; fi
+	r=$(/root/x2load load 2>&1 | grep -m1 '^X2LOAD_')
+	case "$r" in "X2LOAD_OK cpus=$want "*) ok smp-load ;; *) bad smp-load "$(echo "$r" | cut -c1-40)" ;; esac
+	r=$(/root/x2load irq 2>&1 | grep -m1 '^X2IRQ_')
+	case "$r" in "X2IRQ_OK cpus=$want"*) ok smp-irq ;; *) bad smp-irq "$(echo "$r" | cut -c1-40)" ;; esac
+fi
+
+say "END $pass/$total"

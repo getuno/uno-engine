@@ -1,0 +1,243 @@
+From b1285624156831d143390c8c147487537ceff70e Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 06:45:00 +0000
+Subject: [PATCH] x86/SVM: a guest deadline on the VMEnter of every VCPU thread
+ (several VCPUs)
+
+With deadlines on VMEnter (kernel KernelX86SVMDeadline, uno-vmm
+kernel-patches/svm/0012, and -DLIBVMM_SVM_DEADLINE; v5/patches/libvmm/0007)
+a guest with several VCPUs had them only by accident: the deadline register
+of the calling thread got the soonest timeout of all VCPUs, and the timer
+driver was armed only when the calling thread's own VCPU was halted (never
+from the PD's thread, which handles the driver's notifications).
+
+Now every timeout belongs to a VCPU: the one whose thread requested it, and
+a local APIC timer always to its own VCPU, also when another thread re-arms
+it (guest_time_request_timeout_on()); timeouts requested on the PD's thread
+of a guest with several VCPUs belong to none. The thread of each VCPU puts
+the soonest deadline of its own timeouts into its own IPC buffer right
+before each VMEnter (guest_time_vcpu_resume() in vmm_vcpu_thread()) and
+after each VM exit, so each VCPU leaves the guest on its own deadline and
+no thread writes another's buffer. A timeout added for a VCPU that is in
+the guest by another thread kicks it, so that it re-enters with the new
+deadline. What no VMEnter carries - timeouts of a VCPU that is halted,
+waits for a SIPI or is stopped, and of no VCPU - goes to the sDDF timer
+driver as before. With one VCPU everything belongs to VCPU 0, which is the
+V5a behaviour. Without the kernel option or the define nothing changes.
+
+The statistics count the timer driver arms that reach the driver (with
+several VCPUs most calls find a halted VCPU's timeout already armed).
+---
+ include/libvmm/arch/x86_64/guest_time.h | 14 ++++
+ src/arch/x86_64/apic.c                  |  5 ++
+ src/arch/x86_64/guest_time.c            | 92 ++++++++++++++++++++++---
+ src/arch/x86_64/smp.c                   |  5 ++
+ 4 files changed, 106 insertions(+), 10 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/guest_time.h b/include/libvmm/arch/x86_64/guest_time.h
+index 1f3bb7a..2f98aaa 100644
+--- a/include/libvmm/arch/x86_64/guest_time.h
++++ b/include/libvmm/arch/x86_64/guest_time.h
+@@ -37,6 +37,20 @@ void guest_time_handle_timer_ntfn(void);
+ /* Recompute the next time out based on the current wall clock time. */
+ void guest_time_maintenance(void);
+ 
++#if defined(CONFIG_X86_SVM)
++/* uno-vmm X2: a timeout for VCPU `vcpu` (its local APIC timer) requested from any thread, e.g. a
++ * periodic timer re-armed by whichever thread serviced it. guest_time_request_timeout() is the
++ * same for the current VCPU. With deadlines on VMEnter (svm.h SVM_DEADLINE) every timeout belongs
++ * to a VCPU, and the thread of that VCPU passes it with its VMEnter (VMM_NO_VCPU: the timer
++ * driver). */
++guest_timeout_handle_t guest_time_request_timeout_on(size_t vcpu, uint64_t tsc_delta,
++                                                     guest_timeout_callback_t callback_fn, size_t cookie);
++/* The thread of the current VCPU, lock held, just before VMEnter or before it sleeps: put the
++ * soonest deadline of this VCPU into its VMEnter, and leave to the timer driver what no VMEnter
++ * carries (timeouts of halted VCPUs and of no VCPU). Does nothing without SVM_DEADLINE. */
++void guest_time_vcpu_resume(void);
++#endif
++
+ #if defined(CONFIG_X86_SVM)
+ /* AMD SVM: guest timeouts are delivered by the sDDF timer driver as notifications on the timer
+  * channel given to initialise_guest_time(). Call this from notified(); returns true if `ch` was
+diff --git a/src/arch/x86_64/apic.c b/src/arch/x86_64/apic.c
+index 9c6085b..03ba2f2 100644
+--- a/src/arch/x86_64/apic.c
++++ b/src/arch/x86_64/apic.c
+@@ -574,7 +574,12 @@ static void handle_lapic_timer_nftn(size_t vcpu_id)
+         }
+         LOG_APIC("restarting periodic timeout for 0x%lx ticks\n", delay_ticks);
+ 
++#if defined(CONFIG_X86_SVM)
++        /* uno-vmm X2: the timer belongs to VCPU vcpu_id, whichever thread re-arms it */
++        l->timeout_handle = guest_time_request_timeout_on(vcpu_id, delay_ticks, &handle_lapic_timer_nftn, vcpu_id);
++#else
+         l->timeout_handle = guest_time_request_timeout(delay_ticks, &handle_lapic_timer_nftn, vcpu_id);
++#endif
+         assert(l->timeout_handle != TIMEOUT_HANDLE_INVALID);
+         l->timeout_handle_valid = true;
+     }
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index 3f646d5..2537686 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -13,6 +13,7 @@
+ #include <sddf/util/si_units.h>
+ #if defined(LIBVMM_SVM_DEADLINE)
+ #include <libvmm/arch/x86_64/svm.h>
++#include <libvmm/arch/x86_64/smp.h>
+ #include <sel4/arch/vmenter.h>
+ #endif
+ #endif
+@@ -176,23 +177,69 @@ static void guest_time_service_timeouts(void)
+ /* The deadline passed with the next VMEnter (0: none), and how often the driver was asked anyway */
+ uint64_t svm_deadline_tsc;
+ uint64_t svm_driver_arms;
++
++/* uno-vmm X2: each timeout belongs to a VCPU (the one whose thread requested it; a local APIC
++ * timer always to its own VCPU) or to none (VMM_NO_VCPU: requested on the PD's thread of a guest
++ * with several VCPUs). The thread of a VCPU passes the soonest deadline of its own timeouts with
++ * every VMEnter (the deadline register is in its own IPC buffer; no thread writes another's).
++ * What no VMEnter carries - timeouts of a VCPU that does not enter the guest (halted, waiting for
++ * a SIPI, stopped) and of no VCPU - is left to the sDDF timer driver, whose notification the PD's
++ * thread handles. With one VCPU everything belongs to VCPU 0: exactly the V5a behaviour. */
++static size_t svm_timeout_owner[MAX_CONCURRENT_TIMEOUT];
++
++/* Will the thread of VCPU v enter the guest (and so carry its deadline)? Lock held. */
++static bool svm_owner_enters(size_t v)
++{
++    return v < x86_num_vcpus && x86_vcpus[v].entry && x86_vcpus[v].entry->is_on;
++}
++
++/* Soonest deadline of VCPU v's timeouts (0: none) */
++static uint64_t svm_soonest_of(size_t v)
++{
++    uint64_t soonest = 0;
++    for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++        if (guest_timekeeping.timeouts[i].valid && svm_timeout_owner[i] == v
++            && (!soonest || guest_timekeeping.timeouts[i].absolute_expiry_tsc < soonest)) {
++            soonest = guest_timekeeping.timeouts[i].absolute_expiry_tsc;
++        }
++    }
++    return soonest;
++}
++
++/* The soonest timeout that no VMEnter carries (-1: none) */
++static int svm_soonest_uncovered(void)
++{
++    int idx = -1;
++    for (int i = 0; i < MAX_CONCURRENT_TIMEOUT; i++) {
++        if (guest_timekeeping.timeouts[i].valid && !svm_owner_enters(svm_timeout_owner[i])
++            && (idx == -1
++                || guest_timekeeping.timeouts[i].absolute_expiry_tsc < guest_timekeeping.timeouts[idx].absolute_expiry_tsc)) {
++            idx = i;
++        }
++    }
++    return idx;
++}
+ #endif
+ 
+ /* Make sure the timer driver will notify us no later than the soonest guest deadline. */
+ static void svm_arm_soonest(void)
+ {
+-    int idx = guest_time_get_soonest_absolute_expiry_tsc();
+ #if defined(SVM_DEADLINE)
+-    /* uno-vmm: the next VMEnter carries the soonest deadline (TSC_OFFSET is 0: guest TSC = host
+-     * TSC, which the kernel's deadline is in); the kernel ends the VMEnter with
++    /* uno-vmm X2: the deadline of the current VCPU goes with its next VMEnter (TSC_OFFSET is 0:
++     * guest TSC = host TSC, which the kernel's deadline is in); the kernel ends the VMEnter with
+      * SEL4_SVM_EXIT_DEADLINE when it has passed and svm_fault.c calls guest_time_maintenance().
+-     * Only a halted VCPU (no VMEnter until something wakes it) needs the timer driver. */
+-    svm_deadline_tsc = idx == -1 ? 0 : guest_timekeeping.timeouts[idx].absolute_expiry_tsc;
+-    seL4_SetMR(SEL4_VMENTER_CALL_SVM_DEADLINE_MR, svm_deadline_tsc);
+-    if (!svm_vcpu_is_halted()) {
++     * The timer driver gets the soonest timeout that no VMEnter carries. */
++    size_t self = vmm_vcpu_self();
++    if (self < x86_num_vcpus) {
++        svm_deadline_tsc = svm_soonest_of(self);
++        seL4_SetMR(SEL4_VMENTER_CALL_SVM_DEADLINE_MR, svm_deadline_tsc);
++    }
++    int idx = svm_soonest_uncovered();
++    if (idx == -1) {
+         return;
+     }
+-    svm_driver_arms++;
++#else
++    int idx = guest_time_get_soonest_absolute_expiry_tsc();
+ #endif
+     if (idx == -1) {
+         /* Nothing to wait for; a pending driver timeout just produces a spurious notification. */
+@@ -210,6 +257,9 @@ static void svm_arm_soonest(void)
+     if (ns < SVM_MIN_TIMEOUT_NS) {
+         ns = SVM_MIN_TIMEOUT_NS;
+     }
++#if defined(SVM_DEADLINE)
++    svm_driver_arms++;
++#endif
+     sddf_timer_set_timeout(guest_timekeeping.timer_ch, ns);
+     guest_timekeeping.armed_expiry_tsc = expiry;
+ }
+@@ -234,8 +284,8 @@ void guest_time_maintenance(void)
+     svm_arm_soonest();
+ }
+ 
+-guest_timeout_handle_t guest_time_request_timeout(uint64_t tsc_delta, guest_timeout_callback_t callback_fn,
+-                                                  size_t cookie)
++guest_timeout_handle_t guest_time_request_timeout_on(size_t vcpu, uint64_t tsc_delta,
++                                                     guest_timeout_callback_t callback_fn, size_t cookie)
+ {
+     guest_time_user_error_check();
+ 
+@@ -253,12 +303,34 @@ guest_timeout_handle_t guest_time_request_timeout(uint64_t tsc_delta, guest_time
+     guest_timekeeping.timeouts[free_slot].callback_fn = callback_fn;
+     guest_timekeeping.timeouts[free_slot].cookie = cookie;
+     guest_timekeeping.timeouts[free_slot].valid = true;
++#if defined(SVM_DEADLINE)
++    svm_timeout_owner[free_slot] = vcpu;
++    if (vcpu != vmm_vcpu_self() && svm_owner_enters(vcpu)) {
++        /* That VCPU is in the guest (or about to enter it) with a deadline that does not know
++         * this timeout: make it leave and pass the new one (its loop calls guest_time_vcpu_resume()) */
++        vmm_vcpu_kick(vcpu);
++    }
++#endif
+ 
+     /* Only arm here: callbacks may call us, so they never run from this path. */
+     svm_arm_soonest();
+     return free_slot;
+ }
+ 
++guest_timeout_handle_t guest_time_request_timeout(uint64_t tsc_delta, guest_timeout_callback_t callback_fn,
++                                                  size_t cookie)
++{
++    return guest_time_request_timeout_on(vmm_vcpu_self(), tsc_delta, callback_fn, cookie);
++}
++
++void guest_time_vcpu_resume(void)
++{
++#if defined(SVM_DEADLINE)
++    guest_time_user_error_check();
++    svm_arm_soonest();
++#endif
++}
++
+ bool guest_time_cancel_timeout(guest_timeout_handle_t handle)
+ {
+     guest_time_user_error_check();
+diff --git a/src/arch/x86_64/smp.c b/src/arch/x86_64/smp.c
+index 65cb92d..b3dcfa5 100644
+--- a/src/arch/x86_64/smp.c
++++ b/src/arch/x86_64/smp.c
+@@ -210,6 +210,11 @@ static void vmm_vcpu_thread(void)
+     for (;;) {
+         vmm_vcpu_sync();
+         bool on = c->entry->is_on;
++#if defined(CONFIG_X86_SVM)
++        /* With deadlines on VMEnter: this VCPU's soonest deadline into its VMEnter, or (halted,
++         * waiting for a SIPI) its timeouts to the timer driver */
++        guest_time_vcpu_resume();
++#endif
+         vmm_unlock();
+ 
+         seL4_Word badge = 0, info = 0;
+-- 
+2.43.0
+

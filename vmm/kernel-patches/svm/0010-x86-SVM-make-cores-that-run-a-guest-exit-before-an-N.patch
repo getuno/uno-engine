@@ -1,0 +1,203 @@
+From b2adf3de2d9d33f9ee0a71cf8d76d2e3b619e6cd Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 06:00:00 +0000
+Subject: [PATCH] x86/SVM: make cores that run a guest exit before an NPT flush
+ returns (SMP)
+
+invept() of the SVM backend asked every core to flush all ASIDs at its next
+VMRUN. A core that was running a guest at that moment kept using the old
+translations until its next #VMEXIT: a timer tick, or not at all for a guest
+that does not exit. So on a multi-core host, after Page_Unmap (or deleting a
+frame capability, or an NPT root, or clearing dirty flags) returned, a VCPU
+of the same guest on another core could still read and write the frame,
+also after it had been retyped and given to someone else.
+
+Now invept() sends a blocking remote call (IpiRemoteCall_SVMFlushNPT) to
+every other core that may be in guest mode and waits until each has taken
+it. A core in guest mode takes the IPI as a physical interrupt (INTR is a
+mandatory intercept), handles it in the kernel and its next VMRUN carries
+TLB_CONTROL = flush all. Cores not running a guest are not interrupted: they
+flush at their next VMRUN as before.
+
+No lock is held around VMRUN, so "may be in guest mode" is a per-core flag
+set before the core takes its flush request and cleared when the #VMEXIT is
+handled. Store-then-load on both sides with sequentially consistent atomics:
+either the entering core sees the request or invept() sees the flag and
+kicks the core. The request is now taken with an atomic exchange; the
+previous load followed by a separate store could lose a request that arrived
+in between.
+
+Built only with ENABLE_SMP_SUPPORT; a single-core SVM kernel changes only in
+the atomic exchange. A multi-core SVM kernel had never been built: svm.c
+missed the declaration of Arch_leaveVMAsyncTransfer (used by
+VMCheckBoundNotification); the include is added here. Checked in QEMU TCG with 2 cores (tests/svm, SMP case):
+a guest spinning on core 1 over a page faults on it before Page_Unmap on core
+0 returns and never sees what the VMM writes into the frame afterwards;
+without the remote call it keeps reading the frame.
+---
+ include/arch/x86/arch/object/svm.h |  4 ++
+ include/arch/x86/arch/smp/ipi.h    |  4 ++
+ src/arch/x86/object/svm.c          | 61 +++++++++++++++++++++++++++---
+ src/arch/x86/smp/ipi.c             |  5 +++
+ 4 files changed, 68 insertions(+), 6 deletions(-)
+
+diff --git a/include/arch/x86/arch/object/svm.h b/include/arch/x86/arch/object/svm.h
+index 318e274..dff0860 100644
+--- a/include/arch/x86/arch/object/svm.h
++++ b/include/arch/x86/arch/object/svm.h
+@@ -86,5 +86,9 @@ unverified_compile_assert(svm_vcpu_fpu_state_alignment_valid,
+ bool_t svm_init(void);
+ /* Prepares the VMCB of the current thread's VCPU for VMRUN (called from restore_svm). */
+ void svm_prepare_vmrun(tcb_t *tcb, vcpu_t *vcpu);
++#ifdef ENABLE_SMP_SUPPORT
++/* uno-vmm: remote call of invept() (svm.c) */
++void svm_flush_npt_local(void);
++#endif
+ 
+ #endif /* CONFIG_X86_SVM */
+diff --git a/include/arch/x86/arch/smp/ipi.h b/include/arch/x86/arch/smp/ipi.h
+index eee60ee..b50875c 100644
+--- a/include/arch/x86/arch/smp/ipi.h
++++ b/include/arch/x86/arch/smp/ipi.h
+@@ -13,6 +13,10 @@ typedef enum {
+ #ifdef CONFIG_VTX
+     IpiRemoteCall_ClearCurrentVCPU,
+     IpiRemoteCall_VMCheckBoundNotification,
++#ifdef CONFIG_X86_SVM
++    /* uno-vmm: invept() kicks cores that are running a guest (svm.c) */
++    IpiRemoteCall_SVMFlushNPT,
++#endif
+ #endif
+     IpiRemoteCall_InvalidatePageStructureCacheASID,
+     IpiRemoteCall_InvalidateTranslationSingle,
+diff --git a/src/arch/x86/object/svm.c b/src/arch/x86/object/svm.c
+index bfd2dd8..4bc103d 100644
+--- a/src/arch/x86/object/svm.c
++++ b/src/arch/x86/object/svm.c
+@@ -44,6 +44,10 @@
+ #include <util.h>
+ #include <sel4/arch/vmenter.h>
+ #include <sel4/arch/svm.h>
++#ifdef ENABLE_SMP_SUPPORT
++#include <smp/ipi.h>
++#include <arch/object/tcb.h> /* Arch_leaveVMAsyncTransfer (VMCheckBoundNotification) */
++#endif
+ 
+ #define MSR_EFER_SVME     BIT(12)
+ #define MSR_VM_CR         0xC0010114
+@@ -95,6 +99,12 @@ static uint32_t svm_mxcsr_mask;
+ static word_t svm_asid_generation[CONFIG_MAX_NUM_NODES];
+ static uint32_t svm_next_asid[CONFIG_MAX_NUM_NODES];
+ static bool_t svm_flush_all[CONFIG_MAX_NUM_NODES];
++#ifdef ENABLE_SMP_SUPPORT
++/* uno-vmm: true from just before a core reads its flush request for a VMRUN until the #VMEXIT is
++ * handled, i.e. whenever a guest may be running there on translations that request has not
++ * flushed. See invept(). */
++static bool_t svm_in_guest[CONFIG_MAX_NUM_NODES];
++#endif
+ 
+ /* ---- VMCB access ---- */
+ 
+@@ -294,14 +304,47 @@ void clearVPIDIOPortMappings(vpid_t vpid, uint16_t first, uint16_t last)
+ {
+ }
+ 
+-/* An NPT entry was removed or replaced: drop every cached guest translation on the next
+- * VMRUN. TODO(SMP): needs the same on all cores plus a kick of VCPUs running there. */
++/* An NPT entry was removed or replaced (or a root deleted, or dirty flags cleared): every cached
++ * guest translation must go before any guest runs on it again, on every core.
++ *
++ * uno-vmm: each core flushes all ASIDs (TLB_CONTROL) at its next VMRUN. That alone left a guest
++ * that is running on another core at this moment on its old translations until its next #VMEXIT
++ * (a timer tick, or never for a guest that does not exit): after the unmap returned, the frame
++ * could be retyped and given to someone else while that guest still read and wrote it. Such
++ * cores are now made to exit before this returns: a blocking remote call, which a core in guest
++ * mode takes as a physical interrupt (INTR is always intercepted) and acknowledges from the
++ * kernel; its next VMRUN carries the flush.
++ *
++ * Ordering (no lock is held around VMRUN): this core stores the request and then reads
++ * svm_in_guest; a core about to enter stores svm_in_guest and then takes its request with an
++ * atomic exchange. Both sides are sequentially consistent, so either the entering core sees the
++ * request, or this core sees it in guest mode and kicks it. The exchange (it was a load and a
++ * separate store) also keeps a request that arrives between the two from being lost. */
+ void invept(ept_pml4e_t *ept_pml4)
+ {
+     for (word_t i = 0; i < CONFIG_MAX_NUM_NODES; i++) {
+-        svm_flush_all[i] = true;
++        __atomic_store_n(&svm_flush_all[i], true, __ATOMIC_SEQ_CST);
++    }
++#ifdef ENABLE_SMP_SUPPORT
++    word_t mask = 0;
++    for (word_t i = 0; i < CONFIG_MAX_NUM_NODES; i++) {
++        if (i != getCurrentCPUIndex() && __atomic_load_n(&svm_in_guest[i], __ATOMIC_SEQ_CST)) {
++            mask |= BIT(i);
++        }
++    }
++    if (mask) {
++        doRemoteMaskOp0Arg(IpiRemoteCall_SVMFlushNPT, mask);
+     }
++#endif
++}
++
++#ifdef ENABLE_SMP_SUPPORT
++/* The remote call of invept(): getting here already took the core out of guest mode. */
++void svm_flush_npt_local(void)
++{
++    __atomic_store_n(&svm_flush_all[getCurrentCPUIndex()], true, __ATOMIC_SEQ_CST);
+ }
++#endif
+ 
+ /* ---- guest FPU state ---- */
+ 
+@@ -749,7 +792,7 @@ void svm_prepare_vmrun(tcb_t *tcb, vcpu_t *vcpu)
+         if (svm_next_asid[cpu] > svm_max_asid) {
+             svm_asid_generation[cpu]++;
+             svm_next_asid[cpu] = 1;
+-            svm_flush_all[cpu] = true;
++            __atomic_store_n(&svm_flush_all[cpu], true, __ATOMIC_RELAXED);
+         }
+         vcpu->asid = svm_next_asid[cpu]++;
+         vcpu->asid_generation = svm_asid_generation[cpu];
+@@ -767,8 +810,11 @@ void svm_prepare_vmrun(tcb_t *tcb, vcpu_t *vcpu)
+     VMCB64(vcpu, SEL4_SVM_VMCB_IOPM_BASE) = pptr_to_paddr(vcpu->io);
+     VMCB64(vcpu, SEL4_SVM_VMCB_MSRPM_BASE) = kpptr_to_paddr(svm_msrpm);
+     VMCB32(vcpu, SEL4_SVM_VMCB_ASID) = vcpu->asid;
+-    VMCB32(vcpu, SEL4_SVM_VMCB_TLB_CONTROL) = svm_flush_all[cpu] ? SVM_TLB_CONTROL_FLUSH_ALL : SVM_TLB_CONTROL_NONE;
+-    svm_flush_all[cpu] = false;
++#ifdef ENABLE_SMP_SUPPORT
++    __atomic_store_n(&svm_in_guest[cpu], true, __ATOMIC_SEQ_CST);
++#endif
++    VMCB32(vcpu, SEL4_SVM_VMCB_TLB_CONTROL) = __atomic_exchange_n(&svm_flush_all[cpu], false, __ATOMIC_SEQ_CST) ?
++                                              SVM_TLB_CONTROL_FLUSH_ALL : SVM_TLB_CONTROL_NONE;
+     VMCB64(vcpu, SEL4_SVM_VMCB_INT_CTL) = (VMCB64(vcpu, SEL4_SVM_VMCB_INT_CTL) & SVM_INT_CTL_VMM_MASK) |
+                                           SVM_INT_CTL_V_INTR_MASKING;
+     VMCB64(vcpu, SEL4_SVM_VMCB_INT_STATE) &= 1;
+@@ -845,6 +891,9 @@ exception_t handleVmexit(void)
+     vcpu_t *vcpu = tcb->tcbArch.tcbVCPU;
+     uint64_t code = VMCB64(vcpu, SEL4_SVM_VMCB_EXITCODE);
+ 
++#ifdef ENABLE_SMP_SUPPORT
++    __atomic_store_n(&svm_in_guest[CURRENT_CPU_INDEX()], false, __ATOMIC_RELEASE);
++#endif
+     vcpu->gp_registers[VCPU_EAX] = VMCB64(vcpu, SEL4_SVM_VMCB_RAX);
+ 
+     if (code != SEL4_SVM_EXIT_INVALID) {
+diff --git a/src/arch/x86/smp/ipi.c b/src/arch/x86/smp/ipi.c
+index b672489..9b797ca 100644
+--- a/src/arch/x86/smp/ipi.c
++++ b/src/arch/x86/smp/ipi.c
+@@ -54,6 +54,11 @@ void handleRemoteCall(IpiRemoteCall_t call, word_t arg0, word_t arg1, word_t arg
+             }
+             break;
+         }
++#ifdef CONFIG_X86_SVM
++        case IpiRemoteCall_SVMFlushNPT:
++            svm_flush_npt_local();
++            break;
++#endif
+ #endif
+         default:
+             Mode_handleRemoteCall((IpiModeRemoteCall_t)call, arg0, arg1, arg2);
+-- 
+2.43.0
+

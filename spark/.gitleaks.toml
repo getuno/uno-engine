@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# gitleaks' default rules, with one exception: the vendored biscuit-auth's tests carry upstream sample
+# public keys (hex test vectors of the key format), not secrets.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "biscuit-auth upstream test vectors (public sample keys)"
+targetRules = ["generic-api-key"]
+paths = ['''crates/uno-policy/third_party/biscuit-auth/src/bwk\.rs$''']

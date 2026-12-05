@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fuzzing of the fetch PD core: what the node takes from sites, proxies and resolvers
+# on the internet, and what the apps put in their requests. `cargo +nightly fuzz run <target>` here
+# (fuzzing harnesses for fetch/core).
+[package]
+name = "spark-fetch-core-fuzz"
+license = "GPL-3.0-or-later"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+spark-fetch-core = { path = ".." }
+spark-proto = { path = "../../../crates/spark-proto" }
+spark-bmsg = { path = "../../../crates/spark-bmsg", features = ["relay"] }
+spark-seal = { path = "../../../crates/spark-seal" }
+spark-tls-spike = { path = "../../../spike/tls-nostd" }
+url = { version = "2.5.8" }
+# what ../tests/common (the fake internet) needs
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "std"] }
+rustls = { version = "=0.23.45", default-features = false, features = ["tls12"] }
+pki-types = { package = "rustls-pki-types", version = "1" }
+x509-cert = { version = "0.2.5", features = ["builder"] }
+der = { version = "0.7", features = ["alloc", "oid"] }
+p256 = { version = "0.13.2", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = { version = "0.10", features = ["oid"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "http_resp"
+path = "fuzz_targets/http_resp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_answer"
+path = "fuzz_targets/dns_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "site_answer"
+path = "fuzz_targets/site_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_answer"
+path = "fuzz_targets/proxy_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secrets_prepare"
+path = "fuzz_targets/secrets_prepare.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay"
+path = "fuzz_targets/relay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "body_scan"
+path = "fuzz_targets/body_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fetch_big"
+path = "fuzz_targets/fetch_big.rs"
+test = false
+doc = false
+bench = false

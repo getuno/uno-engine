@@ -1,0 +1,144 @@
+From af4838e895275177cf885c64069c60a7c02e0d3c Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 21:02:17 +0000
+Subject: [PATCH 2/2] x86/AMD-Vi: map 2 MiB and 1 GiB frames with
+ seL4_X86_Page_MapIO
+
+A large frame is one entry in the I/O page table one (2 MiB) or two (1 GiB)
+levels above the last, which is the regular AMD page table format. The I/O
+address must be aligned to the size of the frame (seL4_AlignmentError); a
+table of smaller pages in the way is seL4_DeleteFirst, as is mapping a
+table or a small page where a large frame is.
+
+The RAM of a pass-through guest is tens of gigabytes: with 4 KiB frames
+alone its DMA mapping would need millions of capabilities.
+---
+ src/arch/x86/object/iospace_amdvi.c | 44 +++++++++++++++++++----------
+ 1 file changed, 29 insertions(+), 15 deletions(-)
+
+diff --git a/src/arch/x86/object/iospace_amdvi.c b/src/arch/x86/object/iospace_amdvi.c
+index 1ac06bb..18e7a3f 100644
+--- a/src/arch/x86/object/iospace_amdvi.c
++++ b/src/arch/x86/object/iospace_amdvi.c
+@@ -15,11 +15,16 @@
+  * is, in AMD terms, a level (levels - d) table. The 4 KiB pages are in the tables at depth
+  * levels - 1.
+  *
++ * Frames of 2 MiB and 1 GiB are mapped as one entry in the table one or two levels above
++ * the last (AMD: an entry with next level 0 above level 1 is a page of that level's size).
++ * The VT-d backend maps 4 KiB frames only.
++ *
+  * Differences from the VT-d backend, all on the side of refusing:
+  *  - an I/O page table is cleared when it is unmapped by invocation. Without that it keeps
+  *    its pointers to lower tables and frames while unreachable, their memory can be freed
+  *    and reused, and mapping the table again would hand the device the stale pointers;
+- *  - a table cannot be mapped below the last level (VT-d installs it as if it were a page);
++ *  - a table cannot be mapped below the last level (VT-d installs it as if it were a page)
++ *    nor where a large frame is mapped;
+  *  - I/O addresses beyond the translated range are refused instead of truncated.
+  */
+ 
+@@ -75,6 +80,13 @@ static inline word_t amdvi_cap_address(word_t io_address)
+     return (word_t)((sword_t)(io_address << (wordBits - AMDVI_IO_ADDRESS_BITS)) >> (wordBits - AMDVI_IO_ADDRESS_BITS));
+ }
+ 
++/* Depth of the table that holds the entry of a frame: the last one for 4 KiB, one above
++ * for 2 MiB (X86_LargePage), two above for 1 GiB (X64_HugePage) */
++static inline word_t amdvi_frame_depth(cap_t cap)
++{
++    return AMDVI_LAST_DEPTH - (pageBitsForSize(cap_frame_cap_get_capFSize(cap)) - PAGE_BITS) / seL4_IOPageTableIndexBits;
++}
++
+ /* Walk from the root towards io_address. Returns the slot for it in the table at max_depth,
+  * or the slot where the walk ended earlier because it does not point to a lower table. */
+ static amdvi_lookup_t amdvi_lookup(uint64_t *root, word_t io_address, word_t max_depth)
+@@ -247,6 +259,8 @@ exception_t decodeX86IOMapInvocation(
+     amdvi_lookup_t lu;
+     vm_rights_t frame_cap_rights;
+     seL4_CapRights_t dma_cap_rights_mask;
++    word_t     frame_bits = pageBitsForSize(cap_frame_cap_get_capFSize(cap));
++    word_t     depth = amdvi_frame_depth(cap);
+ 
+     if (current_extra_caps.excaprefs[0] == NULL || length < 2) {
+         userError("X86PageMapIO: Truncated message.");
+@@ -254,13 +268,6 @@ exception_t decodeX86IOMapInvocation(
+         return EXCEPTION_SYSCALL_ERROR;
+     }
+ 
+-    if (cap_frame_cap_get_capFSize(cap) != X86_SmallPage) {
+-        userError("X86PageMapIO: Invalid page size.");
+-        current_syscall_error.type = seL4_InvalidCapability;
+-        current_syscall_error.invalidCapNumber = 0;
+-        return EXCEPTION_SYSCALL_ERROR;
+-    }
+-
+     if (cap_frame_cap_get_capFMappedASID(cap) != asidInvalid) {
+         userError("X86PageMapIO: Page already mapped.");
+         current_syscall_error.type = seL4_InvalidCapability;
+@@ -294,6 +301,11 @@ exception_t decodeX86IOMapInvocation(
+         return EXCEPTION_SYSCALL_ERROR;
+     }
+     io_address &= ~MASK(PAGE_BITS);
++    if (io_address & MASK(frame_bits)) {
++        userError("X86PageMapIO: IO address not aligned to the size of the frame.");
++        current_syscall_error.type = seL4_AlignmentError;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
+ 
+     root = amdvi_get_root(device);
+     if (root == NULL) {
+@@ -303,12 +315,13 @@ exception_t decodeX86IOMapInvocation(
+         return EXCEPTION_SYSCALL_ERROR;
+     }
+ 
+-    lu = amdvi_lookup(root, io_address, AMDVI_LAST_DEPTH);
++    /* a page or, for a large frame, a table of smaller pages is already there */
++    lu = amdvi_lookup(root, io_address, depth);
+     if (*lu.slot & AMDVI_PTE_PR) {
+         current_syscall_error.type = seL4_DeleteFirst;
+         return EXCEPTION_SYSCALL_ERROR;
+     }
+-    if (lu.depth != AMDVI_LAST_DEPTH) {
++    if (lu.depth != depth) {
+         current_syscall_error.type = seL4_FailedLookup;
+         current_syscall_error.failedLookupWasSource = false;
+         return EXCEPTION_SYSCALL_ERROR;
+@@ -334,7 +347,7 @@ exception_t decodeX86IOMapInvocation(
+     slot->cap = cap;
+     *lu.slot = pte;
+     /* the IOMMU may have cached "not present" for this page */
+-    amdvi_flush(device, io_address, false);
++    amdvi_flush(device, io_address, frame_bits != PAGE_BITS);
+     return EXCEPTION_NONE;
+ }
+ 
+@@ -384,21 +397,22 @@ void unmapIOPage(cap_t cap)
+     word_t     device = cap_frame_cap_get_capFMappedASID(cap);
+     word_t     io_address = amdvi_io_address(cap_frame_cap_get_capFMappedAddress(cap));
+     uint64_t  *root = amdvi_get_root(device);
++    word_t     depth = amdvi_frame_depth(cap);
+     amdvi_lookup_t lu;
+ 
+     if (root == NULL) {
+         return;
+     }
+ 
+-    lu = amdvi_lookup(root, io_address, AMDVI_LAST_DEPTH);
++    lu = amdvi_lookup(root, io_address, depth);
+     /* only if the slot still maps this frame: the path to it may be gone or lead
+-     * elsewhere by now */
+-    if (lu.depth == AMDVI_LAST_DEPTH && (*lu.slot & AMDVI_PTE_PR) &&
++     * elsewhere by now (for a large frame: to a table of smaller pages) */
++    if (lu.depth == depth && (*lu.slot & AMDVI_PTE_PR) && !amdvi_pte_is_table(*lu.slot) &&
+         AMDVI_PTE_ADDR(*lu.slot) == pptr_to_paddr((void *)cap_frame_cap_get_capFBasePtr(cap))) {
+         *lu.slot = 0;
+     }
+     /* in any case nothing of what this capability described stays cached */
+-    amdvi_flush(device, io_address, false);
++    amdvi_flush(device, io_address, depth != AMDVI_LAST_DEPTH);
+ }
+ 
+ exception_t performX86IOUnMapInvocation(cap_t cap, cte_t *ctSlot)
+-- 
+2.50.0
+

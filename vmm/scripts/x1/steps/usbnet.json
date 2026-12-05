@@ -1,0 +1,52 @@
+[
+ {
+  "name": "seL4 boot finished",
+  "expect": "Booting all finished"
+ },
+ {
+  "name": "usb PD up",
+  "expect": "USBNET\\|driver PD up",
+  "timeout": 30
+ },
+ {
+  "name": "USB adapter link up",
+  "expect": "USBNET\\|link up, MAC [0-9a-f:]+ \\((CDC-ECM|RNDIS), promiscuous\\)",
+  "timeout": 60
+ },
+ {
+  "name": "VMM starts the guest",
+  "expect": "starting guest in long mode at 0x[0-9a-f]+"
+ },
+ {
+  "name": "guest got DHCP lease (USB net)",
+  "expect": "lease of 10\\.0\\.2\\.15 obtained",
+  "timeout": 60
+ },
+ {
+  "name": "login prompt",
+  "expect": "login: ",
+  "send": "root\n"
+ },
+ {
+  "name": "shell prompt",
+  "expect": "# ",
+  "send": "ping -c 3 -W 3 10.0.2.2 && echo NET_PING_OK_$((40+2))\n"
+ },
+ {
+  "name": "ping to host gateway 10.0.2.2",
+  "expect": "NET_PING_OK_42",
+  "timeout": 40,
+  "send": "wget -q -T 10 -O - http://10.0.2.2:{HTTP_PORT}/usbnet\n"
+ },
+ {
+  "name": "HTTP GET to host server (TCP)",
+  "expect": "UNO_V0_HTTP_{TOKEN}",
+  "timeout": 40,
+  "send": "wget -q -T 20 -O /dev/null http://10.0.2.2:{HTTP_PORT}/big && echo HTTP_BIG_OK_$((5+5))\n"
+ },
+ {
+  "name": "second TCP transfer",
+  "expect": "HTTP_BIG_OK_10",
+  "timeout": 60
+ }
+]

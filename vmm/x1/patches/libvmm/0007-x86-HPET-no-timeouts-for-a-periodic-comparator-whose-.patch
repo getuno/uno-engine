@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 02:30:00 +0000
+Subject: [PATCH] x86 HPET: no timeouts for a periodic comparator whose
+ interrupt is off
+
+The emulated HPET re-armed comparator 0 every period for as long as it was in
+periodic mode, whether or not its interrupt was enabled. Linux uses the HPET
+as its tick only until the local APIC timer is calibrated; it then shuts the
+HPET clock event device down by clearing the interrupt enable bit and leaves
+the periodic bit and the period as they are. From then on every period (1 ms
+with HZ=1000) ended in a guest timeout that injected nothing: with the VMX
+preemption timer, one VM exit per millisecond for the whole life of the guest.
+
+Seen with the X1 hardware VMM (uno-vmm x1/hw), diagnostic panel, on an idle
+guest: about 935 timer exits a second with 4 interrupts injected a second and
+the guest's local APIC timer armed for 500 ms (QEMU+KVM with nested VT-x; on
+the test server the same guest showed 929 timer exits a second).
+
+Now the period is not re-armed while the interrupt is off; it starts again,
+one period from then, when the guest turns the interrupt on, and as before
+when it restarts the main counter or writes the comparator.
+---
+ src/arch/x86_64/hpet.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/arch/x86_64/hpet.c b/src/arch/x86_64/hpet.c
+index 212ef2f..e448aa2 100644
+--- a/src/arch/x86_64/hpet.c
++++ b/src/arch/x86_64/hpet.c
+@@ -215,6 +215,15 @@
+     if (comparator == 0 && timer_n_in_periodic_mode(0) && hpet_regs.comparators[0].comparator_increment) {
+         uint32_t main_counter_val = main_counter_value();
+         hpet_regs.comparators[0].current_comparator = main_counter_val + hpet_regs.comparators[0].comparator_increment;
++        if (!timer_n_irq_on(0)) {
++            /* uno-vmm: with its interrupt off the comparator has nobody to tell about the next period,
++             * and a timeout for it is one VM exit per period for nothing. Linux leaves the HPET like
++             * this for good once the local APIC timer has taken over (it clears the interrupt enable
++             * bit and leaves the periodic one set): an idle guest then cost about 1000 exits a second.
++             * The period starts again when the guest turns the interrupt on (the config write below)
++             * or restarts the main counter. */
++            return;
++        }
+         hpet_maintenance(0);
+     }
+ }
+@@ -343,6 +352,13 @@
+         }
+         virq_register(X86_IOAPIC_IRQ_ROUTE(0, get_timer_n_ioapic_pin(comparator)), NULL, NULL);
+         regs->irq_registered = true;
++        /* uno-vmm: a periodic comparator that was left without a timeout while its interrupt was off
++         * (hpet_handle_timer_ntfn) runs again, one period from now */
++        if (comparator == 0 && periodic_new && regs->comparator_increment && counter_on()
++            && !regs->timeout_handle_valid) {
++            regs->current_comparator = main_counter_value() + regs->comparator_increment;
++            hpet_maintenance(0);
++        }
+     } else if (irq_en_old && !irq_en_new && regs->irq_registered) {
+         virq_deregister(X86_IOAPIC_IRQ_ROUTE(0, get_timer_n_ioapic_pin(comparator)));
+         regs->irq_registered = false;
+-- 
+2.43.0
+

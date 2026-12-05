@@ -1,0 +1,240 @@
+From 1e61c5760c1842a6ba222b69a200d000bade815c Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 14:35:14 -0300
+Subject: [PATCH 5/5] x86/SVM: save and restore the complete VCPU state; #UD
+ for SVM-only instructions
+
+svm_vcpu_save()/svm_vcpu_restore() move everything the kernel keeps of a
+stopped VCPU: 68 VMCB fields (all segments, control registers, EFER,
+DR6/7, RFLAGS, RSP, SYSCALL/SYSENTER MSRs, CR2, PAT, TSC offset, interrupt
+control and shadow, the VMM's intercepts), the GPRs (ReadGPRs, kernel
+patch 0006), the XSAVE image (ReadFPU/WriteFPU), RIP/intercepts/EVENTINJ
+of the VMEnter state, DR0-3 copies and the halted state. Guest XCR0 is
+the kernel's XCR0 and is checked on restore. With guest RAM and the VMM's
+device models this is a complete memory snapshot of the VCPU; no further
+kernel support is needed.
+
+VMRUN/VMLOAD/VMSAVE/STGI/CLGI/SKINIT/INVLPGA/INVLPGB/TLBSYNC and VMMCALL
+(intercepted by the kernel) raise #UD in the guest, RDPMC #GP, INVD is a
+no-op: the guest's virtual CPU has no SVM, hypercalls or PMU.
+---
+ include/libvmm/arch/x86_64/svm.h | 22 ++++++++
+ src/arch/x86_64/svm.c            | 96 ++++++++++++++++++++++++++++++++
+ src/arch/x86_64/svm_fault.c      | 37 ++++++++++--
+ 3 files changed, 150 insertions(+), 5 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/svm.h b/include/libvmm/arch/x86_64/svm.h
+index 5bc0394..20cec2f 100644
+--- a/include/libvmm/arch/x86_64/svm.h
++++ b/include/libvmm/arch/x86_64/svm.h
+@@ -77,6 +77,28 @@ int svm_exit_insn_len(const uint8_t *opcode, int opcode_len);
+ /* Copy up to 15 instruction bytes at the exit RIP; returns how many could be read. */
+ int svm_fetch_insn(uint8_t *buf, int len);
+ 
++/* Complete architectural state of a stopped VCPU, as far as the kernel keeps it: with guest
++ * RAM and the VMM's device models (local/I/O APIC, HPET, virtio, guest timeouts) this is all a
++ * memory snapshot of the guest needs. Save and restore only while the VCPU is stopped and no VM
++ * exit is being handled: from notified(), or after fault_handle() has returned. */
++#define SVM_SNAPSHOT_NUM_FIELDS 68
++#define SVM_SNAPSHOT_FPU_WORDS (((CONFIG_XSAVE_SIZE + 63) / 64) * SEL4_SVM_FPU_CHUNK_WORDS)
++struct svm_vcpu_snapshot {
++    uint64_t vmcb[SVM_SNAPSHOT_NUM_FIELDS]; /* values of svm_snapshot_fields[] */
++    seL4_VCPUContext gprs;                  /* RAX..R15 except RSP (RSP is in vmcb[]) */
++    uint64_t rip, intercepts, eventinj;     /* passed with every VMEnter */
++    uint64_t fpu[SVM_SNAPSHOT_FPU_WORDS];   /* the kernel's XSAVE image of the guest */
++    uint64_t xcr0;                          /* guest XCR0 == host XCR0 (XSETBV is intercepted) */
++    uint64_t dr[4];                         /* DR0-3: VMM copies, not loaded into the CPU */
++    uint64_t int_ctl_vmm;                   /* INT_CTL as last written by the VMM */
++    bool halted;                            /* in HLT, waiting for an interrupt */
++};
++extern const uint16_t svm_snapshot_fields[SVM_SNAPSHOT_NUM_FIELDS];
++bool svm_vcpu_save(struct svm_vcpu_snapshot *s);
++bool svm_vcpu_restore(const struct svm_vcpu_snapshot *s);
++/* Guest DR0-DR3 (written by the DR intercepts in svm_fault.c) */
++extern uint64_t svm_guest_dr[4];
++
+ /* Statistics of VM exits by EXITCODE, for the VMM's own reporting */
+ void svm_exit_stats_print(void);
+ 
+diff --git a/src/arch/x86_64/svm.c b/src/arch/x86_64/svm.c
+index ad4b7b8..609a8db 100644
+--- a/src/arch/x86_64/svm.c
++++ b/src/arch/x86_64/svm.c
+@@ -584,6 +584,102 @@ bool svm_vcpu_is_halted(void)
+     return svm_halted;
+ }
+ 
++/* ---- complete VCPU state (snapshots) ---- */
++
++uint64_t svm_guest_dr[4];
++
++#define SEG_FIELDS(n) SEL4_SVM_VMCB_SEG_SELECTOR(n), SEL4_SVM_VMCB_SEG_ATTRIB(n), SEL4_SVM_VMCB_SEG_LIMIT(n), \
++                      SEL4_SVM_VMCB_SEG_BASE(n)
++/* Every VMCB field the guest can change or the VMM sets, except RIP, the MISC1 intercepts and
++ * EVENTINJ (VMEnter message) and RAX (GPRs). Kernel-owned fields (ASID, nCR3, maps, ...) are
++ * rebuilt by the kernel at every VMRUN and are not guest state. */
++const uint16_t svm_snapshot_fields[SVM_SNAPSHOT_NUM_FIELDS] = {
++    SEL4_SVM_VMCB_INTERCEPT_CR, SEL4_SVM_VMCB_INTERCEPT_DR, SEL4_SVM_VMCB_INTERCEPT_EXC,
++    SEL4_SVM_VMCB_INTERCEPT_MISC2, SEL4_SVM_VMCB_PAUSE_THRESHOLD, SEL4_SVM_VMCB_PAUSE_COUNT,
++    SEL4_SVM_VMCB_TSC_OFFSET, SEL4_SVM_VMCB_INT_CTL, SEL4_SVM_VMCB_INT_STATE,
++    SEG_FIELDS(SEL4_SVM_SEG_ES), SEG_FIELDS(SEL4_SVM_SEG_CS), SEG_FIELDS(SEL4_SVM_SEG_SS),
++    SEG_FIELDS(SEL4_SVM_SEG_DS), SEG_FIELDS(SEL4_SVM_SEG_FS), SEG_FIELDS(SEL4_SVM_SEG_GS),
++    SEG_FIELDS(SEL4_SVM_SEG_GDTR), SEG_FIELDS(SEL4_SVM_SEG_LDTR), SEG_FIELDS(SEL4_SVM_SEG_IDTR),
++    SEG_FIELDS(SEL4_SVM_SEG_TR),
++    SEL4_SVM_VMCB_CPL, SEL4_SVM_VMCB_EFER, SEL4_SVM_VMCB_CR4, SEL4_SVM_VMCB_CR3, SEL4_SVM_VMCB_CR0,
++    SEL4_SVM_VMCB_DR7, SEL4_SVM_VMCB_DR6, SEL4_SVM_VMCB_RFLAGS, SEL4_SVM_VMCB_RSP, SEL4_SVM_VMCB_STAR,
++    SEL4_SVM_VMCB_LSTAR, SEL4_SVM_VMCB_CSTAR, SEL4_SVM_VMCB_SFMASK, SEL4_SVM_VMCB_KERNEL_GS_BASE,
++    SEL4_SVM_VMCB_SYSENTER_CS, SEL4_SVM_VMCB_SYSENTER_ESP, SEL4_SVM_VMCB_SYSENTER_EIP, SEL4_SVM_VMCB_CR2,
++    SEL4_SVM_VMCB_G_PAT,
++};
++
++bool svm_vcpu_save(struct svm_vcpu_snapshot *s)
++{
++    if (ex.valid) {
++        LOG_VMM_ERR("svm_vcpu_save: a VM exit is being handled\n");
++        return false;
++    }
++    for (int i = 0; i < SVM_SNAPSHOT_NUM_FIELDS; i++) {
++        s->vmcb[i] = svm_vmcb_read(svm_snapshot_fields[i]);
++    }
++    /* libsel4 returns a structure parameter through a pointer, not in a result structure */
++    seL4_Error gprs_err = seL4_X86_VCPU_ReadGPRs(VCPU_CAP, &s->gprs);
++    if (gprs_err != seL4_NoError) {
++        LOG_VMM_ERR("svm_vcpu_save: ReadGPRs failed: %d\n", (int)gprs_err);
++        return false;
++    }
++    s->rip = microkit_x86_vcpu_state.rip;
++    s->intercepts = microkit_x86_vcpu_state.prim_proc_ctl;
++    s->eventinj = microkit_x86_vcpu_state.irq_info;
++    for (int c = 0; c < SVM_SNAPSHOT_FPU_WORDS / SEL4_SVM_FPU_CHUNK_WORDS; c++) {
++        seL4_X86_VCPU_ReadFPU_t f = seL4_X86_VCPU_ReadFPU(VCPU_CAP, c);
++        if (f.error != seL4_NoError) {
++            LOG_VMM_ERR("svm_vcpu_save: ReadFPU(%d) failed: %d\n", c, (int)f.error);
++            return false;
++        }
++        uint64_t *w = &s->fpu[c * SEL4_SVM_FPU_CHUNK_WORDS];
++        w[0] = f.w0, w[1] = f.w1, w[2] = f.w2, w[3] = f.w3, w[4] = f.w4, w[5] = f.w5, w[6] = f.w6, w[7] = f.w7;
++    }
++    s->xcr0 = CONFIG_XSAVE_FEATURE_SET;
++    memcpy(s->dr, svm_guest_dr, sizeof(s->dr));
++    s->int_ctl_vmm = svm_int_ctl;
++    s->halted = svm_halted;
++    return true;
++}
++
++bool svm_vcpu_restore(const struct svm_vcpu_snapshot *s)
++{
++    if (ex.valid) {
++        LOG_VMM_ERR("svm_vcpu_restore: a VM exit is being handled\n");
++        return false;
++    }
++    if (s->xcr0 != CONFIG_XSAVE_FEATURE_SET) {
++        /* the XSAVE image format follows XCR0, which is fixed by the kernel configuration */
++        LOG_VMM_ERR("svm_vcpu_restore: snapshot XCR0 0x%lx, this kernel 0x%lx\n", s->xcr0,
++                    (uint64_t)CONFIG_XSAVE_FEATURE_SET);
++        return false;
++    }
++    for (int c = 0; c < SVM_SNAPSHOT_FPU_WORDS / SEL4_SVM_FPU_CHUNK_WORDS; c++) {
++        const uint64_t *w = &s->fpu[c * SEL4_SVM_FPU_CHUNK_WORDS];
++        seL4_Error err = seL4_X86_VCPU_WriteFPU(VCPU_CAP, c, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++        if (err != seL4_NoError) {
++            LOG_VMM_ERR("svm_vcpu_restore: WriteFPU(%d) refused: %d\n", c, (int)err);
++            return false;
++        }
++    }
++    for (int i = 0; i < SVM_SNAPSHOT_NUM_FIELDS; i++) {
++        svm_vmcb_write(svm_snapshot_fields[i], s->vmcb[i]);
++    }
++    microkit_vcpu_x86_write_regs(GUEST_BOOT_VCPU_ID, (seL4_VCPUContext *)&s->gprs);
++    microkit_x86_vcpu_state.rip = s->rip;
++    microkit_x86_vcpu_state.prim_proc_ctl = s->intercepts;
++    microkit_x86_vcpu_state.irq_info = s->eventinj;
++    memcpy(svm_guest_dr, s->dr, sizeof(svm_guest_dr));
++    svm_int_ctl = s->int_ctl_vmm;
++    svm_halted = s->halted;
++    if (svm_halted) {
++        microkit_vcpu_x86_off();
++    } else {
++        microkit_vcpu_x86_on();
++    }
++    return true;
++}
++
+ /* ---- diagnostics ---- */
+ 
+ void vcpu_print_regs(size_t vcpu_id)
+diff --git a/src/arch/x86_64/svm_fault.c b/src/arch/x86_64/svm_fault.c
+index 2fb1a79..09843a4 100644
+--- a/src/arch/x86_64/svm_fault.c
++++ b/src/arch/x86_64/svm_fault.c
+@@ -49,6 +49,12 @@
+ #define VMX_PIO_QUAL_STR   BIT(4)
+ #define VMX_PIO_QUAL_REP   BIT(5)
+ 
++/* EXITCODEs not in sel4/arch/svm.h ([1] appendix C) */
++#define SVM_EXIT_RDPMC            0x06f
++#define SVM_EXIT_INVLPGB          0x0a0
++#define SVM_EXIT_INVLPGB_ILLEGAL  0x0a1
++#define SVM_EXIT_TLBSYNC          0x0a4
++
+ #define VECTOR_UD 6
+ #define VECTOR_DB 1
+ #define VECTOR_GP 13
+@@ -250,8 +256,6 @@ static bool svm_handle_cr8(seL4_VCPUContext *vctx, int *len)
+ 
+ /* DR0..DR3 are not switched between guest and host by VMRUN, so the kernel makes every guest
+  * access trap. The guest gets private copies; hardware breakpoints of the guest do not fire. */
+-static uint64_t guest_dr[4];
+-
+ static bool svm_handle_dr(seL4_VCPUContext *vctx, int *len)
+ {
+     struct mov_cr_dr m;
+@@ -260,9 +264,9 @@ static bool svm_handle_dr(seL4_VCPUContext *vctx, int *len)
+         return false;
+     }
+     if (m.to_ctl) {
+-        guest_dr[m.ctl] = gpr_read(vctx, m.gpr);
++        svm_guest_dr[m.ctl] = gpr_read(vctx, m.gpr);
+     } else {
+-        gpr_write(vctx, m.gpr, guest_dr[m.ctl]);
++        gpr_write(vctx, m.gpr, svm_guest_dr[m.ctl]);
+     }
+     *len = m.len;
+     return true;
+@@ -390,9 +394,32 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+         success = svm_inject_exception(VECTOR_AC, true, 0);
+         break;
+     case SEL4_SVM_EXIT_VMMCALL:
+-        /* No hypercall interface: behave like a CPU without one */
++    case SEL4_SVM_EXIT_VMRUN:
++    case SEL4_SVM_EXIT_VMLOAD:
++    case SEL4_SVM_EXIT_VMSAVE:
++    case SEL4_SVM_EXIT_STGI:
++    case SEL4_SVM_EXIT_CLGI:
++    case SEL4_SVM_EXIT_SKINIT:
++    case SEL4_SVM_EXIT_INVLPGA:
++    case SVM_EXIT_INVLPGB:
++    case SVM_EXIT_INVLPGB_ILLEGAL:
++    case SVM_EXIT_TLBSYNC:
++        /* The kernel intercepts these (they would act on host physical addresses or other
++         * guests' TLB entries). Our virtual CPU has no SVM (EFER.SVME is hidden), no hypercall
++         * interface and no INVLPGB/TLBSYNC, so they are undefined opcodes for the guest. */
+         success = svm_inject_exception(VECTOR_UD, false, 0);
+         break;
++    case SVM_EXIT_RDPMC:
++        /* No performance counters in our virtual CPU */
++        success = svm_inject_exception(VECTOR_GP, true, 0);
++        break;
++    case SEL4_SVM_EXIT_INVD: {
++        /* Forced intercept (INVD would drop dirty lines of the host): a no-op for the guest */
++        static const uint8_t op[] = { 0x0f, 0x08 };
++        len = svm_exit_insn_len(op, sizeof(op));
++        success = len != 0;
++        break;
++    }
+     case SEL4_SVM_EXIT_SHUTDOWN:
+         LOG_VMM_ERR("guest shut down (triple fault)\n");
+         break;
+-- 
+2.50.0
+

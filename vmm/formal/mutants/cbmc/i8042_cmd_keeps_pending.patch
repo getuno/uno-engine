@@ -1,0 +1,13 @@
+diff --git a/v13/i8042.c b/v13/i8042.c
+index b3353ac..3a62b6c 100644
+--- a/v13/i8042.c
++++ b/v13/i8042.c
+@@ -116,7 +116,7 @@ void i8042_write(struct i8042 *k, uint16_t port, uint8_t v)
+     k->writes++;
+     if (port == I8042_CMD_PORT) {
+         k->last_was_cmd = true;
+-        k->pending_cmd = 0; /* a new command cancels a parameter still awaited (CBMC: 0xD1, 0xAE, 0x60<-0xF4 used to reset) */
++        /* MUTANT: k->pending_cmd = 0; */ /* a new command cancels a parameter still awaited (CBMC: 0xD1, 0xAE, 0x60<-0xF4 used to reset) */
+         switch (v) {
+         case 0x20: /* read command byte */
+             push(k, k->cmd_byte);

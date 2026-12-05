@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The service VM's kernel (R4 of gap 2.3, docs/RING_CONTRACT_1110.md): the D1 guest kernel + what the network
+# backend needs — tap devices (uno-ring-net bridges a VM's net ring window to tap0) and the bridge unob-N they
+# sit in. Applied after d1/guest/linux-d1.fragment by scripts/d1/build-guest-kernel.sh OUT svm/guest/linux-svm.fragment;
+# every line is checked in the final .config.
+# Gap 2.1, first piece (docs/SVM_NODE.md): XFS (reflink is part of it: mkfs.xfs -m reflink=1) for the disk of VM
+# images, nf_tables (inet and bridge families, conntrack expressions) for the node's rules; loop devices were already in.
+CONFIG_TUN=y
+CONFIG_BRIDGE=y
+CONFIG_XFS_FS=y
+CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_INET=y
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+CONFIG_NF_TABLES_BRIDGE=y
+CONFIG_NFT_CT=y
+CONFIG_BLK_DEV_LOOP=y

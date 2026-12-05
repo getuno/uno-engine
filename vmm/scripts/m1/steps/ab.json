@@ -1,0 +1,4 @@
+[
+ {"name": "A/B booted slot", "expect": "MGR\\|AB: booted slot [AB] v\\d+", "timeout": 120},
+ {"name": "A/B result", "expect": "MGR\\|(RESULT ab: PASS|AB: .*reset \\(0x[0-9A-F]+\\))", "timeout": 900}
+]

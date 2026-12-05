@@ -1,0 +1,56 @@
+[
+ {
+  "name": "seL4 boot finished",
+  "expect": "Booting all finished"
+ },
+ {
+  "name": "initialiser moved the xHCI window to the controller's BAR0",
+  "expect": "uno: xhci window: [0-9a-f]{2}:[0-9a-f]{2}\\.[0-7] BAR0 0x[0-9a-f]+: [0-9]+ frames there instead of 0xf9400000",
+  "timeout": 20
+ },
+ {
+  "name": "initialiser switched memory space and bus master on",
+  "expect": "uno: xhci window: [0-9a-f]{2}:[0-9a-f]{2}\\.[0-7] command 0x[0-9a-f]{4} -> 0x[0-9a-f]{4} \\(memory space on, bus master on\\)",
+  "timeout": 20
+ },
+ {
+  "name": "driver without configuration space: BAR0 from the window, polling",
+  "expect": "XHCI\\|no PCI configuration space: BAR0 from the window \\(placeholder 0xf9400000",
+  "timeout": 20
+ },
+ {
+  "name": "xHCI reset, rings up, running",
+  "expect": "XHCI\\|running: ",
+  "timeout": 20
+ },
+ {
+  "name": "keyboard enumerated (QEMU port 1 = root port 5, USB2)",
+  "expect": "XHCI\\|dev [0-9]+ port [0-9]+ .*0627:0001",
+  "timeout": 30
+ },
+ {
+  "name": "network enumerated (QEMU port 2 = root port 6, USB2)",
+  "expect": "XHCI\\|dev [0-9]+ port [0-9]+ .*0525:a4a2",
+  "timeout": 30
+ },
+ {
+  "name": "control transfer via usbh API (string descriptor)",
+  "expect": "USBT\\|dev [0-9]+: control transfer ok",
+  "timeout": 20
+ },
+ {
+  "name": "class drivers took both devices",
+  "expect": "USBT\\|attached 2 devices",
+  "timeout": 30
+ },
+ {
+  "name": "CDC-ECM configured, bulk OUT+IN, ARP reply from slirp",
+  "expect": "USBT\\|ecm: ARP reply from 10.0.2.2",
+  "timeout": 30
+ },
+ {
+  "name": "all class-driver checks done",
+  "expect": "USBT\\|all checks done",
+  "timeout": 20
+ }
+]

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gerwin Klein <gerwin.klein@proofcraft.systems>
+Date: Mon, 12 Oct 2026 19:05:25 +1100
+Subject: [PATCH 1/4] fastpath: fix MCS fastpath dequeue case
+
+After the change 771c9e43cef98a5ef7 the dequeue operations in the fast
+path no longer match up with the unfolded tcbEPDequeue. In MCS, the
+dequeue operation also needs to set dest->tcbEPNext to NULL.
+
+Signed-off-by: Gerwin Klein <gerwin.klein@proofcraft.systems>
+---
+ src/fastpath/fastpath.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/fastpath/fastpath.c b/src/fastpath/fastpath.c
+index 358fa77..1e5f9f5 100644
+--- a/src/fastpath/fastpath.c
++++ b/src/fastpath/fastpath.c
+@@ -178,6 +178,9 @@ void NORETURN fastpath_call(word_t cptr, word_t msgInfo)
+     endpoint_ptr_set_epQueue_head_np(ep_ptr, TCB_REF(dest->tcbEPNext));
+     if (unlikely(dest->tcbEPNext)) {
+         dest->tcbEPNext->tcbEPPrev = NULL;
++#ifdef CONFIG_KERNEL_MCS
++        dest->tcbEPNext = NULL;
++#endif
+     } else {
+         endpoint_ptr_mset_epQueue_tail_state(ep_ptr, 0, EPState_Idle);
+     }
+@@ -844,6 +847,9 @@ void NORETURN fastpath_vm_fault(vm_fault_type_t type)
+     endpoint_ptr_set_epQueue_head_np(ep_ptr, TCB_REF(dest->tcbEPNext));
+     if (unlikely(dest->tcbEPNext)) {
+         dest->tcbEPNext->tcbEPPrev = NULL;
++#ifdef CONFIG_KERNEL_MCS
++        dest->tcbEPNext = NULL;
++#endif
+     } else {
+         endpoint_ptr_mset_epQueue_tail_state(ep_ptr, 0, EPState_Idle);
+     }
+-- 
+2.43.0
+

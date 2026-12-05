@@ -1,0 +1,126 @@
+Uno Foundation, patch 0009: PCI configuration space over ECAM (`meta.py --pci-ecam BASE`, flag FND_NVME_PCI_ECAM).
+Upstream's x86 driver reads and writes PCI config space through the legacy ports 0xcf8/0xcfc (Configuration
+Mechanism #1), two 4-byte I/O port ranges. In the Spark cell system the netlog PD owns the reset port 0xcf9, which
+lies inside [0xcf8, 0xcfc); seL4 I/O port capabilities (and microkit) do not allow the two PDs' ranges to overlap,
+so the first assembly of the image with the Storage PD (QEMU) failed in microkit. With the flag
+the driver uses the one 4 KiB ECAM page of its function, mapped by meta.py at FND_NVME_ECAM_VADDR, holds no I/O
+ports and does no bus scan (it checks the class code of the configured function instead). Without the flag
+(the stand, `make run`) nothing changes.
+
+diff -ruN a/drivers/blk/nvme/fnd_config.h b/drivers/blk/nvme/fnd_config.h
+--- a/drivers/blk/nvme/fnd_config.h	2026-10-30 01:17:26.048994596 +0000
++++ b/drivers/blk/nvme/fnd_config.h	2026-10-30 01:17:26.064994701 +0000
+@@ -23,6 +23,11 @@
+ #define FND_NVME_ALLOW_NO_IOMMU 0x1u /* DEVELOPMENT ONLY: drive the device although no VT-d confines its DMA */
+ #define FND_NVME_FAULT_FLUSH 0x2u    /* TEST ONLY: never ring the doorbell for the first FLUSH, so that it times out */
+ #define FND_NVME_FAULT_FLUSH_ALL 0x4u /* TEST ONLY: drop every FLUSH: resets in a row until the controller is marked failed (0008) */
++#define FND_NVME_PCI_ECAM 0x8u       /* PCI config space = the function's ECAM page at FND_NVME_ECAM_VADDR, no I/O ports (0009) */
++/* Where meta.py --pci-ecam maps the 4 KiB ECAM page of pci_bus:pci_dev.pci_func (the driver reaches no other function;
++ * the bus scan is off). Needed where another PD owns a port inside [0xcf8, 0xcfc): the cell system's netlog resets
++ * the machine through 0xcf9, and seL4 I/O port capabilities cannot overlap. */
++#define FND_NVME_ECAM_VADDR 0x20400000
+ 
+ typedef struct __attribute__((packed)) fnd_nvme_region {
+     uint64_t vaddr;
+diff -ruN a/drivers/blk/nvme/nvme.c b/drivers/blk/nvme/nvme.c
+--- a/drivers/blk/nvme/nvme.c	2026-10-30 01:17:26.048994596 +0000
++++ b/drivers/blk/nvme/nvme.c	2026-10-30 01:17:26.064994701 +0000
+@@ -102,6 +102,54 @@
+ #define LOG_FND(...) do { sddf_dprintf("NVME|FND: "); sddf_dprintf(__VA_ARGS__); } while (0)
+ /* false until init() has checked the device and its configuration: no register is touched before */
+ static bool fnd_started;
++
++#if defined(CONFIG_ARCH_X86_64)
++/* Uno Foundation (0009): PCI configuration space. The legacy ports 0xcf8/0xcfc as upstream, or - FND_NVME_PCI_ECAM -
++ * the configured function's ECAM page mapped at FND_NVME_ECAM_VADDR (meta.py --pci-ecam): then only that function
++ * is reachable (any other address reads as no device) and the bus scan is off. */
++static bool fnd_pci_ecam(void)
++{
++    return (fnd_cfg.flags & FND_NVME_PCI_ECAM) != 0;
++}
++
++static volatile uint32_t *fnd_ecam_reg(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset)
++{
++    if (bus != fnd_cfg.pci_bus || dev != fnd_cfg.pci_dev || func != fnd_cfg.pci_func) {
++        return NULL;
++    }
++    return (volatile uint32_t *)((uintptr_t)FND_NVME_ECAM_VADDR + (offset & 0xfcu));
++}
++
++uint32_t pci_config_read_32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset)
++{
++    if (fnd_pci_ecam()) {
++        volatile uint32_t *r = fnd_ecam_reg(bus, dev, func, offset);
++        return r ? *r : 0xffffffffu;
++    }
++    uint32_t address = nvme_pcie_cfg_address(bus, dev, func, offset);
++    microkit_x86_ioport_write_32(NVME_PCI_CONFIG_ADDR_IOPORT_ID, NVME_PCI_CFG_ADDR_PORT, address);
++    return microkit_x86_ioport_read_32(NVME_PCI_CONFIG_DATA_IOPORT_ID, NVME_PCI_CFG_DATA_PORT);
++}
++
++void pci_config_write_32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset, uint32_t value)
++{
++    if (fnd_pci_ecam()) {
++        volatile uint32_t *r = fnd_ecam_reg(bus, dev, func, offset);
++        if (r) {
++            *r = value;
++        }
++        return;
++    }
++    uint32_t address = nvme_pcie_cfg_address(bus, dev, func, offset);
++    microkit_x86_ioport_write_32(NVME_PCI_CONFIG_ADDR_IOPORT_ID, NVME_PCI_CFG_ADDR_PORT, address);
++    microkit_x86_ioport_write_32(NVME_PCI_CONFIG_DATA_IOPORT_ID, NVME_PCI_CFG_DATA_PORT, value);
++}
++#else
++static bool fnd_pci_ecam(void)
++{
++    return false;
++}
++#endif
+ __attribute__((__section__(".blk_driver_config"))) blk_driver_config_t blk_config;
+ __attribute__((__section__(".timer_client_config"))) timer_client_config_t timer_config;
+ 
+@@ -1207,7 +1255,14 @@
+         }
+         LOG_FND("built with FND_NVME_ALLOW_NO_IOMMU (DEVELOPMENT ONLY): starting anyway\n");
+     }
+-    if (fnd_cfg.pci_scan) {
++    if (fnd_pci_ecam()) {
++        /* One ECAM page: no bus to scan, but the function there must be an NVMe controller. */
++        LOG_FND("PCI config space: the ECAM page of %02x:%02x.%x (no I/O ports, no bus scan)\n", bus, dev, func);
++        if (!fnd_pci_nvme_at(bus, dev, func)) {
++            LOG_FND("%02x:%02x.%x is not an NVMe controller (PCI class 01:08:02): not starting\n", bus, dev, func);
++            return;
++        }
++    } else if (fnd_cfg.pci_scan) {
+         /* Find the controller by class code instead of trusting the configured address blindly. */
+         struct fnd_pci_dev found;
+         int n = fnd_pci_find_nvme(&found);
+diff -ruN a/drivers/blk/nvme/nvme.h b/drivers/blk/nvme/nvme.h
+--- a/drivers/blk/nvme/nvme.h	2026-10-30 01:17:26.044994571 +0000
++++ b/drivers/blk/nvme/nvme.h	2026-10-30 01:17:26.064994701 +0000
+@@ -511,19 +511,11 @@
+          | ((uint32_t)offset & NVME_PCIE_CFG_ADDR_OFFSET_MASK);
+ }
+ 
+-static inline uint32_t pci_config_read_32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset)
+-{
+-    uint32_t address = nvme_pcie_cfg_address(bus, dev, func, offset);
+-    microkit_x86_ioport_write_32(NVME_PCI_CONFIG_ADDR_IOPORT_ID, NVME_PCI_CFG_ADDR_PORT, address);
+-    return microkit_x86_ioport_read_32(NVME_PCI_CONFIG_DATA_IOPORT_ID, NVME_PCI_CFG_DATA_PORT);
+-}
+-
+-static inline void pci_config_write_32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset, uint32_t value)
+-{
+-    uint32_t address = nvme_pcie_cfg_address(bus, dev, func, offset);
+-    microkit_x86_ioport_write_32(NVME_PCI_CONFIG_ADDR_IOPORT_ID, NVME_PCI_CFG_ADDR_PORT, address);
+-    microkit_x86_ioport_write_32(NVME_PCI_CONFIG_DATA_IOPORT_ID, NVME_PCI_CFG_DATA_PORT, value);
+-}
++/* Uno Foundation (0009): the accessors live in nvme.c - the legacy ports, or the function's ECAM page when the
++ * configuration says FND_NVME_PCI_ECAM (fnd_config.h): a PD cannot be granted [0xcf8, 0xcfc) in an image where
++ * another PD owns the reset port 0xcf9 inside it. */
++uint32_t pci_config_read_32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset);
++void pci_config_write_32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset, uint32_t value);
+ 
+ #else /* !CONFIG_ARCH_X86_64 -- use ECAM (memory-mapped PCI config space) */
+ 

@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..c834808 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -532,7 +532,7 @@ pub fn net_desc_check(raw: &[u8; NET_DESC_SIZE], area: NetArea, filled: bool) ->
+     let offset = u64::from_le_bytes(b);
+     let len = u16::from_le_bytes([raw[8], raw[9]]);
+     let (base, size) = area.span();
+-    if offset % NET_BUF != 0 || offset > size - NET_BUF {
++    if offset % NET_BUF != 0 || offset > size {
+         return Err(NetRefuse::Offset);
+     }
+     if filled && !(NET_FRAME_MIN..=NET_FRAME_MAX).contains(&u32::from(len)) {

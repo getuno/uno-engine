@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SDKs, toolchains, downloads (see SETUP.md for exact versions and sources)
+/vendor
+# Build outputs and binaries
+/build/
+/target/
+/guest/*/target/
+*.img
+*.elf
+*.wasm
+*.cwasm
+*.a
+*.o
+.DS_Store
+# secrets never belong here (build-time keys: netlog, gateway link)
+.env
+.env.*
+*.key
+/target-*/
+/tools/js/node_modules/
+__pycache__/

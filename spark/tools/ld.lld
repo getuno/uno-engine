@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ld.lld for bare-metal targets: reuse the LLD that ships with rustup (no Homebrew llvm needed).
+SYSROOT="$(rustc --print sysroot)"
+RUST_LLD="$SYSROOT/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+# Newer rustup toolchains link rust-lld against the toolchain's libLLVM.dylib.
+export DYLD_FALLBACK_LIBRARY_PATH="$SYSROOT/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+exec "$RUST_LLD" -flavor gnu "$@"

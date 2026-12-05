@@ -1,0 +1,279 @@
+From 8dc85ae094e4820a40781d2799001ca6b069a6bb Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 20 Nov 2026 10:00:00 +0000
+Subject: [PATCH] x86: VT-x: L1D flush / VERW before VM entry, per VCPU
+ (KernelX86VTXMitProbe)
+
+A measurement aid, not a mitigation policy (uno-vmm docs/X1_G1_HW.md,
+comparison with Firecracker). Linux/KVM, which Firecracker runs on, flushes
+the L1 data cache before a VM entry on a CPU affected by L1TF
+(IA32_FLUSH_CMD, MSR 0x10b bit 0) and clears the CPU buffers with VERW on
+one affected by MDS; this kernel does neither. To know what they would cost
+a VM exit, both can be switched on per VCPU at run time, so that one boot
+measures every mode.
+
+New config option KernelX86VTXMitProbe (default OFF; needs KernelVTX, not
+KernelX86SVM). With it on:
+
+ - VMX_UNO_MIT_PROBE (0x6ffe) is a pseudo-field of Read/WriteVMCS: not in
+   the VMCS (natural width, host state, index 511, which no field has).
+   Writing it sets the VCPU's mode: bit 0 VMX_UNO_MIT_L1D, bit 1
+   VMX_UNO_MIT_VERW; other bits are seL4_InvalidArgument, the L1D flush on
+   a CPU without it (CPUID.7.EDX[28]) seL4_IllegalOperation. Reading it
+   returns the mode, plus bit 8 if the CPU has the L1D flush and bit 9 if
+   it has MD_CLEAR (CPUID.7.EDX[10]: without it VERW clears nothing).
+   A new VCPU has mode 0.
+ - restore_vmx() writes IA32_FLUSH_CMD after the guest's MSRs if the VCPU
+   asks for it, and the entry's assembly executes VERW (operand: the
+   kernel's data selector, in memory) after the guest's registers are
+   loaded, right before VMRESUME/VMLAUNCH, as KVM does.
+ - The VERW switch is one global of the kernel, written from the VCPU being
+   entered: VCPUs with different modes on different cores at the same time
+   race for it. The benchmark that uses this runs one mode at a time.
+ - The boot log says which of the two the CPU has.
+
+With the option off the kernel is byte for byte the one without the patch
+(the installed gen_config.h has one more line).
+---
+ include/arch/x86/arch/object/vcpu.h | 21 ++++++++++
+ src/arch/x86/64/c_traps.c           | 20 +++++++++
+ src/arch/x86/config.cmake           |  7 ++++
+ src/arch/x86/object/vcpu.c          | 64 ++++++++++++++++++++++++++++-
+ 4 files changed, 111 insertions(+), 1 deletion(-)
+
+diff --git a/include/arch/x86/arch/object/vcpu.h b/include/arch/x86/arch/object/vcpu.h
+index 69a46da..997b257 100644
+--- a/include/arch/x86/arch/object/vcpu.h
++++ b/include/arch/x86/arch/object/vcpu.h
+@@ -40,6 +40,14 @@
+ #define VMX_CONTROL_EXECUTIVE_VMCS_POINTER 0x0000200C
+ #define VMX_CONTROL_TSC_OFFSET 0x00002010
+ #define VMX_CONTROL_TSC_MULTIPLIER 0x00002032
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++/* uno-vmm (KernelX86VTXMitProbe): not a VMCS field. Read/WriteVMCS of it read and set what the kernel does
++ * before every VM entry of this VCPU: VMX_UNO_MIT_L1D flush the L1 data cache (IA32_FLUSH_CMD), VMX_UNO_MIT_VERW
++ * clear the CPU buffers (VERW, MD_CLEAR). Natural width, "host state", index 511: no VMCS field has it. */
++#define VMX_UNO_MIT_PROBE 0x00006ffe
++#define VMX_UNO_MIT_L1D BIT(0)
++#define VMX_UNO_MIT_VERW BIT(1)
++#endif
+ #define VMX_CONTROL_VIRTUAL_APIC_ADDRESS 0x00002012
+ #define VMX_CONTROL_APIC_ACCESS_ADDRESS 0x00002014
+ #define VMX_CONTROL_EPT_POINTER 0x0000201A
+@@ -360,6 +368,11 @@ struct vcpu {
+     uint64_t tsc_multiplier;
+ #endif
+ 
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++    /* uno-vmm (KernelX86VTXMitProbe): VMX_UNO_MIT_* done before each of this VCPU's VM entries */
++    word_t mit_probe;
++#endif
++
+ #ifndef CONFIG_KERNEL_SKIM_WINDOW
+     /* Last set host cr3 */
+     word_t last_host_cr3;
+@@ -435,6 +448,14 @@ void clearVPIDIOPortMappings(vpid_t vpid, uint16_t first, uint16_t last);
+ void vtx_deadline_resume(tcb_t *tcb);
+ #endif
+ 
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++/* restore_vmx(), the last C before VMLAUNCH/VMRESUME: the L1D flush if the VCPU asks for it, and
++ * x86KSvtxMitVerw for the VERW that the entry's assembly does right before the instruction */
++extern uint8_t x86KSvtxMitVerw;
++extern uint16_t x86KSvtxMitSel;
++void vtx_mit_probe_entry(vcpu_t *vcpu);
++#endif
++
+ #if defined(CONFIG_X86_64_VTX_64BIT_GUESTS) && !defined(CONFIG_X86_SVM)
+ void vcpu_restore_guest_msrs(vcpu_t *vcpu);
+ void vcpu_restore_host_msrs(void);
+diff --git a/src/arch/x86/64/c_traps.c b/src/arch/x86/64/c_traps.c
+index c04ffb0..f5f4515 100644
+--- a/src/arch/x86/64/c_traps.c
++++ b/src/arch/x86/64/c_traps.c
+@@ -129,6 +129,11 @@ static void NORETURN restore_vmx(tcb_t *cur_thread, vcpu_t *vcpu)
+ #ifdef CONFIG_X86_64_VTX_64BIT_GUESTS
+     vcpu_restore_guest_msrs(vcpu);
+ #endif /* CONFIG_X86_64_VTX_64BIT_GUESTS */
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++    /* uno-vmm (KernelX86VTXMitProbe): the L1D flush here, the VERW below, right before the entry (it uses no
++     * register: the guest's are loaded by then) */
++    vtx_mit_probe_entry(vcpu);
++#endif
+ 
+     /* attempt to do a vmlaunch/vmresume */
+     asm volatile(
+@@ -205,6 +210,12 @@ static void NORETURN restore_vmx(tcb_t *cur_thread, vcpu_t *vcpu)
+         "swapgs\n"
+ #endif
+ #endif /* CONFIG_X86_64_VTX_64BIT_GUESTS */
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++        "testb $1, %[mit_verw]\n" // uno-vmm: VERW last, after the guest's registers
++        "jz 7f\n"
++        "verw %[mit_sel]\n"
++        "7:\n"
++#endif
+         "vmresume\n" // yes, do the vmresume
+         "jmp done\n"
+ 
+@@ -230,6 +241,12 @@ static void NORETURN restore_vmx(tcb_t *cur_thread, vcpu_t *vcpu)
+         "swapgs\n"
+ #endif
+ #endif /* CONFIG_X86_64_VTX_64BIT_GUESTS */
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++        "testb $1, %[mit_verw]\n" // uno-vmm: VERW last, after the guest's registers
++        "jz 7f\n"
++        "verw %[mit_sel]\n"
++        "7:\n"
++#endif
+         "vmlaunch\n" // no, do the vmlaunch
+ 
+         "done:\n"
+@@ -298,6 +315,9 @@ static void NORETURN restore_vmx(tcb_t *cur_thread, vcpu_t *vcpu)
+         , [stack_offset]"i"(OFFSETOF(nodeInfo_t, stackTop))
+ #endif
+ #endif /* CONFIG_X86_64_VTX_64BIT_GUESTS */
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++        , [mit_verw]"m"(x86KSvtxMitVerw), [mit_sel]"m"(x86KSvtxMitSel)
++#endif
+         // Clobber memory so the compiler is forced to complete all stores
+         // before running this assembler. Leave rbx, r8, r9 and r10 not clobbered
+         // so that the inputs get pinned to those general purpose registers.
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index b5e3a3e..9b77444 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -137,6 +137,13 @@ config_option(KernelX86VTXSnapshot X86_VTX_SNAPSHOT "VT-x: VCPU state for guest
+ config_option(KernelX86VTXTSCScaling X86_VTX_TSC_SCALING "VT-x: guest TSC multiplier (TSC scaling)" DEFAULT OFF
+               DEPENDS "KernelSel4ArchX86_64;KernelVTX;NOT KernelX86SVM;NOT KernelVerificationBuild")
+ 
++# uno-vmm: a measurement aid, not a mitigation policy (docs/X1_G1_HW.md, "Cost of the mitigations"): before every VM entry the
++# kernel may flush the L1 data cache (IA32_FLUSH_CMD) and clear the CPU buffers (VERW), as Linux/KVM does on a
++# CPU affected by L1TF and MDS. Each VCPU's owner switches them at run time (Read/WriteVMCS of the pseudo-field
++# VMX_UNO_MIT_PROBE, 0x6ffe), so one boot measures every mode. Off: the kernel is byte for byte the one without it.
++config_option(KernelX86VTXMitProbe X86_VTX_MIT_PROBE "VT-x: L1D flush / VERW before VM entry, per VCPU (measurement)"
++              DEFAULT OFF DEPENDS "KernelSel4ArchX86_64;KernelVTX;NOT KernelX86SVM;NOT KernelVerificationBuild")
++
+ config_string(
+   KernelMaxRMRREntries MAX_RMRR_ENTRIES
+   "Setsthe maximum number of Reserved Memory Region Reporting structures we support \
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index e5add59..d747371 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -167,6 +167,24 @@ static word_t vtx_ptimer_shift;
+ #define VTX_TSC_MULTIPLIER_DEFAULT (1ull << 48)
+ static bool_t vtx_tsc_scaling_ok;
+ #endif
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++/* uno-vmm: CPUID.(EAX=7,ECX=0):EDX bit 28 (L1D_FLUSH: IA32_FLUSH_CMD exists; writing it elsewhere is a #GP) and
++ * bit 10 (MD_CLEAR: VERW clears the CPU buffers; without it VERW is the old instruction and clears nothing) */
++#define IA32_FLUSH_CMD_MSR 0x10b
++#define IA32_FLUSH_CMD_L1D BIT(0)
++static bool_t vtx_mit_l1d_ok, vtx_mit_md_clear;
++uint8_t x86KSvtxMitVerw;
++/* VERW's operand: a writable data segment of the kernel (as Linux's __KERNEL_DS), so it takes its fast path */
++uint16_t x86KSvtxMitSel = SEL_DS_0;
++
++void vtx_mit_probe_entry(vcpu_t *vcpu)
++{
++    x86KSvtxMitVerw = !!(vcpu->mit_probe & VMX_UNO_MIT_VERW);
++    if (vcpu->mit_probe & VMX_UNO_MIT_L1D) {
++        x86_wrmsr(IA32_FLUSH_CMD_MSR, IA32_FLUSH_CMD_L1D);
++    }
++}
++#endif
+ 
+ static vcpu_t *x86KSVPIDTable[VPID_LAST + 1];
+ static vpid_t x86KSNextVPID = VPID_FIRST;
+@@ -628,6 +646,9 @@ void vcpu_init(vcpu_t *vcpu)
+     vmwrite(VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS, primary_control_high & primary_control_low);
+     vmwrite(VMX_CONTROL_SECONDARY_PROCESSOR_CONTROLS, secondary_control_high & secondary_control_low);
+     vmwrite(VMX_CONTROL_EXIT_CONTROLS, exit_control_high & exit_control_low);
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++    vcpu->mit_probe = 0; /* nothing before VM entry until the owner asks */
++#endif
+ #ifdef CONFIG_X86_VTX_TSC_SCALING
+     /* 1.0, and "use TSC scaling" off until the owner writes another multiplier */
+     vcpu->tsc_multiplier = VTX_TSC_MULTIPLIER_DEFAULT;
+@@ -1166,7 +1187,12 @@ static exception_t invokeWriteVMCS(vcpu_t *vcpu, bool_t call, word_t *buffer, wo
+     }
+ #endif
+     }
+-    vmwrite(field, value);
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++    if (field == VMX_UNO_MIT_PROBE) {
++        vcpu->mit_probe = value; /* not in the VMCS: restore_vmx() reads it */
++    } else
++#endif
++        vmwrite(field, value);
+ 
+     if (call) {
+         setRegister(thread, badgeRegister, 0);
+@@ -1276,6 +1302,22 @@ static exception_t decodeWriteVMCS(cap_t cap, word_t length, bool_t call, word_t
+             return EXCEPTION_SYSCALL_ERROR;
+         }
+         break;
++#endif
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++    case VMX_UNO_MIT_PROBE:
++        if (value & ~(word_t)(VMX_UNO_MIT_L1D | VMX_UNO_MIT_VERW)) {
++            userError("VCPU WriteVMCS: unknown mitigation bits %lx.", (long)value);
++            current_syscall_error.type = seL4_InvalidArgument;
++            current_syscall_error.invalidArgumentNumber = 1;
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++        if ((value & VMX_UNO_MIT_L1D) && !vtx_mit_l1d_ok) {
++            /* IA32_FLUSH_CMD would #GP here */
++            userError("VCPU WriteVMCS: this CPU has no L1D flush.");
++            current_syscall_error.type = seL4_IllegalOperation;
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++        break;
+ #endif
+     case VMX_CONTROL_PIN_EXECUTION_CONTROLS:
+         value = applyFixedBits(value, pin_control_high, pin_control_low);
+@@ -1318,6 +1360,12 @@ static exception_t decodeWriteVMCS(cap_t cap, word_t length, bool_t call, word_t
+ 
+ static word_t readVMCSField(vcpu_t *vcpu, word_t field)
+ {
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++    if (field == VMX_UNO_MIT_PROBE) {
++        /* the VCPU's bits; bits 8 and 9: this CPU has the L1D flush, MD_CLEAR */
++        return vcpu->mit_probe | (vtx_mit_l1d_ok ? BIT(8) : 0) | (vtx_mit_md_clear ? BIT(9) : 0);
++    }
++#endif
+     switch (field) {
+     case VMX_CONTROL_EXCEPTION_BITMAP:
+         return vcpu->exception_bitmap;
+@@ -1455,6 +1503,10 @@ static exception_t decodeReadVMCS(cap_t cap, word_t length, bool_t call, word_t
+             return EXCEPTION_SYSCALL_ERROR;
+         }
+         break;
++#endif
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++    case VMX_UNO_MIT_PROBE:
++        break;
+ #endif
+     default:
+         userError("VCPU ReadVMCS: Invalid field %lx.", (long)field);
+@@ -1669,6 +1721,16 @@ BOOT_CODE bool_t vtx_init(void)
+             return false;
+         }
+     }
++#endif
++#ifdef CONFIG_X86_VTX_MIT_PROBE
++    if (CURRENT_CPU_INDEX() == 0) {
++        uint32_t edx7 = x86_cpuid_eax(0, 0) >= 7 ? x86_cpuid_edx(7, 0) : 0;
++        vtx_mit_l1d_ok = !!(edx7 & BIT(28));
++        vtx_mit_md_clear = !!(edx7 & BIT(10));
++        printf("vt-x: mitigation probe: L1D flush %s, VERW %s (per VCPU, off until asked)\n",
++               vtx_mit_l1d_ok ? "available" : "not available", vtx_mit_md_clear ? "clears buffers (MD_CLEAR)" :
++               "without MD_CLEAR (clears nothing)");
++    }
+ #endif
+     write_cr4(read_cr4() | CR4_VMXE);
+     /* we are required to set the VMCS region in the VMXON region */
+-- 
+2.43.0
+

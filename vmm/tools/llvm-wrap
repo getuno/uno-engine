@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# LLVM tools for bare-metal targets, taken from rustup's llvm-tools of a pinned toolchain
+# (no Homebrew LLVM needed; Apple clang / the distro clang does the compiling). The name we are invoked as picks the tool.
+# Same approach as ../spark/tools, but with the toolchain pinned here, so it works from any cwd.
+TC="${UNO_VMM_RUST_TOOLCHAIN:-1.99.0}"
+SYSROOT="$(rustup run "$TC" rustc --print sysroot)" || exit 1
+BIN="$SYSROOT/lib/rustlib/$(rustup run "$TC" rustc -vV | sed -n 's/^host: //p')/bin"
+if [ "$(uname -s)" = Darwin ]; then
+  export DYLD_FALLBACK_LIBRARY_PATH="$SYSROOT/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+else
+  export LD_LIBRARY_PATH="$SYSROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+case "$(basename "$0")" in
+  ld.lld)        exec "$BIN/rust-lld" -flavor gnu "$@" ;;
+  llvm-ranlib)   exec "$BIN/llvm-ar" s "$@" ;;
+  *)             exec "$BIN/$(basename "$0")" "$@" ;;
+esac

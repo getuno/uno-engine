@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+# Small footprint: 64 KiB shadow stack, 2 pages (128 KiB) of initial linear memory.
+rustflags = ["-C", "link-arg=-zstack-size=65536", "-C", "link-arg=--initial-memory=131072"]

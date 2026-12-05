@@ -1,0 +1,1427 @@
+From 268ef0ec1c44ac2d7cd81b5c61a6e939c5d822ee Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 20:47:28 +0000
+Subject: [PATCH 1/2] x86: AMD-Vi backend for the IOMMU (KernelAMDVi)
+
+The IOSpace and IOPageTable capabilities and seL4_X86_Page_MapIO exist only
+for Intel VT-d. KernelAMDVi (depends on KernelIOMMU, x86_64) replaces the
+VT-d implementation with one for AMD I/O Virtualization Technology, behind
+the same capabilities and invocations:
+
+- the IOMMU units are found in the ACPI IVRS table (acpi_ivrs_scan);
+- one device table for PCI segment 0, every entry valid; a device without
+  an I/O address space is in the deny state (empty table, no permissions);
+- AMD I/O page tables in the IOPageTable objects, 4 levels;
+- command buffer with COMPLETION_WAIT after every change of a device table
+  entry or page table entry; event log read on demand by the new
+  seL4_X86_IOSpace_GetEvent, no IOMMU interrupt;
+- an I/O page table is cleared when unmapped by invocation and can only be
+  unmapped through its last capability.
+
+Other configurations are not changed: the shared files are edited on the
+same line or appended to, the VT-d files are compiled out by their guard.
+---
+ include/arch/x86/arch/object/iospace.h        |   9 +
+ include/plat/pc99/plat/machine/acpi.h         |  16 +
+ include/plat/pc99/plat/machine/amd-vi.h       | 138 ++++++
+ include/plat/pc99/plat/machine/intel-vtd.h    |   8 +-
+ .../x86/interfaces/object-api-arch.xml        |  26 +
+ .../arch_include/x86/sel4/arch/iommu_event.h  |  31 ++
+ src/arch/x86/config.cmake                     |  10 +
+ src/arch/x86/kernel/boot_sys.c                |   2 +-
+ src/arch/x86/object/iospace.c                 |   2 +-
+ src/arch/x86/object/iospace_amdvi.c           | 452 ++++++++++++++++++
+ src/plat/pc99/config.cmake                    |   3 +
+ src/plat/pc99/machine/acpi.c                  | 125 +++++
+ src/plat/pc99/machine/amd-vi.c                | 425 ++++++++++++++++
+ src/plat/pc99/machine/intel-vtd.c             |   2 +-
+ 14 files changed, 1245 insertions(+), 4 deletions(-)
+ create mode 100644 include/plat/pc99/plat/machine/amd-vi.h
+ create mode 100644 libsel4/arch_include/x86/sel4/arch/iommu_event.h
+ create mode 100644 src/arch/x86/object/iospace_amdvi.c
+ create mode 100644 src/plat/pc99/machine/amd-vi.c
+
+diff --git a/include/arch/x86/arch/object/iospace.h b/include/arch/x86/arch/object/iospace.h
+index d23db48..777d3b1 100644
+--- a/include/arch/x86/arch/object/iospace.h
++++ b/include/arch/x86/arch/object/iospace.h
+@@ -42,5 +42,14 @@ void unmapIOPage(cap_t cap);
+ void deleteIOPageTable(cap_t cap);
+ void unmapVTDContextEntry(cap_t cap);
+ 
++#ifdef CONFIG_AMD_VI
++/* uno-vmm: with AMD-Vi the functions above are implemented by object/iospace_amdvi.c on the
++ * AMD device table and I/O page tables. An IOSpace capability has one invocation there
++ * (X86IOSpaceGetEvent). Its decode function needs more of the arguments of
++ * Arch_decodeInvocation than the VT-d one, whose call it replaces. */
++exception_t decodeX86AMDViIOSpaceInvocation(word_t invLabel, cap_t cap, bool_t call);
++#define decodeX86IOSpaceInvocation(invLabel, cap) decodeX86AMDViIOSpaceInvocation(invLabel, cap, call)
++#endif
++
+ #endif /* CONFIG_IOMMU */
+ 
+diff --git a/include/plat/pc99/plat/machine/acpi.h b/include/plat/pc99/plat/machine/acpi.h
+index f6517ab..e9aa737 100644
+--- a/include/plat/pc99/plat/machine/acpi.h
++++ b/include/plat/pc99/plat/machine/acpi.h
+@@ -84,3 +84,19 @@ void acpi_dmar_scan(
+ bool_t acpi_fadt_scan(
+     acpi_rsdp_t *acpi_rsdp
+ );
++
++/* uno-vmm: the scan for the IOMMUs of the machine. Intel VT-d units are listed in the DMAR
++ * table; a KernelAMDVi kernel looks for AMD-Vi units in the IVRS table instead (same
++ * arguments; what it finds beyond the register addresses is kept in amdvi_ivrs). */
++#ifdef CONFIG_AMD_VI
++void acpi_ivrs_scan(
++    acpi_rsdp_t *acpi_rsdp,
++    paddr_t     *drhu_list,
++    uint32_t    *num_drhu,
++    uint32_t     max_drhu_list_len,
++    acpi_rmrr_list_t *rmrr_list
++);
++#define acpi_iommu_scan acpi_ivrs_scan
++#else
++#define acpi_iommu_scan acpi_dmar_scan
++#endif
+diff --git a/include/plat/pc99/plat/machine/amd-vi.h b/include/plat/pc99/plat/machine/amd-vi.h
+new file mode 100644
+index 0000000..1c20fc5
+--- /dev/null
++++ b/include/plat/pc99/plat/machine/amd-vi.h
+@@ -0,0 +1,138 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * AMD I/O Virtualization Technology (AMD-Vi): the IOMMU of AMD platforms, as the backend of
++ * the x86 IOSpace capabilities (KernelAMDVi). Reference: AMD I/O Virtualization Technology
++ * (IOMMU) Specification, publication 48882.
++ *
++ * One device table (PCI segment 0) is shared by all IOMMU units. Every device starts, and
++ * returns when its IOSpace or root I/O page table goes away, in the "deny" state: its
++ * device table entry points at an empty table and grants no access, so its DMA faults.
++ */
++
++#pragma once
++
++#include <config.h>
++
++#ifdef CONFIG_AMD_VI
++
++#include <types.h>
++#include <plat/machine/acpi.h>
++
++/* IOMMU units we drive. EPYC has one per PCI root complex (4 per socket). */
++#define AMDVI_MAX_UNITS 16
++
++/* MMIO registers; 16 KiB per unit, of which the pages at 0x0000 and 0x2000 are used */
++#define AMDVI_MMIO_SIZE             0x4000ul
++#define AMDVI_MMIO_SIZE_PC          0x80000ul /* with performance counters (EFR[PCSup]) */
++#define AMDVI_REG_DEVTAB_BASE       0x0000
++#define AMDVI_REG_CMDBUF_BASE       0x0008
++#define AMDVI_REG_EVTLOG_BASE       0x0010
++#define AMDVI_REG_CONTROL           0x0018
++#define AMDVI_REG_EXCL_BASE         0x0020
++#define AMDVI_REG_EXCL_LIMIT        0x0028
++#define AMDVI_REG_EFR               0x0030
++#define AMDVI_REG_TAIL_PAGE         0x2000
++#define AMDVI_REG_CMD_HEAD          0x2000
++#define AMDVI_REG_CMD_TAIL          0x2008
++#define AMDVI_REG_EVT_HEAD          0x2010
++#define AMDVI_REG_EVT_TAIL          0x2018
++#define AMDVI_REG_STATUS            0x2020
++
++#define AMDVI_CTL_IOMMU_EN          BIT(0)
++#define AMDVI_CTL_HT_TUN_EN         BIT(1)
++#define AMDVI_CTL_EVT_LOG_EN        BIT(2)
++#define AMDVI_CTL_PASS_PW           BIT(8)
++#define AMDVI_CTL_RES_PASS_PW       BIT(9)
++#define AMDVI_CTL_COHERENT          BIT(10)
++#define AMDVI_CTL_ISOC              BIT(11)
++#define AMDVI_CTL_CMD_BUF_EN        BIT(12)
++
++#define AMDVI_STS_EVT_OVERFLOW      BIT(0)
++#define AMDVI_STS_EVT_RUN           BIT(3)
++#define AMDVI_STS_CMD_RUN           BIT(4)
++
++#define AMDVI_EFR_IA_SUP            BIT(6)  /* INVALIDATE_IOMMU_ALL supported */
++#define AMDVI_EFR_PC_SUP            BIT(9)  /* performance counters: MMIO region is 512 KiB */
++#define AMDVI_EFR_HATS(efr)         (((efr) >> 10) & 0x3) /* 0: 4 levels, 1: 5, 2: 6 */
++
++/* IVHD flags (ACPI IVRS) that ask for control register bits */
++#define AMDVI_IVHD_HT_TUN_EN        BIT(0)
++#define AMDVI_IVHD_PASS_PW          BIT(1)
++#define AMDVI_IVHD_RES_PASS_PW      BIT(2)
++#define AMDVI_IVHD_ISOC             BIT(3)
++
++/* Device table entry: 256 bits */
++typedef struct amdvi_dte {
++    uint64_t w[4];
++} amdvi_dte_t;
++compile_assert(amdvi_dte_size, sizeof(amdvi_dte_t) == 32)
++
++#define AMDVI_NUM_DEVICES           BIT(16)
++#define AMDVI_DEVTAB_PAGES          ((AMDVI_NUM_DEVICES * sizeof(amdvi_dte_t)) >> seL4_PageBits)
++
++#define AMDVI_DTE_V                 BIT(0)  /* entry valid: without it DMA passes untranslated */
++#define AMDVI_DTE_TV                BIT(1)  /* translation fields valid */
++#define AMDVI_DTE_MODE(levels)      ((uint64_t)(levels) << 9)
++#define AMDVI_DTE_IR                BIT(61)
++#define AMDVI_DTE_IW                BIT(62)
++
++/* I/O page table entries (AMD format). Tables are 4 KiB, 512 entries, like the VT-d ones:
++ * the kernel object behind an IOPageTable capability is the same. */
++#define AMDVI_PTE_PR                BIT(0)
++#define AMDVI_PTE_NEXT_LEVEL(l)     ((uint64_t)(l) << 9) /* 0: page, else level of the table pointed to */
++#define AMDVI_PTE_GET_NEXT_LEVEL(e) (((e) >> 9) & 0x7)
++#define AMDVI_PTE_ADDR(e)           ((e) & 0x000ffffffffff000ull)
++#define AMDVI_PTE_IR                BIT(61)
++#define AMDVI_PTE_IW                BIT(62)
++
++/* Number of table levels we use: DTE[Mode] = 4, a 48-bit I/O address space. Every AMD-Vi
++ * unit supports it (EFR[HATS] names the maximum, never less than 4 levels). */
++#define AMDVI_IOPT_LEVELS           4
++
++/* What acpi_ivrs_scan found in the IVRS table */
++typedef struct amdvi_ivrs_unit {
++    paddr_t  base;       /* MMIO base */
++    uint16_t device;     /* bus/dev/fun of the IOMMU itself */
++    uint8_t  ivhd_type;  /* 0x10, 0x11 or 0x40 */
++    uint8_t  ivhd_flags;
++} amdvi_ivrs_unit_t;
++
++typedef struct amdvi_ivrs {
++    uint32_t num_units;
++    uint32_t num_ivmd;   /* unity-mapped ranges asked for by the firmware; not honoured */
++    amdvi_ivrs_unit_t unit[AMDVI_MAX_UNITS];
++} amdvi_ivrs_t;
++
++extern amdvi_ivrs_t amdvi_ivrs;
++
++/* boot (called through the VT-d names below) */
++word_t amdvi_get_n_paging(acpi_rmrr_list_t *rmrr_list);
++bool_t amdvi_init_num_iopts(uint32_t num_drhu);
++bool_t amdvi_init(cpu_id_t cpu_id, acpi_rmrr_list_t *rmrr_list);
++void amdvi_handle_fault(void);
++
++/* The root table of a device's I/O address space, NULL while the device is in the deny state */
++uint64_t *amdvi_get_root(word_t device);
++/* Give the device an address space / return it to the deny state. Both return after every
++ * IOMMU unit has dropped what it cached for the device. */
++void amdvi_attach(word_t device, paddr_t root);
++void amdvi_detach(word_t device);
++/* Make every IOMMU unit drop cached translations of a device, after its tables changed:
++ * one 4 KiB page at io_address, or (all) everything including cached table pointers.
++ * Returns when all units have done it. */
++void amdvi_flush(word_t device, word_t io_address, bool_t all);
++/* Next entry of the event log of any unit. Returns false if there is none.
++ * *overflow: a log was full and events were lost. */
++bool_t amdvi_read_event(word_t *unit, uint64_t *lo, uint64_t *hi, bool_t *overflow);
++
++#define vtd_get_n_paging    amdvi_get_n_paging
++#define vtd_init_num_iopts  amdvi_init_num_iopts
++#define vtd_init            amdvi_init
++#define vtd_handle_fault    amdvi_handle_fault
++
++#endif /* CONFIG_AMD_VI */
+diff --git a/include/plat/pc99/plat/machine/intel-vtd.h b/include/plat/pc99/plat/machine/intel-vtd.h
+index efe4ef8..96b8f8f 100644
+--- a/include/plat/pc99/plat/machine/intel-vtd.h
++++ b/include/plat/pc99/plat/machine/intel-vtd.h
+@@ -8,7 +8,13 @@
+ 
+ #include <config.h>
+ 
+-#ifdef CONFIG_IOMMU
++#ifdef CONFIG_AMD_VI
++
++/* uno-vmm: the IOMMU is AMD-Vi. Its driver provides the boot and interrupt entry points
++ * that the callers of this header use, under their VT-d names (see plat/machine/amd-vi.h). */
++#include <plat/machine/amd-vi.h>
++
++#elif defined(CONFIG_IOMMU)
+ 
+ void invalidate_iotlb(void);
+ void invalidate_context_cache(void);
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index 1bc1a29..03b6df3 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -1408,4 +1408,30 @@
+             </error>
+         </method>
+     </interface>
++    <!-- uno-vmm: AMD-Vi. Kept last so that earlier invocation numbers do not move. -->
++    <interface name="seL4_X86_IOSpace" manual_name="I/O Space" cap_description='The master IOSpace capability (seL4_CapIOSpace)'>
++        <method id="X86IOSpaceGetEvent" name="GetEvent" manual_name="Get IOMMU Event">
++            <condition><config var="CONFIG_AMD_VI"/></condition>
++            <brief>
++                Read the next entry of the IOMMU event log (AMD-Vi)
++            </brief>
++            <description>
++                Returns and consumes the oldest unread entry of the event logs of the IOMMUs,
++                for example the I/O page fault of a device whose DMA was refused. The entry is
++                returned as the hardware wrote it (see sel4/arch/iommu_event.h). The kernel
++                does not take interrupts from the IOMMU: the log is read only by this call.
++                Must be invoked with seL4_Call on the master IOSpace capability.
++            </description>
++            <param dir="out" name="status" type="seL4_Word"
++                description="Bit 0: an entry is returned. Bit 1: a log was full and events were lost. Bits 15:8: IOMMU unit of the entry."/>
++            <param dir="out" name="lo" type="seL4_Word" description="First 64 bits of the entry (device in bits 15:0, event code in bits 63:60)."/>
++            <param dir="out" name="hi" type="seL4_Word" description="Second 64 bits of the entry (the address, for an I/O page fault)."/>
++            <error name="seL4_IllegalOperation">
++                <description>
++                    The <texttt text="_service"/> is the IOSpace capability of a device, or the
++                    call was not made with seL4_Call.
++                </description>
++            </error>
++        </method>
++    </interface>
+ </api>
+diff --git a/libsel4/arch_include/x86/sel4/arch/iommu_event.h b/libsel4/arch_include/x86/sel4/arch/iommu_event.h
+new file mode 100644
+index 0000000..f759b47
+--- /dev/null
++++ b/libsel4/arch_include/x86/sel4/arch/iommu_event.h
+@@ -0,0 +1,31 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * seL4_X86_IOSpace_GetEvent (KernelAMDVi): the result words. The entry itself is in the
++ * format of the AMD IOMMU specification (publication 48882, section 2.5).
++ */
++
++#pragma once
++
++/* status */
++#define SEL4_X86_IOMMU_EVENT_VALID          0x1ul /* lo and hi hold an entry */
++#define SEL4_X86_IOMMU_EVENT_OVERFLOW       0x2ul /* a log was full: events were lost */
++#define SEL4_X86_IOMMU_EVENT_UNIT(status)   (((status) >> 8) & 0xfful)
++
++/* lo */
++#define SEL4_X86_IOMMU_EVENT_DEVICE(lo)     ((lo) & 0xfffful)       /* bus << 8 | dev << 3 | fun */
++#define SEL4_X86_IOMMU_EVENT_CODE(lo)       (((lo) >> 60) & 0xful)
++/* hi: the I/O address, for the fault events */
++
++#define SEL4_X86_IOMMU_EVENT_ILLEGAL_DEV_TABLE_ENTRY 0x1ul
++#define SEL4_X86_IOMMU_EVENT_IO_PAGE_FAULT           0x2ul
++#define SEL4_X86_IOMMU_EVENT_DEV_TAB_HARDWARE_ERROR  0x3ul
++#define SEL4_X86_IOMMU_EVENT_PAGE_TAB_HARDWARE_ERROR 0x4ul
++#define SEL4_X86_IOMMU_EVENT_ILLEGAL_COMMAND_ERROR   0x5ul
++#define SEL4_X86_IOMMU_EVENT_COMMAND_HARDWARE_ERROR  0x6ul
++#define SEL4_X86_IOMMU_EVENT_IOTLB_INV_TIMEOUT       0x7ul
++#define SEL4_X86_IOMMU_EVENT_INVALID_DEVICE_REQUEST  0x8ul
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index e90a7be..689fa78 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -82,6 +82,13 @@ config_option(KernelX86SVM X86_SVM "AMD SVM (AMD-V) backend for x86 virtualisati
+ config_option(KernelIOMMU IOMMU "IOMMU support for VT-d enabled chipset" DEFAULT ON
+               DEPENDS "KernelPlatPC99; NOT KernelVerificationBuild" DEFAULT_DISABLED OFF)
+ 
++# uno-vmm: AMD-Vi backend for the IOMMU. KernelIOMMU stays the umbrella (IOSpace and IOPageTable
++# capabilities, seL4_X86_Page_MapIO); this option swaps the Intel VT-d implementation for the
++# AMD I/O Virtualization Technology one (IVRS table, device table, AMD I/O page tables).
++config_option(KernelAMDVi AMD_VI "AMD-Vi (AMD I/O Virtualization Technology) backend for the IOMMU"
++              DEFAULT OFF
++              DEPENDS "KernelSel4ArchX86_64;KernelIOMMU;NOT KernelVerificationBuild")
++
+ config_string(
+   KernelMaxRMRREntries MAX_RMRR_ENTRIES
+   "Setsthe maximum number of Reserved Memory Region Reporting structures we support \
+@@ -366,6 +373,9 @@ add_sources(
+          smp/ipi.c
+   ASMFILES multiboot.S idle.S)
+ 
++# uno-vmm: listed apart so that the order of the sources above is unchanged in every other configuration
++add_sources(DEP "KernelAMDVi" PREFIX src/arch/x86 CFILES object/iospace_amdvi.c)
++
+ add_bf_source_old("KernelArchX86" "structures.bf" "include/arch/x86" "arch/object")
+ 
+ include(src/arch/x86/${KernelWordSize}/config.cmake)
+diff --git a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
+index 35b5c89..994f9d0 100644
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -420,7 +420,7 @@ static BOOT_CODE bool_t try_boot_sys(void)
+         boot_state.num_drhu = 0;
+     } else {
+         /* query available IOMMUs from ACPI */
+-        acpi_dmar_scan(
++        acpi_iommu_scan(
+             &boot_state.acpi_rsdp,
+             boot_state.drhu_list,
+             &boot_state.num_drhu,
+diff --git a/src/arch/x86/object/iospace.c b/src/arch/x86/object/iospace.c
+index a5f4706..cccc138 100644
+--- a/src/arch/x86/object/iospace.c
++++ b/src/arch/x86/object/iospace.c
+@@ -6,7 +6,7 @@
+ 
+ #include <config.h>
+ 
+-#ifdef CONFIG_IOMMU
++#if defined(CONFIG_IOMMU) && !defined(CONFIG_AMD_VI)
+ 
+ #include <api/syscall.h>
+ #include <machine/io.h>
+diff --git a/src/arch/x86/object/iospace_amdvi.c b/src/arch/x86/object/iospace_amdvi.c
+new file mode 100644
+index 0000000..1ac06bb
+--- /dev/null
++++ b/src/arch/x86/object/iospace_amdvi.c
+@@ -0,0 +1,452 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ * Copyright 2014, General Dynamics C4 Systems -- the capability handling follows seL4's
++ *   VT-d backend (iospace.c)
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * IOSpace, IOPageTable and Page_MapIO on AMD-Vi (KernelAMDVi): the same capabilities and
++ * invocations as the VT-d backend in iospace.c, on the AMD device table and AMD I/O page
++ * tables (plat/pc99/machine/amd-vi.c).
++ *
++ * The table reached through a device table entry is the "root", depth 0; a table at depth d
++ * is, in AMD terms, a level (levels - d) table. The 4 KiB pages are in the tables at depth
++ * levels - 1.
++ *
++ * Differences from the VT-d backend, all on the side of refusing:
++ *  - an I/O page table is cleared when it is unmapped by invocation. Without that it keeps
++ *    its pointers to lower tables and frames while unreachable, their memory can be freed
++ *    and reused, and mapping the table again would hand the device the stale pointers;
++ *  - a table cannot be mapped below the last level (VT-d installs it as if it were a page);
++ *  - I/O addresses beyond the translated range are refused instead of truncated.
++ */
++
++#include <config.h>
++
++#ifdef CONFIG_AMD_VI
++
++#include <api/syscall.h>
++#include <machine/io.h>
++#include <kernel/thread.h>
++#include <object/cnode.h>
++#include <arch/api/invocation.h>
++#include <arch/object/iospace.h>
++#include <arch/model/statedata.h>
++#include <linker.h>
++#include <plat/machine/intel-vtd.h>
++
++#define AMDVI_IO_ADDRESS_BITS (PAGE_BITS + seL4_IOPageTableIndexBits * AMDVI_IOPT_LEVELS)
++#define AMDVI_LAST_DEPTH      (AMDVI_IOPT_LEVELS - 1)
++
++typedef struct amdvi_lookup {
++    uint64_t *slot;
++    word_t depth;
++} amdvi_lookup_t;
++
++BOOT_CODE cap_t master_iospace_cap(void)
++{
++    if (x86KSnumDrhu == 0) {
++        return cap_null_cap_new();
++    }
++
++    return
++        cap_io_space_cap_new(
++            0,              /* capDomainID  */
++            0              /* capPCIDevice */
++        );
++}
++
++static inline bool_t amdvi_pte_is_table(uint64_t pte)
++{
++    return (pte & AMDVI_PTE_PR) && AMDVI_PTE_GET_NEXT_LEVEL(pte) != 0;
++}
++
++/* The mapped address fields of the capabilities hold canonical addresses (sign-extended
++ * from bit 47); I/O addresses are plain 48-bit numbers. */
++static inline word_t amdvi_io_address(word_t address)
++{
++    return address & MASK(AMDVI_IO_ADDRESS_BITS);
++}
++
++static inline word_t amdvi_cap_address(word_t io_address)
++{
++    return (word_t)((sword_t)(io_address << (wordBits - AMDVI_IO_ADDRESS_BITS)) >> (wordBits - AMDVI_IO_ADDRESS_BITS));
++}
++
++/* Walk from the root towards io_address. Returns the slot for it in the table at max_depth,
++ * or the slot where the walk ended earlier because it does not point to a lower table. */
++static amdvi_lookup_t amdvi_lookup(uint64_t *root, word_t io_address, word_t max_depth)
++{
++    amdvi_lookup_t ret;
++    uint64_t *table = root;
++
++    assert(max_depth <= AMDVI_LAST_DEPTH);
++    for (ret.depth = 0; ; ret.depth++) {
++        word_t shift = PAGE_BITS + seL4_IOPageTableIndexBits * (AMDVI_LAST_DEPTH - ret.depth);
++
++        ret.slot = table + ((io_address >> shift) & MASK(seL4_IOPageTableIndexBits));
++        if (ret.depth == max_depth || !amdvi_pte_is_table(*ret.slot)) {
++            return ret;
++        }
++        table = paddr_to_pptr(AMDVI_PTE_ADDR(*ret.slot));
++    }
++}
++
++void unmapVTDContextEntry(cap_t cap)
++{
++    word_t device = cap_io_space_cap_get_capPCIDevice(cap);
++
++    /* The last IOSpace capability of a device is going away: back to the deny state. Its
++     * tables stay as they are, reachable from nowhere. */
++    if (device != 0 && amdvi_get_root(device) != NULL) {
++        amdvi_detach(device);
++    }
++}
++
++static exception_t performX86IOPTInvocationUnmap(cap_t cap, cte_t *ctSlot)
++{
++    if (cap_io_page_table_cap_get_capIOPTIsMapped(cap)) {
++        deleteIOPageTable(cap);
++        /* No stale pointers survive in a table that can be mapped again (see the top of
++         * the file). Nothing translates through it any more: deleteIOPageTable returned
++         * after the invalidation, or the table was already unreachable. */
++        clearMemory((void *)cap_io_page_table_cap_get_capIOPTBasePtr(cap), seL4_IOPageTableBits);
++    }
++    cap = cap_io_page_table_cap_set_capIOPTIsMapped(cap, 0);
++    ctSlot->cap = cap;
++
++    return EXCEPTION_NONE;
++}
++
++exception_t decodeX86IOPTInvocation(
++    word_t       invLabel,
++    word_t       length,
++    cte_t       *slot,
++    cap_t        cap,
++    word_t      *buffer
++)
++{
++    cap_t      io_space;
++    paddr_t    paddr;
++    word_t     device;
++    word_t     io_address;
++    uint64_t  *root;
++
++    if (invLabel == X86IOPageTableUnmap) {
++        /* As for the page tables of a VSpace: copies of the capability would keep the
++         * mapping that is removed here and act on it later, when the table is mapped
++         * elsewhere or its memory is reused. */
++        if (!isFinalCapability(slot)) {
++            userError("X86IOPageTableUnmap: Cannot unmap if more than one cap exists.");
++            current_syscall_error.type = seL4_RevokeFirst;
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++        setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++        return performX86IOPTInvocationUnmap(cap, slot);
++    }
++
++    if (invLabel != X86IOPageTableMap) {
++        userError("X86IOPageTable: Illegal operation.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    if (current_extra_caps.excaprefs[0] == NULL || length < 1) {
++        userError("X86IOPageTableMap: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    io_space     = current_extra_caps.excaprefs[0]->cap;
++    io_address   = getSyscallArg(0, buffer);
++
++    if (cap_io_page_table_cap_get_capIOPTIsMapped(cap)) {
++        userError("X86IOPageTableMap: IO page table is already mapped.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    if (cap_get_capType(io_space) != cap_io_space_cap) {
++        userError("X86IOPageTableMap: Invalid IO space capability.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    device = cap_io_space_cap_get_capPCIDevice(io_space);
++    if (device == 0) {
++        userError("X86IOPageTableMap: IO space capability names no device.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    if (io_address >> AMDVI_IO_ADDRESS_BITS) {
++        userError("X86IOPageTableMap: IO address beyond the translated range.");
++        current_syscall_error.type = seL4_InvalidArgument;
++        current_syscall_error.invalidArgumentNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    io_address &= ~MASK(seL4_IOPageTableIndexBits + seL4_PageBits);
++
++    paddr = pptr_to_paddr((void *)cap_io_page_table_cap_get_capIOPTBasePtr(cap));
++    root = amdvi_get_root(device);
++
++    if (root == NULL) {
++        /* the first table of the device becomes its root */
++        cap = cap_io_page_table_cap_set_capIOPTIsMapped(cap, 1);
++        cap = cap_io_page_table_cap_set_capIOPTLevel(cap, 0);
++        cap = cap_io_page_table_cap_set_capIOPTIOASID(cap, device);
++
++        setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++        slot->cap = cap;
++        amdvi_attach(device, paddr);
++        return EXCEPTION_NONE;
++    } else {
++        amdvi_lookup_t lu = amdvi_lookup(root, io_address, AMDVI_LAST_DEPTH);
++
++        if ((*lu.slot & AMDVI_PTE_PR) || lu.depth == AMDVI_LAST_DEPTH) {
++            /* a page is mapped there, or the tables of all levels already exist */
++            userError("X86IOPageTableMap: No free table slot on the way to the IO address.");
++            current_syscall_error.type = seL4_DeleteFirst;
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++
++        cap = cap_io_page_table_cap_set_capIOPTIsMapped(cap, 1);
++        cap = cap_io_page_table_cap_set_capIOPTLevel(cap, lu.depth + 1);
++        cap = cap_io_page_table_cap_set_capIOPTIOASID(cap, device);
++        cap = cap_io_page_table_cap_set_capIOPTMappedAddress(cap, amdvi_cap_address(io_address));
++
++        setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++        slot->cap = cap;
++        /* the table we link is at depth lu.depth + 1, i.e. AMD level levels - depth - 1 */
++        *lu.slot = paddr | AMDVI_PTE_PR | AMDVI_PTE_NEXT_LEVEL(AMDVI_LAST_DEPTH - lu.depth)
++                   | AMDVI_PTE_IR | AMDVI_PTE_IW;
++        /* the IOMMU may have cached "not present" for this slot */
++        amdvi_flush(device, 0, true);
++        return EXCEPTION_NONE;
++    }
++}
++
++exception_t decodeX86IOMapInvocation(
++    word_t       length,
++    cte_t       *slot,
++    cap_t        cap,
++    word_t      *buffer
++)
++{
++    cap_t      io_space;
++    word_t     io_address;
++    word_t     device;
++    uint64_t  *root;
++    uint64_t   pte;
++    paddr_t    paddr;
++    amdvi_lookup_t lu;
++    vm_rights_t frame_cap_rights;
++    seL4_CapRights_t dma_cap_rights_mask;
++
++    if (current_extra_caps.excaprefs[0] == NULL || length < 2) {
++        userError("X86PageMapIO: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    if (cap_frame_cap_get_capFSize(cap) != X86_SmallPage) {
++        userError("X86PageMapIO: Invalid page size.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    if (cap_frame_cap_get_capFMappedASID(cap) != asidInvalid) {
++        userError("X86PageMapIO: Page already mapped.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    io_space    = current_extra_caps.excaprefs[0]->cap;
++    io_address  = getSyscallArg(1, buffer);
++    paddr       = pptr_to_paddr((void *)cap_frame_cap_get_capFBasePtr(cap));
++
++    if (cap_get_capType(io_space) != cap_io_space_cap) {
++        userError("X86PageMapIO: Invalid IO space capability.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    device = cap_io_space_cap_get_capPCIDevice(io_space);
++    if (device == 0) {
++        userError("X86PageMapIO: IO space capability names no device.");
++        current_syscall_error.type = seL4_InvalidCapability;
++        current_syscall_error.invalidCapNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    if (io_address >> AMDVI_IO_ADDRESS_BITS) {
++        userError("X86PageMapIO: IO address beyond the translated range.");
++        current_syscall_error.type = seL4_InvalidArgument;
++        current_syscall_error.invalidArgumentNumber = 1;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    io_address &= ~MASK(PAGE_BITS);
++
++    root = amdvi_get_root(device);
++    if (root == NULL) {
++        /* the device has no root table */
++        current_syscall_error.type = seL4_FailedLookup;
++        current_syscall_error.failedLookupWasSource = false;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    lu = amdvi_lookup(root, io_address, AMDVI_LAST_DEPTH);
++    if (*lu.slot & AMDVI_PTE_PR) {
++        current_syscall_error.type = seL4_DeleteFirst;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (lu.depth != AMDVI_LAST_DEPTH) {
++        current_syscall_error.type = seL4_FailedLookup;
++        current_syscall_error.failedLookupWasSource = false;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    dma_cap_rights_mask = rightsFromWord(getSyscallArg(0, buffer));
++    frame_cap_rights    = cap_frame_cap_get_capFVMRights(cap);
++
++    bool_t write = seL4_CapRights_get_capAllowWrite(dma_cap_rights_mask) && (frame_cap_rights == VMReadWrite);
++    bool_t read = seL4_CapRights_get_capAllowRead(dma_cap_rights_mask) && (frame_cap_rights != VMKernelOnly);
++    if (!write && !read) {
++        current_syscall_error.type = seL4_InvalidArgument;
++        current_syscall_error.invalidArgumentNumber = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    pte = paddr | AMDVI_PTE_PR | (read ? AMDVI_PTE_IR : 0) | (write ? AMDVI_PTE_IW : 0);
++
++    cap = cap_frame_cap_set_capFMapType(cap, X86_MappingIOSpace);
++    cap = cap_frame_cap_set_capFMappedASID(cap, device);
++    cap = cap_frame_cap_set_capFMappedAddress(cap, amdvi_cap_address(io_address));
++
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    slot->cap = cap;
++    *lu.slot = pte;
++    /* the IOMMU may have cached "not present" for this page */
++    amdvi_flush(device, io_address, false);
++    return EXCEPTION_NONE;
++}
++
++void deleteIOPageTable(cap_t io_pt_cap)
++{
++    word_t     device;
++    word_t     depth;
++    uint64_t  *root;
++    paddr_t    paddr;
++
++    if (!cap_io_page_table_cap_get_capIOPTIsMapped(io_pt_cap)) {
++        return;
++    }
++    device = cap_io_page_table_cap_get_capIOPTIOASID(io_pt_cap);
++    depth = cap_io_page_table_cap_get_capIOPTLevel(io_pt_cap);
++    paddr = pptr_to_paddr((void *)cap_io_page_table_cap_get_capIOPTBasePtr(io_pt_cap));
++    root = amdvi_get_root(device);
++    if (root == NULL) {
++        return;
++    }
++
++    if (depth == 0) {
++        /* the device may have a newer root by now */
++        if (pptr_to_paddr(root) == paddr) {
++            amdvi_detach(device);
++        }
++    } else {
++        word_t io_address = amdvi_io_address(cap_io_page_table_cap_get_capIOPTMappedAddress(io_pt_cap));
++        amdvi_lookup_t lu;
++
++        if (depth > AMDVI_LAST_DEPTH) {
++            return;
++        }
++        lu = amdvi_lookup(root, io_address, depth - 1);
++        /* only if the slot still points to this table: the path to it may be gone or
++         * lead elsewhere by now */
++        if (lu.depth == depth - 1 && amdvi_pte_is_table(*lu.slot) && AMDVI_PTE_ADDR(*lu.slot) == paddr) {
++            *lu.slot = 0;
++        }
++        /* in any case nothing of what this capability described stays cached */
++        amdvi_flush(device, 0, true);
++    }
++}
++
++void unmapIOPage(cap_t cap)
++{
++    word_t     device = cap_frame_cap_get_capFMappedASID(cap);
++    word_t     io_address = amdvi_io_address(cap_frame_cap_get_capFMappedAddress(cap));
++    uint64_t  *root = amdvi_get_root(device);
++    amdvi_lookup_t lu;
++
++    if (root == NULL) {
++        return;
++    }
++
++    lu = amdvi_lookup(root, io_address, AMDVI_LAST_DEPTH);
++    /* only if the slot still maps this frame: the path to it may be gone or lead
++     * elsewhere by now */
++    if (lu.depth == AMDVI_LAST_DEPTH && (*lu.slot & AMDVI_PTE_PR) &&
++        AMDVI_PTE_ADDR(*lu.slot) == pptr_to_paddr((void *)cap_frame_cap_get_capFBasePtr(cap))) {
++        *lu.slot = 0;
++    }
++    /* in any case nothing of what this capability described stays cached */
++    amdvi_flush(device, io_address, false);
++}
++
++exception_t performX86IOUnMapInvocation(cap_t cap, cte_t *ctSlot)
++{
++    unmapIOPage(ctSlot->cap);
++
++    ctSlot->cap = cap_frame_cap_set_capFMappedAddress(ctSlot->cap, 0);
++    ctSlot->cap = cap_frame_cap_set_capFMapType(ctSlot->cap, X86_MappingNone);
++    ctSlot->cap = cap_frame_cap_set_capFMappedASID(ctSlot->cap, asidInvalid);
++
++    return EXCEPTION_NONE;
++}
++
++/* X86IOSpaceGetEvent: the next entry of the IOMMU event log. Message: status (bit 0: an
++ * entry follows, bit 1: a log overflowed and events were lost, bits 15:8: IOMMU unit) and
++ * the two words of the entry as the hardware wrote them. */
++exception_t decodeX86AMDViIOSpaceInvocation(word_t invLabel, cap_t cap, bool_t call)
++{
++    tcb_t *thread = NODE_STATE(ksCurThread);
++    word_t unit = 0;
++    uint64_t lo = 0;
++    uint64_t hi = 0;
++    bool_t overflow;
++    word_t status;
++
++    if (invLabel != X86IOSpaceGetEvent) {
++        userError("X86IOSpace: Illegal operation.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    /* The log is shared by all devices: only the master capability reads it. An entry
++     * that is read is consumed, so it is not read for a caller that takes no reply. */
++    if (cap_io_space_cap_get_capPCIDevice(cap) != 0 || !call) {
++        userError("X86IOSpaceGetEvent: Needs the master IOSpace capability and seL4_Call.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++
++    status = amdvi_read_event(&unit, &lo, &hi, &overflow) ? 1 : 0;
++    status |= (overflow ? 2 : 0) | (unit << 8);
++
++    setRegister(thread, badgeRegister, 0);
++    setRegister(thread, msgRegisters[0], status);
++    setRegister(thread, msgRegisters[1], lo);
++    setRegister(thread, msgRegisters[2], hi);
++    setRegister(thread, msgInfoRegister, wordFromMessageInfo(seL4_MessageInfo_new(0, 0, 0, 3)));
++    setThreadState(thread, ThreadState_Running);
++    return EXCEPTION_NONE;
++}
++
++#endif /* CONFIG_AMD_VI */
+diff --git a/src/plat/pc99/config.cmake b/src/plat/pc99/config.cmake
+index 6a382b2..c2d1401 100644
+--- a/src/plat/pc99/config.cmake
++++ b/src/plat/pc99/config.cmake
+@@ -23,6 +23,9 @@ add_sources(
+         intel-vtd.c
+ )
+ 
++# uno-vmm: listed apart so that the order of the sources above is unchanged in every other configuration
++add_sources(DEP "KernelAMDVi" PREFIX src/plat/pc99/machine CFILES amd-vi.c)
++
+ add_bf_source_old(
+     "KernelSel4ArchX86_64"
+     "hardware.bf"
+diff --git a/src/plat/pc99/machine/acpi.c b/src/plat/pc99/machine/acpi.c
+index 044a8fa..41f7045 100644
+--- a/src/plat/pc99/machine/acpi.c
++++ b/src/plat/pc99/machine/acpi.c
+@@ -588,3 +588,128 @@ BOOT_CODE void acpi_dmar_scan(
+     rmrr_list->num = rmrr_count;
+     printf("ACPI: %d IOMMUs detected\n", *num_drhu);
+ }
++
++#ifdef CONFIG_AMD_VI
++/* uno-vmm: AMD-Vi units from the I/O Virtualization Reporting Structure (IVRS), AMD IOMMU
++ * specification chapter 5. Kept at the end of the file so that nothing above moves. */
++
++#include <plat/machine/amd-vi.h>
++
++/* I/O Virtualization Reporting Structure: header, IVinfo, then IVHD and IVMD blocks */
++typedef struct acpi_ivrs {
++    acpi_header_t header;
++    uint32_t      iv_info;
++    uint32_t      reserved[2];
++} PACKED acpi_ivrs_t;
++compile_assert(acpi_ivrs_packed, sizeof(acpi_ivrs_t) == sizeof(acpi_header_t) + 12)
++
++/* Start of every block; for an I/O Virtualization Hardware Definition (IVHD) the fields
++ * after the length are as below, followed by device entries we do not need */
++typedef struct acpi_ivrs_block {
++    uint8_t  type;
++    uint8_t  flags;
++    uint16_t length;
++    uint16_t device_id;
++    uint16_t cap_offset;
++    uint32_t base[2];
++    uint16_t segment;
++    uint16_t info;
++    uint32_t features;
++} PACKED acpi_ivrs_block_t;
++compile_assert(acpi_ivrs_block_packed, sizeof(acpi_ivrs_block_t) == 24)
++
++enum acpi_ivrs_block_type {
++    IVRS_IVHD_10 = 0x10,
++    IVRS_IVHD_11 = 0x11,
++    IVRS_IVMD_ALL = 0x20,
++    IVRS_IVMD_SELECT = 0x21,
++    IVRS_IVMD_RANGE = 0x22,
++    IVRS_IVHD_40 = 0x40
++};
++
++const char acpi_str_ivrs[] = {'I', 'V', 'R', 'S', 0};
++
++BOOT_CODE void acpi_ivrs_scan(
++    acpi_rsdp_t *acpi_rsdp,
++    paddr_t     *drhu_list,
++    uint32_t    *num_drhu,
++    uint32_t     max_drhu_list_len,
++    acpi_rmrr_list_t *rmrr_list
++)
++{
++    acpi_rsdt_t *acpi_rsdt_mapped;
++    unsigned int entries;
++    unsigned int count;
++
++    acpi_rsdt_mapped = (acpi_rsdt_t *)acpi_table_init((acpi_rsdt_t *)(word_t)acpi_rsdp->rsdt_address, ACPI_RSDT);
++    entries = (acpi_rsdt_mapped->header.length - sizeof(acpi_header_t)) / sizeof(uint32_t);
++
++    amdvi_ivrs.num_units = 0;
++    amdvi_ivrs.num_ivmd = 0;
++    /* there is no RMRR on AMD; its counterpart, IVMD, is only counted */
++    rmrr_list->num = 0;
++
++    for (count = 0; count < entries; count++) {
++        acpi_ivrs_t *acpi_ivrs = (acpi_ivrs_t *)(word_t)acpi_rsdt_mapped->entry[count];
++        acpi_ivrs_t *acpi_ivrs_mapped = (acpi_ivrs_t *)acpi_table_init(acpi_ivrs, ACPI_RSDT);
++        char *block;
++        char *end;
++
++        if (strncmp(acpi_str_ivrs, acpi_ivrs_mapped->header.signature, 4) != 0) {
++            continue;
++        }
++        printf("ACPI: IVRS paddr=%p, IVinfo=0x%x\n", acpi_ivrs, acpi_ivrs_mapped->iv_info);
++        block = (char *)(acpi_ivrs_mapped + 1);
++        end = (char *)acpi_ivrs_mapped + acpi_ivrs_mapped->header.length;
++
++        while (block + sizeof(acpi_ivrs_block_t) <= end) {
++            acpi_ivrs_block_t *b = (acpi_ivrs_block_t *)block;
++
++            if (b->length < 4 || block + b->length > end) {
++                printf("ACPI: IVRS block of type 0x%x has a bad length, the rest of the table is ignored\n", b->type);
++                break;
++            }
++            block += b->length;
++
++            if (b->type == IVRS_IVMD_ALL || b->type == IVRS_IVMD_SELECT || b->type == IVRS_IVMD_RANGE) {
++                amdvi_ivrs.num_ivmd++;
++            } else if (b->type == IVRS_IVHD_10 || b->type == IVRS_IVHD_11 || b->type == IVRS_IVHD_40) {
++                paddr_t base = ((paddr_t)b->base[1] << 32) | b->base[0];
++                uint32_t i;
++
++                if (b->segment != 0) {
++                    printf("ACPI: IVHD for PCI segment %d ignored: only segment 0 is supported\n", b->segment);
++                    continue;
++                }
++                /* one unit is described by several blocks (types 10h, 11h, 40h): the
++                 * highest type is the one a newer kernel should read */
++                for (i = 0; i < amdvi_ivrs.num_units && amdvi_ivrs.unit[i].base != base; i++);
++                if (i == amdvi_ivrs.num_units) {
++                    if (i == AMDVI_MAX_UNITS || 2 * (i + 1) > max_drhu_list_len) {
++                        printf("ACPI: too many AMD-Vi units, disabling IOMMU support\n");
++                        amdvi_ivrs.num_units = 0;
++                        return;
++                    }
++                    amdvi_ivrs.num_units++;
++                    amdvi_ivrs.unit[i].base = base;
++                    amdvi_ivrs.unit[i].ivhd_type = 0;
++                }
++                if (b->type > amdvi_ivrs.unit[i].ivhd_type) {
++                    amdvi_ivrs.unit[i].ivhd_type = b->type;
++                    amdvi_ivrs.unit[i].ivhd_flags = b->flags;
++                    amdvi_ivrs.unit[i].device = b->device_id;
++                }
++            }
++        }
++    }
++
++    /* Two register pages of each unit go into the kernel device window: the one at offset
++     * 0x0000 and the one at 0x2000 (see amdvi_reg in amd-vi.c) */
++    for (count = 0; count < amdvi_ivrs.num_units; count++) {
++        drhu_list[2 * count] = amdvi_ivrs.unit[count].base;
++        drhu_list[2 * count + 1] = amdvi_ivrs.unit[count].base + AMDVI_REG_TAIL_PAGE;
++    }
++    *num_drhu = 2 * amdvi_ivrs.num_units;
++    printf("ACPI: %d AMD-Vi IOMMUs detected\n", amdvi_ivrs.num_units);
++}
++#endif /* CONFIG_AMD_VI */
+diff --git a/src/plat/pc99/machine/amd-vi.c b/src/plat/pc99/machine/amd-vi.c
+new file mode 100644
+index 0000000..1076675
+--- /dev/null
++++ b/src/plat/pc99/machine/amd-vi.c
+@@ -0,0 +1,425 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * AMD-Vi (AMD I/O Virtualization Technology) driver, selected by KernelAMDVi: device table,
++ * command buffer, event log. The IOSpace capability operations that use it are in
++ * arch/x86/object/iospace_amdvi.c.
++ *
++ * Reference: AMD I/O Virtualization Technology (IOMMU) Specification (publication 48882):
++ * device table entry 2.2.2, I/O page tables 2.2.3, commands 2.4, event log 2.5, MMIO
++ * registers 3.4. Behaviour was checked against QEMU's emulation (hw/i386/amd_iommu.c) and
++ * the sequence of initialisation compared with NOVA (smmu_amd.cpp) and Linux
++ * (drivers/iommu/amd). No code was copied.
++ *
++ * Rules this file keeps:
++ *  - A device table entry is never left invalid (V=0): the hardware forwards the DMA of
++ *    such a device untranslated. Every entry is valid and either points at the device's
++ *    root table or is the deny entry (empty table, no read or write permission).
++ *  - A change of a device table entry or of an I/O page table entry returns to the caller
++ *    only after every IOMMU unit has executed the matching invalidation commands
++ *    (COMPLETION_WAIT), so a frame that was unmapped can be reused at once.
++ *  - The event log is read on demand (seL4_X86_IOSpace_GetEvent). The IOMMU raises no
++ *    interrupts: a device that faults in a loop cannot make the kernel busy.
++ */
++
++#include <config.h>
++
++#ifdef CONFIG_AMD_VI
++
++#include <kernel/boot.h>
++#include <machine.h>
++#include <machine/io.h>
++#include <arch/model/statedata.h>
++#include <linker.h>
++#include <plat/machine/acpi.h>
++#include <plat/machine/devices.h>
++#include <plat/machine/intel-vtd.h>
++#include <util.h>
++
++#define AMDVI_CMD_COMPLETION_WAIT        0x1ull
++#define AMDVI_CMD_INVALIDATE_DEVTAB      0x2ull
++#define AMDVI_CMD_INVALIDATE_PAGES       0x3ull
++#define AMDVI_CMD_INVALIDATE_ALL         0x8ull
++#define AMDVI_CMD(op)                    ((op) << 60)
++/* INVALIDATE_IOMMU_PAGES, second word: S = size from the address bits, PDE = also the
++ * cached page directory entries; this address with S means the whole address space. */
++#define AMDVI_INV_S                      BIT(0)
++#define AMDVI_INV_PDE                    BIT(1)
++#define AMDVI_INV_ALL_ADDRESSES          0x7ffffffffffff000ull
++
++/* Command buffer and event log: one 4 KiB page each, 256 entries of 16 bytes (the size
++ * field of the base registers is log2 of the number of entries; 8 is the minimum). */
++#define AMDVI_QUEUE_SIZE_FIELD           (8ull << 56)
++#define AMDVI_QUEUE_BYTES                BIT(seL4_PageBits)
++#define AMDVI_QUEUE_ENTRY_BYTES          16
++/* Commands issued between two completion waits: the buffer holds 255, one is the wait */
++#define AMDVI_CMD_BATCH                  254
++
++/* Polling bound for anything we wait for. Hardware answers within microseconds; an IOMMU
++ * that does not answer cannot be trusted to isolate, so the kernel stops. */
++#define AMDVI_POLL_LIMIT                 BIT(30)
++
++typedef struct amdvi_unit {
++    uint64_t *cmd;      /* command buffer */
++    uint64_t *evt;      /* event log */
++    word_t cmd_tail;    /* byte offset of the next command we write */
++    word_t evt_head;    /* byte offset of the next event we read */
++} amdvi_unit_t;
++
++/* What acpi_ivrs_scan found (written before the kernel window is set up) */
++amdvi_ivrs_t amdvi_ivrs;
++
++static word_t amdviNumUnits;
++static amdvi_unit_t amdviUnits[AMDVI_MAX_UNITS];
++/* Device table, indexed by bus/dev/fun */
++static amdvi_dte_t *amdviDevTable;
++/* The table every denied device points at: all entries not present */
++static uint64_t *amdviEmptyRoot;
++/* COMPLETION_WAIT makes the IOMMU store the sequence number here */
++static volatile uint64_t amdviCompletion ALIGN(8);
++static uint64_t amdviSequence;
++
++/* Two register pages per unit are mapped into the kernel device window, one after the other
++ * (see acpi_ivrs_scan): the one at offset 0x0000 and the one at offset 0x2000. */
++static inline volatile uint64_t *amdvi_reg(word_t unit, word_t offset)
++{
++    word_t page = 2 * unit + (offset >= AMDVI_REG_TAIL_PAGE ? 1 : 0);
++    return (volatile uint64_t *)(PPTR_DRHU_START + (page << PAGE_BITS) + (offset & MASK(PAGE_BITS)));
++}
++
++static inline uint64_t amdvi_read(word_t unit, word_t offset)
++{
++    return *amdvi_reg(unit, offset);
++}
++
++static inline void amdvi_write(word_t unit, word_t offset, uint64_t value)
++{
++    *amdvi_reg(unit, offset) = value;
++}
++
++static inline uint64_t amdvi_deny_dte0(void)
++{
++    return AMDVI_DTE_V | AMDVI_DTE_TV | AMDVI_DTE_MODE(AMDVI_IOPT_LEVELS) | pptr_to_paddr(amdviEmptyRoot);
++}
++
++/* Wait until (STATUS & mask) == value */
++static bool_t amdvi_wait_status(word_t unit, uint64_t mask, uint64_t value)
++{
++    for (word_t i = 0; i < AMDVI_POLL_LIMIT; i++) {
++        if ((amdvi_read(unit, AMDVI_REG_STATUS) & mask) == value) {
++            return true;
++        }
++        asm volatile("pause");
++    }
++    return false;
++}
++
++static void amdvi_cmd(word_t unit, uint64_t w0, uint64_t w1)
++{
++    amdvi_unit_t *u = &amdviUnits[unit];
++    uint64_t *entry = u->cmd + u->cmd_tail / sizeof(uint64_t);
++
++    entry[0] = w0;
++    entry[1] = w1;
++    u->cmd_tail = (u->cmd_tail + AMDVI_QUEUE_ENTRY_BYTES) % AMDVI_QUEUE_BYTES;
++}
++
++/* Hand the commands written so far to the unit and wait until it has executed them all.
++ * The buffer is empty again when this returns. */
++static void amdvi_cmd_sync(word_t unit)
++{
++    uint64_t seq = ++amdviSequence;
++
++    amdvi_cmd(unit, AMDVI_CMD(AMDVI_CMD_COMPLETION_WAIT) | kpptr_to_paddr((void *)&amdviCompletion) | BIT(0), seq);
++    amdvi_write(unit, AMDVI_REG_CMD_TAIL, amdviUnits[unit].cmd_tail);
++    for (word_t i = 0; amdviCompletion != seq; i++) {
++        if (i == AMDVI_POLL_LIMIT) {
++            printf("AMD-Vi %d: command buffer does not complete (status 0x%lx)\n", (int)unit,
++                   (long)amdvi_read(unit, AMDVI_REG_STATUS));
++            fail("AMD-Vi: command timeout");
++        }
++        asm volatile("pause");
++    }
++}
++
++static inline void amdvi_cmd_invalidate_dte(word_t unit, word_t device)
++{
++    amdvi_cmd(unit, AMDVI_CMD(AMDVI_CMD_INVALIDATE_DEVTAB) | device, 0);
++}
++
++static inline void amdvi_cmd_invalidate_domain(word_t unit, word_t domain)
++{
++    amdvi_cmd(unit, AMDVI_CMD(AMDVI_CMD_INVALIDATE_PAGES) | ((uint64_t)domain << 32),
++              AMDVI_INV_ALL_ADDRESSES | AMDVI_INV_PDE | AMDVI_INV_S);
++}
++
++/* The hardware domain of a device is the device itself. Domain IDs tag the translation
++ * cache: two devices with one ID must use the same tables, which IOPageTable capabilities
++ * cannot express (a table is mapped once). The domainID of the IOSpace capability is not
++ * used for this, so a wrong choice of it by userland cannot make one device hit the cached
++ * translations of another. Domain 0 is the deny state (device 0000:00:00.0, the host
++ * bridge, cannot get an IOSpace). */
++static inline word_t amdvi_domain(word_t device)
++{
++    return device;
++}
++
++uint64_t *amdvi_get_root(word_t device)
++{
++    paddr_t root = AMDVI_PTE_ADDR(amdviDevTable[device].w[0]);
++
++    if (root == pptr_to_paddr(amdviEmptyRoot)) {
++        return NULL;
++    }
++    return paddr_to_pptr(root);
++}
++
++static void amdvi_flush_dte(word_t device)
++{
++    for (word_t unit = 0; unit < amdviNumUnits; unit++) {
++        amdvi_cmd_invalidate_dte(unit, device);
++        amdvi_cmd_invalidate_domain(unit, amdvi_domain(device));
++        amdvi_cmd_sync(unit);
++    }
++}
++
++void amdvi_attach(word_t device, paddr_t root)
++{
++    amdvi_dte_t *dte = &amdviDevTable[device];
++
++    /* The entry is the deny entry here. The IOMMU may read it at any moment and the two
++     * words are not written together: the domain goes in first (deny entry with the new
++     * domain: still no access), then the word with the root and the permissions. */
++    dte->w[1] = amdvi_domain(device);
++    dte->w[0] = AMDVI_DTE_V | AMDVI_DTE_TV | AMDVI_DTE_MODE(AMDVI_IOPT_LEVELS) | root | AMDVI_DTE_IR | AMDVI_DTE_IW;
++    amdvi_flush_dte(device);
++}
++
++void amdvi_detach(word_t device)
++{
++    amdvi_dte_t *dte = &amdviDevTable[device];
++
++    dte->w[0] = amdvi_deny_dte0();
++    amdvi_flush_dte(device);
++    dte->w[1] = 0;
++    amdvi_flush_dte(device);
++}
++
++void amdvi_flush(word_t device, word_t io_address, bool_t all)
++{
++    for (word_t unit = 0; unit < amdviNumUnits; unit++) {
++        if (all) {
++            amdvi_cmd_invalidate_domain(unit, amdvi_domain(device));
++        } else {
++            amdvi_cmd(unit, AMDVI_CMD(AMDVI_CMD_INVALIDATE_PAGES) | ((uint64_t)amdvi_domain(device) << 32),
++                      io_address & ~MASK(PAGE_BITS));
++        }
++        amdvi_cmd_sync(unit);
++    }
++}
++
++/* The log stopped when it became full. Restart it (spec 2.5: disable, wait until it has
++ * stopped, clear the overflow bit, enable). */
++static void amdvi_restart_event_log(word_t unit)
++{
++    uint64_t control = amdvi_read(unit, AMDVI_REG_CONTROL);
++
++    amdvi_write(unit, AMDVI_REG_CONTROL, control & ~AMDVI_CTL_EVT_LOG_EN);
++    if (!amdvi_wait_status(unit, AMDVI_STS_EVT_RUN, 0)) {
++        printf("AMD-Vi %d: event log does not stop\n", (int)unit);
++    }
++    amdvi_write(unit, AMDVI_REG_STATUS, AMDVI_STS_EVT_OVERFLOW);
++    amdvi_write(unit, AMDVI_REG_CONTROL, control | AMDVI_CTL_EVT_LOG_EN);
++}
++
++bool_t amdvi_read_event(word_t *unit_ret, uint64_t *lo, uint64_t *hi, bool_t *overflow)
++{
++    *overflow = false;
++    for (word_t unit = 0; unit < amdviNumUnits; unit++) {
++        amdvi_unit_t *u = &amdviUnits[unit];
++        word_t tail = amdvi_read(unit, AMDVI_REG_EVT_TAIL) & MASK(seL4_PageBits) & ~MASK(4);
++
++        if (u->evt_head != tail) {
++            uint64_t *entry = u->evt + u->evt_head / sizeof(uint64_t);
++
++            *lo = entry[0];
++            *hi = entry[1];
++            *unit_ret = unit;
++            u->evt_head = (u->evt_head + AMDVI_QUEUE_ENTRY_BYTES) % AMDVI_QUEUE_BYTES;
++            amdvi_write(unit, AMDVI_REG_EVT_HEAD, u->evt_head);
++            return true;
++        }
++        if (amdvi_read(unit, AMDVI_REG_STATUS) & AMDVI_STS_EVT_OVERFLOW) {
++            amdvi_restart_event_log(unit);
++            *overflow = true;
++        }
++    }
++    return false;
++}
++
++/* The IOMMU interrupt (irq_iommu) is never enabled; nothing to do if one arrives. */
++void amdvi_handle_fault(void)
++{
++}
++
++BOOT_CODE word_t amdvi_get_n_paging(acpi_rmrr_list_t *rmrr_list)
++{
++    if (amdvi_ivrs.num_units == 0) {
++        return 0;
++    }
++    /* device table, the empty root, command buffer and event log of every unit */
++    return AMDVI_DEVTAB_PAGES + 1 + 2 * amdvi_ivrs.num_units;
++}
++
++BOOT_CODE bool_t amdvi_init_num_iopts(uint32_t num_drhu)
++{
++    /* num_drhu counts the register pages mapped by map_kernel_window_devices: two per unit */
++    x86KSnumDrhu = num_drhu;
++    x86KSFirstValidIODomain = 0;
++    amdviNumUnits = num_drhu / 2;
++    if (amdviNumUnits == 0) {
++        return true;
++    }
++    assert(amdviNumUnits == amdvi_ivrs.num_units);
++
++    /* seL4_X86_IOSpace_CapData carries 16 bits of domain ID, as wide as the hardware's */
++    x86KSnumIODomainIDBits = 16;
++    x86KSnumIOPTLevels = AMDVI_IOPT_LEVELS;
++
++    for (word_t unit = 0; unit < amdviNumUnits; unit++) {
++        paddr_t base = amdvi_ivrs.unit[unit].base;
++        uint64_t efr = amdvi_read(unit, AMDVI_REG_EFR);
++        word_t size = (efr & AMDVI_EFR_PC_SUP) ? AMDVI_MMIO_SIZE_PC : AMDVI_MMIO_SIZE;
++
++        printf("AMD-Vi %d: registers at 0x%lx, device 0x%x, IVHD type 0x%x, EFR 0x%lx, up to %d levels\n",
++               (int)unit, (long)base, amdvi_ivrs.unit[unit].device, amdvi_ivrs.unit[unit].ivhd_type,
++               (long)efr, (int)(4 + AMDVI_EFR_HATS(efr)));
++        if (AMDVI_EFR_HATS(efr) == 3) {
++            printf("AMD-Vi %d: reserved HATS encoding, no host address translation\n", (int)unit);
++            return false;
++        }
++        /* Keep userland away from the rest of the register block (the two pages we use
++         * were reserved when they were mapped). Must happen before the free memory and
++         * the device untypeds are worked out. */
++        if (!reserve_region((p_region_t) {
++        base + BIT(PAGE_BITS), base + AMDVI_REG_TAIL_PAGE
++    }) || !reserve_region((p_region_t) {
++        base + AMDVI_REG_TAIL_PAGE + BIT(PAGE_BITS), base + size
++        })) {
++            return false;
++        }
++    }
++    if (amdvi_ivrs.num_ivmd) {
++        printf("AMD-Vi: %d unity-mapped ranges (IVMD) in the IVRS table are not honoured: "
++               "the devices named there fault until they are given an I/O address space\n", (int)amdvi_ivrs.num_ivmd);
++    }
++    return true;
++}
++
++BOOT_CODE static bool_t amdvi_unit_enable(word_t unit)
++{
++    amdvi_unit_t *u = &amdviUnits[unit];
++    uint8_t flags = amdvi_ivrs.unit[unit].ivhd_flags;
++    uint64_t control;
++
++    /* Stop whatever the firmware left running before the registers are reprogrammed */
++    amdvi_write(unit, AMDVI_REG_CONTROL, 0);
++    if (!amdvi_wait_status(unit, AMDVI_STS_CMD_RUN | AMDVI_STS_EVT_RUN, 0)) {
++        printf("AMD-Vi %d: does not stop\n", (int)unit);
++        return false;
++    }
++
++    /* size field: number of 4 KiB pages minus one */
++    amdvi_write(unit, AMDVI_REG_DEVTAB_BASE, pptr_to_paddr(amdviDevTable) | (AMDVI_DEVTAB_PAGES - 1));
++    amdvi_write(unit, AMDVI_REG_CMDBUF_BASE, pptr_to_paddr(u->cmd) | AMDVI_QUEUE_SIZE_FIELD);
++    amdvi_write(unit, AMDVI_REG_CMD_HEAD, 0);
++    amdvi_write(unit, AMDVI_REG_CMD_TAIL, 0);
++    amdvi_write(unit, AMDVI_REG_EVTLOG_BASE, pptr_to_paddr(u->evt) | AMDVI_QUEUE_SIZE_FIELD);
++    amdvi_write(unit, AMDVI_REG_EVT_HEAD, 0);
++    amdvi_write(unit, AMDVI_REG_EVT_TAIL, 0);
++    u->cmd_tail = 0;
++    u->evt_head = 0;
++    /* no exclusion range: nothing bypasses translation */
++    amdvi_write(unit, AMDVI_REG_EXCL_BASE, 0);
++    amdvi_write(unit, AMDVI_REG_EXCL_LIMIT, 0);
++
++    /* No interrupts, no guest translation, no PPR, no guest APIC. The HyperTransport
++     * related bits are set as the firmware asks for in the IVHD flags. */
++    control = AMDVI_CTL_IOMMU_EN | AMDVI_CTL_EVT_LOG_EN | AMDVI_CTL_CMD_BUF_EN | AMDVI_CTL_COHERENT;
++    if (flags & AMDVI_IVHD_HT_TUN_EN) {
++        control |= AMDVI_CTL_HT_TUN_EN;
++    }
++    if (flags & AMDVI_IVHD_PASS_PW) {
++        control |= AMDVI_CTL_PASS_PW;
++    }
++    if (flags & AMDVI_IVHD_RES_PASS_PW) {
++        control |= AMDVI_CTL_RES_PASS_PW;
++    }
++    if (flags & AMDVI_IVHD_ISOC) {
++        control |= AMDVI_CTL_ISOC;
++    }
++    amdvi_write(unit, AMDVI_REG_CONTROL, control);
++    if (!amdvi_wait_status(unit, AMDVI_STS_CMD_RUN | AMDVI_STS_EVT_RUN, AMDVI_STS_CMD_RUN | AMDVI_STS_EVT_RUN)) {
++        printf("AMD-Vi %d: does not start\n", (int)unit);
++        return false;
++    }
++
++    /* Drop everything the unit may have cached before (firmware, a previous kernel). Every
++     * device table entry is invalidated one by one even where INVALIDATE_IOMMU_ALL exists:
++     * that is what tells QEMU's model to start translating for a device. */
++    for (word_t device = 0; device < AMDVI_NUM_DEVICES; device++) {
++        amdvi_cmd_invalidate_dte(unit, device);
++        if (device % AMDVI_CMD_BATCH == AMDVI_CMD_BATCH - 1) {
++            amdvi_cmd_sync(unit);
++        }
++    }
++    if (amdvi_read(unit, AMDVI_REG_EFR) & AMDVI_EFR_IA_SUP) {
++        amdvi_cmd(unit, AMDVI_CMD(AMDVI_CMD_INVALIDATE_ALL), 0);
++    } else {
++        for (word_t domain = 0; domain < BIT(16); domain++) {
++            amdvi_cmd_invalidate_domain(unit, domain);
++            if (domain % AMDVI_CMD_BATCH == AMDVI_CMD_BATCH - 1) {
++                amdvi_cmd_sync(unit);
++            }
++        }
++    }
++    amdvi_cmd_sync(unit);
++    return true;
++}
++
++BOOT_CODE bool_t amdvi_init(cpu_id_t cpu_id, acpi_rmrr_list_t *rmrr_list)
++{
++    if (amdviNumUnits == 0) {
++        return true;
++    }
++
++    /* The boot allocator hands out consecutive zeroed pages: the device table is one
++     * physically contiguous block of 2 MiB. */
++    amdviDevTable = (amdvi_dte_t *)it_alloc_paging();
++    for (word_t i = 1; i < AMDVI_DEVTAB_PAGES; i++) {
++        UNUSED pptr_t page = it_alloc_paging();
++        assert(page == (pptr_t)amdviDevTable + (i << seL4_PageBits));
++    }
++    amdviEmptyRoot = (uint64_t *)it_alloc_paging();
++    for (word_t device = 0; device < AMDVI_NUM_DEVICES; device++) {
++        amdviDevTable[device].w[0] = amdvi_deny_dte0();
++    }
++    for (word_t unit = 0; unit < amdviNumUnits; unit++) {
++        amdviUnits[unit].cmd = (uint64_t *)it_alloc_paging();
++        amdviUnits[unit].evt = (uint64_t *)it_alloc_paging();
++    }
++    for (word_t unit = 0; unit < amdviNumUnits; unit++) {
++        if (!amdvi_unit_enable(unit)) {
++            return false;
++        }
++        printf("AMD-Vi %d: enabled, DMA of every device is denied until it is given an I/O address space\n",
++               (int)unit);
++    }
++    return true;
++}
++
++#endif /* CONFIG_AMD_VI */
+diff --git a/src/plat/pc99/machine/intel-vtd.c b/src/plat/pc99/machine/intel-vtd.c
+index 17fbd21..bb9efe2 100644
+--- a/src/plat/pc99/machine/intel-vtd.c
++++ b/src/plat/pc99/machine/intel-vtd.c
+@@ -6,7 +6,7 @@
+ 
+ #include <config.h>
+ 
+-#ifdef CONFIG_IOMMU
++#if defined(CONFIG_IOMMU) && !defined(CONFIG_AMD_VI)
+ 
+ #include <kernel/boot.h>
+ #include <machine.h>
+-- 
+2.50.0
+

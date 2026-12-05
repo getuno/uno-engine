@@ -1,0 +1,373 @@
+From 049533b1e894fb5e7e503764d5cdb1078658ee9b Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 05:39:13 +0000
+Subject: [PATCH] x86: SVM: VMEnter with a guest deadline
+ (KernelX86SVMDeadline)
+
+AMD SVM has no counterpart of the VMX preemption timer, so a VMM had to arm
+guest timer ticks in a timer driver (or a VM manager) and be woken through
+notifications: about ten kernel entries per guest tick.
+
+With KernelX86SVMDeadline (needs KernelX86SVM and MCS) a VMM may pass an
+absolute host TSC deadline with every VMEnter: bit 32 of the intercept
+message register (SEL4_SVM_VMENTER_DEADLINE) says the deadline register
+SEL4_VMENTER_CALL_SVM_DEADLINE_MR (26, in the IPC buffer, after every
+register a VM exit writes) is valid; 0 means no deadline. Every VMEnter
+states its deadline, nothing is kept from an earlier one.
+
+- Before the thread (re-)enters its guest (SysVMEnter, and activateThread()
+  for a RunningVM thread after any kernel entry), the kernel checks the
+  deadline: passed -> VMEnter ends with the exit code SEL4_SVM_EXIT_DEADLINE
+  (EXITINFO1 = TSC when seen, EXITINFO2 = deadline, EVENTINJ still owed);
+  else, if it is earlier than the scheduler's own deadline on this core,
+  the core's timer is armed for it.
+- The scheduler keeps programming the timer through setDeadline(); svm.c
+  only records that deadline and puts it back when a VCPU deadline is no
+  longer wanted. An early timer interrupt only makes the kernel re-arm.
+- The flag is echoed in the intercept register; the deadline register is
+  zeroed in the IPC buffer with the deadline exit (one exit per deadline).
+- Per-core state, touched only by its core under the kernel lock.
+
+Without the option the kernel is unchanged (all code under
+CONFIG_X86_SVM_DEADLINE). Tested only in QEMU TCG: uno-vmm tests/svm.
+---
+ include/arch/x86/arch/machine/timer.h        |   8 ++
+ include/arch/x86/arch/object/svm.h           |  13 ++
+ libsel4/arch_include/x86/sel4/arch/svm.h     |  14 +++
+ libsel4/arch_include/x86/sel4/arch/vmenter.h |   5 +
+ src/arch/x86/c_traps.c                       |   4 +
+ src/arch/x86/config.cmake                    |   8 ++
+ src/arch/x86/object/svm.c                    | 118 ++++++++++++++++++-
+ src/kernel/thread.c                          |   7 ++
+ 8 files changed, 175 insertions(+), 2 deletions(-)
+
+diff --git a/include/arch/x86/arch/machine/timer.h b/include/arch/x86/arch/machine/timer.h
+index 4a6e300..92bf624 100644
+--- a/include/arch/x86/arch/machine/timer.h
++++ b/include/arch/x86/arch/machine/timer.h
+@@ -60,8 +60,16 @@ static inline PURE time_t ticksToUs(ticks_t ticks)
+     return div64(ticks, x86KStscMhz);
+ }
+ 
++#ifdef CONFIG_X86_SVM_DEADLINE
++/* uno-vmm (svm.c): the scheduler's deadline on this core, which a VCPU deadline may undercut */
++void svm_deadline_kernel_timer(ticks_t deadline);
++#endif
++
+ static inline void setDeadline(ticks_t deadline)
+ {
++#ifdef CONFIG_X86_SVM_DEADLINE
++    svm_deadline_kernel_timer(deadline);
++#endif
+     if (likely(x86KSapicRatio == 0)) {
+         x86_wrmsr(IA32_TSC_DEADLINE_MSR, deadline);
+     } else {
+diff --git a/include/arch/x86/arch/object/svm.h b/include/arch/x86/arch/object/svm.h
+index dff0860..618f5c4 100644
+--- a/include/arch/x86/arch/object/svm.h
++++ b/include/arch/x86/arch/object/svm.h
+@@ -70,6 +70,12 @@ struct vcpu {
+ #ifdef ENABLE_SMP_SUPPORT
+     word_t last_cpu;
+ #endif
++#ifdef CONFIG_X86_SVM_DEADLINE
++    /* Absolute TSC deadline passed with the last VMEnter (0: none), and whether that VMEnter
++     * asked for deadlines at all (echoed in the intercept message register). */
++    uint64_t deadline;
++    bool_t deadline_on;
++#endif
+ };
+ typedef struct vcpu vcpu_t;
+ 
+@@ -90,5 +96,12 @@ void svm_prepare_vmrun(tcb_t *tcb, vcpu_t *vcpu);
+ /* uno-vmm: remote call of invept() (svm.c) */
+ void svm_flush_npt_local(void);
+ #endif
++#ifdef CONFIG_X86_SVM_DEADLINE
++/* With the kernel lock held, right before the current thread `tcb` (re-)enters its guest: if
++ * its VCPU deadline has passed, end the VMEnter with SEL4_SVM_EXIT_DEADLINE instead (the thread
++ * becomes Running); otherwise make sure the timer fires no later than that deadline. Does
++ * nothing unless the thread is RunningVM. */
++void svm_deadline_resume(tcb_t *tcb);
++#endif
+ 
+ #endif /* CONFIG_X86_SVM */
+diff --git a/libsel4/arch_include/x86/sel4/arch/svm.h b/libsel4/arch_include/x86/sel4/arch/svm.h
+index 356326a..ae0a47b 100644
+--- a/libsel4/arch_include/x86/sel4/arch/svm.h
++++ b/libsel4/arch_include/x86/sel4/arch/svm.h
+@@ -127,6 +127,15 @@
+ #define SEL4_SVM_INTERCEPT_XSETBV      (1u << 13) /* forced: guest XCR0 is not switched */
+ #define SEL4_SVM_INTERCEPT_RDPRU       (1u << 14)
+ 
++#ifdef CONFIG_X86_SVM_DEADLINE
++/* VMEnter with a deadline (KernelX86SVMDeadline): set this bit in the intercept message register
++ * (SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, above the 32 intercept bits) and put an absolute host TSC
++ * value into SEL4_VMENTER_CALL_SVM_DEADLINE_MR (0: no deadline). The kernel echoes the bit back
++ * whenever it returns that register. When the deadline has passed, VMEnter returns a fault with
++ * SEL4_SVM_EXIT_DEADLINE (once: the kernel zeroes the deadline register in the IPC buffer). */
++#define SEL4_SVM_VMENTER_DEADLINE      (1ull << 32)
++#endif
++
+ /* EXITCODE values (subset) */
+ #define SEL4_SVM_EXIT_READ_CR(n)   (0x000 + (n))
+ #define SEL4_SVM_EXIT_WRITE_CR(n)  (0x010 + (n))
+@@ -157,6 +166,11 @@
+ #define SEL4_SVM_EXIT_XSETBV       0x08D
+ #define SEL4_SVM_EXIT_NPF          0x400
+ #define SEL4_SVM_EXIT_INVALID      (~0ull) /* VMRUN refused the VMCB state */
++#ifdef CONFIG_X86_SVM_DEADLINE
++/* Not a hardware exit code: the deadline passed with VMEnter has passed (KernelX86SVMDeadline).
++ * EXITINFO1 = the TSC when the kernel saw it, EXITINFO2 = the deadline; NRIP and EXITINTINFO 0. */
++#define SEL4_SVM_EXIT_DEADLINE     0x10000ull
++#endif
+ 
+ /* EXITINFO1 of SEL4_SVM_EXIT_IOIO */
+ #define SEL4_SVM_IOIO_IN           (1u << 0)
+diff --git a/libsel4/arch_include/x86/sel4/arch/vmenter.h b/libsel4/arch_include/x86/sel4/arch/vmenter.h
+index c9a86fc..0762c77 100644
+--- a/libsel4/arch_include/x86/sel4/arch/vmenter.h
++++ b/libsel4/arch_include/x86/sel4/arch/vmenter.h
+@@ -73,6 +73,11 @@ typedef enum kernel_fault_context {
+ #define SEL4_VMENTER_SVM_EXITINFO2_MR      SEL4_VMENTER_FAULT_GUEST_PHYSICAL_MR
+ #define SEL4_VMENTER_SVM_NRIP_MR           SEL4_VMENTER_FAULT_INSTRUCTION_LEN_MR
+ #define SEL4_VMENTER_SVM_INT_STATE_MR      SEL4_VMENTER_FAULT_GUEST_INT_MR
++#ifdef CONFIG_X86_SVM_DEADLINE
++/* Absolute host TSC deadline of this VMEnter (SEL4_SVM_VMENTER_DEADLINE, sel4/arch/svm.h). Placed
++ * after every register a VM exit writes, so it stays in the IPC buffer across exits. */
++#define SEL4_VMENTER_CALL_SVM_DEADLINE_MR  SEL4_VMENTER_NUM_FAULT_MSGS
++#endif
+ #endif
+ #endif
+ /*
+diff --git a/src/arch/x86/c_traps.c b/src/arch/x86/c_traps.c
+index 99ffc2a..2f4682e 100644
+--- a/src/arch/x86/c_traps.c
++++ b/src/arch/x86/c_traps.c
+@@ -110,6 +110,10 @@ void NORETURN slowpath(syscall_t syscall)
+             restore_user_context();
+         } else {
+             setThreadState(NODE_STATE(ksCurThread), ThreadState_RunningVM);
++#ifdef CONFIG_X86_SVM_DEADLINE
++            /* uno-vmm: a deadline that has already passed ends the VMEnter right here */
++            svm_deadline_resume(NODE_STATE(ksCurThread));
++#endif
+             restore_user_context();
+         }
+     }
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index e90a7be..7c396e1 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -79,6 +79,14 @@ config_option(KernelX86_64VTX64BitGuests X86_64_VTX_64BIT_GUESTS "Support 64-bit
+ config_option(KernelX86SVM X86_SVM "AMD SVM (AMD-V) backend for x86 virtualisation" DEFAULT OFF
+               DEPENDS "KernelSel4ArchX86_64;KernelVTX;KernelX86_64VTX64BitGuests;NOT KernelVerificationBuild")
+ 
++# uno-vmm: "VMEnter with a deadline" for SVM, which has no VMX preemption timer. A VMM may pass an
++# absolute TSC deadline with every VMEnter; the kernel arms its timer for the earlier of that
++# deadline and its own (MCS) one, and ends VMEnter with the exit code SEL4_SVM_EXIT_DEADLINE once
++# the deadline has passed. Guest timer ticks then cost two VM exits instead of a round trip
++# through a timer driver. Off: the kernel is byte for byte the one without this option.
++config_option(KernelX86SVMDeadline X86_SVM_DEADLINE "SVM: VMEnter with a guest deadline" DEFAULT OFF
++              DEPENDS "KernelX86SVM;KernelIsMCS")
++
+ config_option(KernelIOMMU IOMMU "IOMMU support for VT-d enabled chipset" DEFAULT ON
+               DEPENDS "KernelPlatPC99; NOT KernelVerificationBuild" DEFAULT_DISABLED OFF)
+ 
+diff --git a/src/arch/x86/object/svm.c b/src/arch/x86/object/svm.c
+index bcc5ecf..028b55b 100644
+--- a/src/arch/x86/object/svm.c
++++ b/src/arch/x86/object/svm.c
+@@ -44,6 +44,9 @@
+ #include <util.h>
+ #include <sel4/arch/vmenter.h>
+ #include <sel4/arch/svm.h>
++#ifdef CONFIG_X86_SVM_DEADLINE
++#include <arch/machine/timer.h>
++#endif
+ #ifdef ENABLE_SMP_SUPPORT
+ #include <smp/ipi.h>
+ #include <arch/object/tcb.h> /* Arch_leaveVMAsyncTransfer (VMCheckBoundNotification) */
+@@ -248,6 +251,10 @@ void vcpu_init(vcpu_t *vcpu)
+     vcpu->icpt_exc = 0;
+     vcpu->icpt_misc1 = 0;
+     vcpu->icpt_misc2 = 0;
++#ifdef CONFIG_X86_SVM_DEADLINE
++    vcpu->deadline = 0;
++    vcpu->deadline_on = false;
++#endif
+ 
+     /* Architectural reset-like defaults so a VMM that sets only RIP/CS gets a valid state */
+     VMCB64(vcpu, SEL4_SVM_VMCB_EFER) = MSR_EFER_SVME;
+@@ -751,11 +758,32 @@ exception_t decodeX86VCPUInvocation(word_t invLabel, word_t length, cptr_t cptr,
+ 
+ /* ---- VMEnter / #VMEXIT ---- */
+ 
++/* The intercept message register as returned to the VMM: MISC1, plus the deadline bit if the
++ * VMEnter asked for deadlines (so a VMM that passes the register back keeps them on). */
++static inline word_t svm_intercept_mr(vcpu_t *vcpu)
++{
++#ifdef CONFIG_X86_SVM_DEADLINE
++    if (vcpu->deadline_on) {
++        return vcpu->icpt_misc1 | SEL4_SVM_VMENTER_DEADLINE;
++    }
++#endif
++    return vcpu->icpt_misc1;
++}
++
+ void vcpu_update_state_sysvmenter(vcpu_t *vcpu)
+ {
+     word_t *buffer = lookupIPCBuffer(false, NODE_STATE(ksCurThread));
+     VMCB64(vcpu, SEL4_SVM_VMCB_RIP) = getSyscallArg(SEL4_VMENTER_CALL_EIP_MR, buffer);
++#ifdef CONFIG_X86_SVM_DEADLINE
++    word_t icpt = getSyscallArg(SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, buffer);
++    vcpu->icpt_misc1 = icpt;
++    /* uno-vmm: every VMEnter states its deadline; without the bit (or without an IPC buffer to
++     * hold the deadline register) there is none. A deadline is never kept from an earlier VMEnter. */
++    vcpu->deadline_on = !!(icpt & SEL4_SVM_VMENTER_DEADLINE);
++    vcpu->deadline = vcpu->deadline_on && buffer ? getSyscallArg(SEL4_VMENTER_CALL_SVM_DEADLINE_MR, buffer) : 0;
++#else
+     vcpu->icpt_misc1 = getSyscallArg(SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, buffer);
++#endif
+     VMCB64(vcpu, SEL4_SVM_VMCB_EVENTINJ) = getSyscallArg(SEL4_VMENTER_CALL_SVM_EVENTINJ_MR, buffer);
+ }
+ 
+@@ -765,7 +793,7 @@ void vcpu_sysvmenter_reply_to_user(tcb_t *tcb)
+     vcpu_t *vcpu = tcb->tcbArch.tcbVCPU;
+     assert(vcpu);
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_EIP_MR, VMCB64(vcpu, SEL4_SVM_VMCB_RIP));
+-    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, vcpu->icpt_misc1);
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, svm_intercept_mr(vcpu));
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_EVENTINJ_MR, VMCB64(vcpu, SEL4_SVM_VMCB_EVENTINJ));
+     setRegister(tcb, msgInfoRegister, 0);
+ }
+@@ -845,7 +873,7 @@ static void svm_fault(tcb_t *tcb, vcpu_t *vcpu, uint64_t code)
+ 
+     setRegister(tcb, msgInfoRegister, SEL4_VMENTER_RESULT_FAULT);
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_EIP_MR, VMCB64(vcpu, SEL4_SVM_VMCB_RIP));
+-    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, vcpu->icpt_misc1);
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, svm_intercept_mr(vcpu));
+     setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_EVENTINJ_MR, VMCB64(vcpu, SEL4_SVM_VMCB_EVENTINJ));
+     setMR(tcb, buffer, SEL4_VMENTER_SVM_EXITCODE_MR, code);
+     setMR(tcb, buffer, SEL4_VMENTER_SVM_EXITINFO1_MR, VMCB64(vcpu, SEL4_SVM_VMCB_EXITINFO1));
+@@ -864,6 +892,92 @@ static void svm_fault(tcb_t *tcb, vcpu_t *vcpu, uint64_t code)
+     activateThread();
+ }
+ 
++#ifdef CONFIG_X86_SVM_DEADLINE
++/* ---- VMEnter with a deadline (KernelX86SVMDeadline) ----
++ *
++ * SVM has no counterpart of the VMX preemption timer. The VMM passes an absolute host TSC
++ * deadline with each VMEnter (vcpu->deadline); this core's timer (the one the MCS scheduler
++ * programs through setDeadline()) is then armed for the earlier of the scheduler's deadline and
++ * the VCPU's. Its interrupt ends the guest run like any interrupt (#VMEXIT INTR, handled in the
++ * kernel, schedule()); when the thread is about to resume the guest, activateThread() calls
++ * svm_deadline_resume(), which sees the deadline has passed and ends the VMEnter with
++ * SEL4_SVM_EXIT_DEADLINE. A deadline that has already passed at VMEnter does the same before any
++ * VMRUN. The scheduler re-arms its own deadline as usual (the timer interrupt sets ksReprogram).
++ *
++ * Per core, only touched by that core and with the kernel lock held: the scheduler's last
++ * deadline, and the VCPU deadline the timer holds instead of it (0: it holds the scheduler's).
++ * An early timer interrupt is harmless: the kernel re-arms (as for its own early interrupts). */
++static ticks_t svm_kernel_deadline[CONFIG_MAX_NUM_NODES];
++static ticks_t svm_timer_vcpu[CONFIG_MAX_NUM_NODES];
++
++/* The hardware part of setDeadline() (arch/machine/timer.h), without telling svm.c */
++static void svm_timer_write(ticks_t deadline)
++{
++    if (likely(x86KSapicRatio == 0)) {
++        x86_wrmsr(IA32_TSC_DEADLINE_MSR, deadline);
++    } else {
++        deadline -= MIN(deadline, getCurrentTime());
++        deadline = div64(MIN(deadline, MASK(64 - APIC_RATIO_FRAC_BITS)) << APIC_RATIO_FRAC_BITS, x86KSapicRatio);
++        apic_write_reg(APIC_TIMER_COUNT, MAX(1, MIN(deadline, 0xffffffffu)));
++    }
++}
++
++void svm_deadline_kernel_timer(ticks_t deadline)
++{
++    word_t cpu = CURRENT_CPU_INDEX();
++    svm_kernel_deadline[cpu] = deadline;
++    svm_timer_vcpu[cpu] = 0;
++}
++
++static void svm_deadline_exit(tcb_t *tcb, vcpu_t *vcpu, ticks_t now, ticks_t deadline)
++{
++    /* The usual VM-exit message (RIP, GPRs, EVENTINJ still owed, ...), then what is special */
++    svm_fault(tcb, vcpu, SEL4_SVM_EXIT_DEADLINE);
++    word_t *buffer = lookupIPCBuffer(true, tcb);
++    setMR(tcb, buffer, SEL4_VMENTER_SVM_EXITINFO1_MR, now);
++    setMR(tcb, buffer, SEL4_VMENTER_SVM_EXITINFO2_MR, deadline);
++    setMR(tcb, buffer, SEL4_VMENTER_SVM_NRIP_MR, 0);
++    setMR(tcb, buffer, SEL4_VMENTER_FAULT_EXITINTINFO, 0);
++    /* One exit per deadline: a VMM that enters again without writing a new one gets none */
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_DEADLINE_MR, 0);
++}
++
++void svm_deadline_resume(tcb_t *tcb)
++{
++    if (thread_state_ptr_get_tsType(&tcb->tcbState) != ThreadState_RunningVM) {
++        return;
++    }
++    vcpu_t *vcpu = tcb->tcbArch.tcbVCPU;
++    word_t cpu = CURRENT_CPU_INDEX();
++    ticks_t deadline = vcpu ? vcpu->deadline : 0;
++    if (deadline) {
++        ticks_t now = getCurrentTime();
++        if (now >= deadline) {
++            vcpu->deadline = 0;
++            if (svm_timer_vcpu[cpu]) {
++                /* the timer still holds a VCPU deadline: give it back to the scheduler */
++                svm_timer_write(svm_kernel_deadline[cpu]);
++                svm_timer_vcpu[cpu] = 0;
++            }
++            svm_deadline_exit(tcb, vcpu, now, deadline);
++            return;
++        }
++        if (deadline < svm_kernel_deadline[cpu]) {
++            if (svm_timer_vcpu[cpu] != deadline) {
++                svm_timer_write(deadline);
++                svm_timer_vcpu[cpu] = deadline;
++            }
++            return;
++        }
++    }
++    if (svm_timer_vcpu[cpu]) {
++        /* armed for a deadline this VCPU no longer has (cancelled, later, another VCPU) */
++        svm_timer_write(svm_kernel_deadline[cpu]);
++        svm_timer_vcpu[cpu] = 0;
++    }
++}
++#endif /* CONFIG_X86_SVM_DEADLINE */
++
+ /* After a #VMEXIT, EVENTINJ must describe exactly the event still owed to the guest:
+  *  - the event was delivered (EXITINTINFO.V = 0): nothing is owed. Clear EVENTINJ, so that
+  *    neither the internal resume after an INTR/NMI exit nor the VMM (which gets EVENTINJ
+diff --git a/src/kernel/thread.c b/src/kernel/thread.c
+index 581327f..46152b3 100644
+--- a/src/kernel/thread.c
++++ b/src/kernel/thread.c
+@@ -22,6 +22,9 @@
+ #include <machine/registerset.h>
+ #include <machine/fpu.h>
+ #include <linker.h>
++#ifdef CONFIG_X86_SVM_DEADLINE
++#include <arch/object/vcpu.h>
++#endif
+ 
+ static seL4_MessageInfo_t
+ transferCaps(seL4_MessageInfo_t info,
+@@ -48,6 +51,10 @@ void activateThread(void)
+     case ThreadState_Running:
+ #ifdef CONFIG_VTX
+     case ThreadState_RunningVM:
++#endif
++#ifdef CONFIG_X86_SVM_DEADLINE
++        /* uno-vmm: a guest about to be resumed whose VMM deadline has passed exits instead */
++        svm_deadline_resume(NODE_STATE(ksCurThread));
+ #endif
+         break;
+ 
+-- 
+2.43.0
+

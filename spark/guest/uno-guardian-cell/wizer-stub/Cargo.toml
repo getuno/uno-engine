@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[package]
+name = "spark-wizer-stub"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+description = "The `spark` import module as stubs, for Wizer to instantiate the cell while it snapshots (nothing calls them during init)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+panic = "abort"
+strip = true
+
+[workspace]

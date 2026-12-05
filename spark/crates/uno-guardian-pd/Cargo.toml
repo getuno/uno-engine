@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-guardian-pd"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "The Guardian PD's core on seL4 Microkit (x86_64), first cut (stand): uno-guardian-core's MemStore over fnd-log (uno-storage-pd LinkSink) to the Storage PD of foundation/nvme — real commits with the hash chain, replay, checkpoints, verified across boots. Second cut (cell-system image): the guardian on the Spark data link (docs/DATA_LINK.md §5), no policy module yet. Linked like the Storage PD (GLUE.md of uno-storage-pd-microkit)."
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+default = []
+# The policy module (DATA_LINK.md §5.2 (3)): the AOT artifact `FND_POLICY_CWASM` names (made by
+# `uno-policy-aot --target x86_64-unknown-none`) is embedded page-aligned in .rodata and run in place by
+# Wasmtime's no_std runtime (uno-guardian-link/wasm). Root key and limits: the `.fnd_policy_config` section.
+policy = ["uno-guardian-link/wasm"]
+
+[dependencies]
+uno-guardian-core = { path = "../uno-guardian-core" }
+uno-guardian-link = { path = "../uno-guardian-link" }
+uno-clock = { path = "../uno-clock" }
+uno-storage-pd = { path = "../uno-storage-pd", features = ["guardian"] }
+uno-space = { path = "../uno-space" }
+dlmalloc = { version = "0.2.14", default-features = false }

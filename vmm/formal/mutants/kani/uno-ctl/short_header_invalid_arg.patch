@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..8fe002c 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -800,7 +800,7 @@ pub fn peek_opcode(raw: &[u8; REQ_SIZE]) -> u16 {
+ /// `parse(x) == Ok(r)` implies `r.encode() == x`.
+ pub fn parse(raw: &[u8]) -> Result<Request, Reject> {
+     let len = u32::try_from(raw.len()).unwrap_or(u32::MAX);
+-    let too_short = Reject { status: Status::BadLength, detail: len, seq: 0, opcode: 0 };
++    let too_short = Reject { status: Status::InvalidArg, detail: len, seq: 0, opcode: 0 };
+     let mut r = Rd::new(raw);
+ 
+     // The frozen prefix: these offsets never change, in any version.

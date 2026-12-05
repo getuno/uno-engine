@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-cell"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark cell program: the real spark-core runtime inside a dynamically created seL4 PD, host calls routed to the manager as spark-proto CellOut/CellIn over the shared mailbox (docs/S1D_E2E.md §3)."
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+# Core-module path first (hostfns, Rust/C/Go over WASI p1). Components (JS/Python) add the
+# component-model runtime; enabled once the core path runs in a cell.
+default = []
+component = ["spark-core/component"]
+# Hardware batch 1 only (docs/HW_BATCH_SPARK_1.md): a request whose head starts with "HWBENCH-SPIN" makes the
+# cell spin natively, ignoring the epoch - a runtime that does not honour its CPU limit. Never in a product cell.
+hwbench = []
+
+[dependencies]
+dlmalloc = { version = "0.2.14", default-features = false }
+spark-core = { path = "../../crates/spark-core", default-features = false, features = ["wasmtime", "external-epoch"] }
+spark-proto = { path = "../../crates/spark-proto" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+# Own workspace: not part of the root workspace (another agent works there).
+[workspace]
+
+# Wasmtime with Uno's external epoch counter (cell-system/patches, scripts/vendor-wasmtime.sh):
+# the cell keeps the counter in its mailbox and the manager advances it (docs/S1D_E2E.md §7).
+[patch.crates-io]
+wasmtime = { path = "../../vendor/wasmtime-49.0.2-spark" }

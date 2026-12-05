@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-ramband"
+license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "uno-vmm: the physical band the system's DMA regions are placed in (USB, the broker) must be RAM on this machine; our EFI loader checks the firmware's memory map before it boots anything. no_std, no allocation, no dependencies."
+
+[dependencies]

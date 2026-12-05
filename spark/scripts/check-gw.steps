@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The gateway's suites of scripts/check-all.sh (their make targets are in gw.mk). Sourced by
+# check-all.sh when this file and gw.mk are there; it calls each function at its place in the order.
+
+gw_native() {
+step unit          "$HOSTW" cargo 138 0 cargo test -p spark-proto -p spark-core -p spark-gw -p spark-manifest -p spark-signer -p spark-deploy
+step s1-test       "$HOSTW" gw 32 0 make s1-test
+step s1-langs      "$HOSTW" gw 21 0 make s1-langs
+[ "$FULL" = 1 ] && step s1-comp "$HOSTW" gw 51 0 make s1-comp
+step core-no-std   "$HOSTW" none - 0 cargo check -p spark-core --features component --target aarch64-unknown-none
+# S2: quota leases and usage batches against a mock console (ports: SPARK_S2_PORTS, default 41400-41409)
+step s2-console    "$HOSTW" gw 37 0 make s2-console
+
+# --- the same suites against the native model of the cell system (protocol + gateway) -----------
+step sim-test      "$HOSTW" gw 38 0 make sim-test
+step sim-langs     "$HOSTW" gw 21 0 make sim-langs
+[ "$FULL" = 1 ] && step sim-comp "$HOSTW" gw 51 0 make sim-comp
+}
+
+gw_sel4() {
+# --- seL4 in QEMU: Spark end to end (S1-D/E) ------------------------------------------------------
+step sel4check-x86_64  "$TCG" gw 44 0 make sel4check ARCH=x86_64
+[ "$KVM" = 1 ] && step sel4check-x86_64-kvm "$KVMW" gw 44 0 env QEMU_ACCEL=kvm make sel4check ARCH=x86_64
+step sel4check-aarch64 "$TCG" gw 44 0 make sel4check ARCH=aarch64
+[ "$FULL" = 1 ] && step sel4comp-aarch64 "$TCG" gw 8 0 make sel4comp ARCH=aarch64
+# x86/components (docs/X86_COMPONENTS.md): an x86_64 cell executes only code compiled for SSE3..SSE4.2; on a CPU
+# without them it refuses the artifact and the node stays up
+step sel4cpu-x86_64 "$TCG" gw 2 0 make sel4cpu
+}
+
+gw_net() {
+step sel4check-x86_64-net "$TCG" gw 44 0 make sel4check ARCH=x86_64 LINK=net
+# x86/components: Go too where the upload is cheap (26 MB: 9 s over this link, 20 minutes over the serial one)
+[ "$KVM" = 1 ] && step sel4check-x86_64-net-kvm "$KVMW" gw 45 0 env QEMU_ACCEL=kvm make sel4check ARCH=x86_64 LINK=net SEL4_LANGS=rust,c,go
+# x86/components: JS and Python components in x86_64 cells. Over the network link only: the serial one takes
+# 20 KB/s on x86 under QEMU, 1 h 45 min for the two artifacts. Full set: the fast one installs no JS/Python toolchain
+[ "$FULL" = 1 ] && step sel4comp-x86_64-net "$TCG" gw 8 0 make sel4comp ARCH=x86_64 LINK=net
+[ "$FULL" = 1 ] && [ "$KVM" = 1 ] && step sel4comp-x86_64-net-kvm "$KVMW" gw 8 0 env QEMU_ACCEL=kvm make sel4comp ARCH=x86_64 LINK=net
+step linkcheck-x86_64 "$TCG" gw 12 0 make linkcheck ARCH=x86_64
+[ "$KVM" = 1 ] && step linkcheck-x86_64-kvm "$KVMW" gw 12 0 env QEMU_ACCEL=kvm make linkcheck ARCH=x86_64
+}

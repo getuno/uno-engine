@@ -1,0 +1,51 @@
+From 5c41ace9c36973242d45fdedfc1d4fc5b80d72ea Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 07:32:15 +0200
+Subject: [PATCH] =?UTF-8?q?x86:=20lapic=5Finject=5Fvector()=20=E2=80=94=20?=
+ =?UTF-8?q?a=20fixed=20edge=20interrupt=20with=20a=20given=20vector?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The VMM of a passed-through PCI device maps each MSI-X entry of the device to a host vector and
+injects the vector the guest programmed into that entry. libvmm only injects vectors of its
+virtual IOAPIC pins; this exports the LAPIC path for a plain vector.
+
+uno-vmm P2 (docs/P1_PASSTHROUGH_DESIGN.md §5).
+---
+ include/libvmm/arch/x86_64/apic.h | 6 ++++++
+ src/arch/x86_64/apic.c            | 6 +++++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/include/libvmm/arch/x86_64/apic.h b/include/libvmm/arch/x86_64/apic.h
+index 8c523be..8458954 100644
+--- a/include/libvmm/arch/x86_64/apic.h
++++ b/include/libvmm/arch/x86_64/apic.h
+@@ -135,3 +135,9 @@ bool ioapic_fault_handle(seL4_VCPUContext *vctx, uint64_t offset, seL4_Word qual
+                          decoded_instruction_ret_t decoded_ins);
+ 
+ bool ioapic_ack_passthrough_irq(uint8_t vector);
++
++/* An edge-triggered interrupt with this vector for the guest LAPIC, as a fixed MSI to the boot
++ * VCPU delivers it: the VMM of a passed-through device injects the guest vector of an MSI(-X)
++ * that the device sent to the host. False: the vector is reserved (< 16) or the LAPIC is
++ * software-disabled; the interrupt is not delivered. */
++bool lapic_inject_vector(uint8_t vector);
+diff --git a/src/arch/x86_64/apic.c b/src/arch/x86_64/apic.c
+index 1124448..a9b920d 100644
+--- a/src/arch/x86_64/apic.c
++++ b/src/arch/x86_64/apic.c
+@@ -996,4 +996,8 @@ bool ioapic_ack_passthrough_irq(uint8_t vector)
+     }
+ 
+     return false;
+-}
+\ No newline at end of file
++}
++bool lapic_inject_vector(uint8_t vector)
++{
++    return inject_lapic_irq(GUEST_BOOT_VCPU_ID, vector);
++}
+-- 
+2.43.0
+

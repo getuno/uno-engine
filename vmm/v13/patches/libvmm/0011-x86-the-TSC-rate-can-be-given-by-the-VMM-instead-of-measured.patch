@@ -1,0 +1,100 @@
+From 44aeb3930ac9d953031c09d029a2837a44110a74 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 11 Nov 2026 14:51:24 +0000
+Subject: [PATCH] x86: the TSC rate can be given by the VMM instead of measured
+ (uno-vmm)
+
+On AMD (no CPUID leaf 0x15) get_host_tsc_hz() measures the TSC rate against the timer server's
+clock: 5 runs of 20 ms, ~0.1 s at every start of the VMM, a snapshot restore included. On Intel
+without leaf 0x15 (QEMU, Broadwell) the busy-loop measurement takes 0.5-1.5 s. On the M1 stand the
+timer server is the VM manager, which calibrated its own clock against the HPET at boot: the VMM
+spends 0.1 s of every wake-up measuring, through a noisy channel, the number the manager already has.
+
+tsc_set_host_hz(hz), called before guest_init(), gives the rate. get_host_tsc_hz() takes it where it
+would measure (AMD; Intel without leaf 0x15) and says so in its log line ("from the manager (not
+measured)"). 0 means not known, and a rate outside 100 MHz..20 GHz is not taken: measured as before.
+Intel with leaf 0x15 keeps CPUID (exact, and costs nothing). LIBVMM_TSC_SET_HOST_HZ in tsc.h tells a
+VMM that this libvmm has the call.
+---
+ include/libvmm/arch/x86_64/tsc.h |  9 ++++++++-
+ src/arch/x86_64/tsc.c            | 33 ++++++++++++++++++++++++++++++++
+ 2 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/include/libvmm/arch/x86_64/tsc.h b/include/libvmm/arch/x86_64/tsc.h
+index 509ba94..693c2ae 100644
+--- a/include/libvmm/arch/x86_64/tsc.h
++++ b/include/libvmm/arch/x86_64/tsc.h
+@@ -13,4 +13,11 @@
+    calculate it from values in the appropriate CPUID leafs. If
+    they aren't enumerated, which happens under QEMU. Measure
+    it with the timer. */
+-uint64_t get_host_tsc_hz(microkit_channel timer_ch);
+\ No newline at end of file
++uint64_t get_host_tsc_hz(microkit_channel timer_ch);
++
++/* uno-vmm: the host's TSC rate, Hz, as the VMM already knows it (on the M1 stand: the VM manager's
++ * own calibration, the one its clock runs on; cell_config.tsc_hz). Call before guest_init().
++ * get_host_tsc_hz() takes it where it would measure (AMD; Intel without CPUID leaf 0x15);
++ * 0 or a rate outside 100 MHz..20 GHz: measured as before. */
++#define LIBVMM_TSC_SET_HOST_HZ 1
++void tsc_set_host_hz(uint64_t hz);
+\ No newline at end of file
+diff --git a/src/arch/x86_64/tsc.c b/src/arch/x86_64/tsc.c
+index ace6cf2..3c9234e 100644
+--- a/src/arch/x86_64/tsc.c
++++ b/src/arch/x86_64/tsc.c
+@@ -244,11 +244,41 @@ static uint64_t measure_tsc_frequency_amd(microkit_channel timer_ch)
+ }
+ #endif /* CONFIG_X86_SVM */
+ 
++/* uno-vmm: the rate the VMM was given (tsc_set_host_hz), 0: none. Taken where the rate would otherwise
++ * be measured: on AMD (no CPUID leaf 0x15) and on Intel without leaf 0x15 (QEMU, Broadwell). Measuring
++ * costs ~0.1 s on AMD (0.5-1.5 s on Broadwell) at every start of the VMM, a snapshot restore included,
++ * for a number the giver (the VM manager) already has: its own clock runs on it. */
++#define TSC_GIVEN_HZ_MIN 100000000ull   /* 100 MHz */
++#define TSC_GIVEN_HZ_MAX 20000000000ull /* 20 GHz */
++static uint64_t given_tsc_hz;
++
++void tsc_set_host_hz(uint64_t hz)
++{
++    given_tsc_hz = hz;
++}
++
++static uint64_t given_host_tsc_hz(void)
++{
++    if (!given_tsc_hz) {
++        return 0;
++    }
++    if (given_tsc_hz < TSC_GIVEN_HZ_MIN || given_tsc_hz > TSC_GIVEN_HZ_MAX) {
++        LOG_VMM_ERR("TSC frequency %lu Hz from the manager is not plausible, measuring instead\n", given_tsc_hz);
++        return 0;
++    }
++    LOG_TSC("TSC frequency %lu Hz from the manager (not measured)\n", given_tsc_hz);
++    return given_tsc_hz;
++}
++
+ uint64_t get_host_tsc_hz(microkit_channel timer_ch)
+ {
+     uint64_t tsc_hz = 0;
+     if (!is_intel_cpu()) {
+         LOG_TSC("Not an Intel CPU.\n");
++        tsc_hz = given_host_tsc_hz();
++        if (tsc_hz) {
++            return tsc_hz;
++        }
+ #if defined(CONFIG_X86_SVM)
+         return measure_tsc_frequency_amd(timer_ch);
+ #else
+@@ -256,6 +286,9 @@ uint64_t get_host_tsc_hz(microkit_channel timer_ch)
+ #endif
+     } else {
+         tsc_hz = get_tsc_frequency();
++        if (!tsc_hz) {
++            tsc_hz = given_host_tsc_hz();
++        }
+         if (!tsc_hz) {
+             LOG_TSC("cannot detect TSC frequency via cpuid, manually measuring.\n");
+         }
+-- 
+2.43.0
+

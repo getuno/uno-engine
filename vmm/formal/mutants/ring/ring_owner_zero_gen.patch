@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..271f424 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -293,7 +293,7 @@ pub struct RingOwner {
+ /// is the VM's only if the board had the same non-zero generation all along; then the header (written by
+ /// the manager into the VM's frames) names the VM. `None` for a window with no VM, whatever its bytes.
+ pub fn ring_owner(raw: &[u8; HDR_SIZE], kind: u32, window: u32, before: u32, after: u32) -> Option<RingOwner> {
+-    if before == 0 || before != after {
++    if before != after {
+         return None;
+     }
+     let (vm_id, incarnation) = header_check(raw, kind, window)?;

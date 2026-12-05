@@ -1,0 +1,36 @@
+Uno Foundation, patch 0008: FND_NVME_FAULT_FLUSH_ALL (TEST ONLY, `make FND_META_EXTRA=--fault-flush-all`) drops
+every FLUSH, not only the first one (0003/0006). With a client that keeps sending FLUSHes (client.c, STORM=N)
+the controller goes through FND_NVME_MAX_RESETS resets in a row without a completed command and is marked failed:
+every request fails at once from then on, nothing hangs - the fast-fail path of 0006, exercised end to end.
+
+diff -ruN a/drivers/blk/nvme/fnd_config.h b/drivers/blk/nvme/fnd_config.h
+--- a/drivers/blk/nvme/fnd_config.h	2026-10-23 23:49:46.104976980 +0000
++++ b/drivers/blk/nvme/fnd_config.h	2026-10-23 23:49:46.112977035 +0000
+@@ -22,6 +22,7 @@
+ /* flags */
+ #define FND_NVME_ALLOW_NO_IOMMU 0x1u /* DEVELOPMENT ONLY: drive the device although no VT-d confines its DMA */
+ #define FND_NVME_FAULT_FLUSH 0x2u    /* TEST ONLY: never ring the doorbell for the first FLUSH, so that it times out */
++#define FND_NVME_FAULT_FLUSH_ALL 0x4u /* TEST ONLY: drop every FLUSH: resets in a row until the controller is marked failed (0008) */
+ 
+ typedef struct __attribute__((packed)) fnd_nvme_region {
+     uint64_t vaddr;
+diff -ruN a/drivers/blk/nvme/nvme.c b/drivers/blk/nvme/nvme.c
+--- a/drivers/blk/nvme/nvme.c	2026-10-23 23:49:46.104976980 +0000
++++ b/drivers/blk/nvme/nvme.c	2026-10-23 23:49:46.112977035 +0000
+@@ -473,10 +473,13 @@
+             cid_to_count[cid] = 0;
+             fnd_note_submit(cid);
+ 
+-            if ((fnd_cfg.flags & FND_NVME_FAULT_FLUSH) && !fnd_fault_flush_done) {
+-                /* TEST ONLY: the first FLUSH is never submitted, as if the controller lost it; the next one goes */
++            if (((fnd_cfg.flags & FND_NVME_FAULT_FLUSH) && !fnd_fault_flush_done) || (fnd_cfg.flags & FND_NVME_FAULT_FLUSH_ALL)) {
++                /* TEST ONLY: the FLUSH is never submitted, as if the controller lost it: the first one only
++                 * (FND_NVME_FAULT_FLUSH, the next one goes) or every one (FND_NVME_FAULT_FLUSH_ALL, 0008: a FLUSH
++                 * storm then runs the controller into FND_NVME_MAX_RESETS resets in a row and the fast-fail) */
+                 fnd_fault_flush_done = true;
+-                LOG_FND("TEST: FLUSH cid %u (request id %u) dropped on purpose (FND_NVME_FAULT_FLUSH)\n", cid, id);
++                LOG_FND("TEST: FLUSH cid %u (request id %u) dropped on purpose (FND_NVME_FAULT_FLUSH%s)\n", cid, id,
++                        (fnd_cfg.flags & FND_NVME_FAULT_FLUSH_ALL) ? "_ALL" : "");
+                 continue;
+             }
+ 

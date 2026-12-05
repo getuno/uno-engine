@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..d205688 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -128,7 +128,7 @@ pub const BLK_RESP_ERR_IO: u32 = 3;
+ /// (only a broken or hostile VMM writes that: the backend then stops serving the window).
+ pub fn blk_next(head: u32, tail: u32) -> Option<u32> {
+     let queued = tail.wrapping_sub(head);
+-    if queued == 0 || queued > BLK_QUEUE_CAP {
++    if queued > BLK_QUEUE_CAP {
+         return None;
+     }
+     Some(head % BLK_QUEUE_CAP)

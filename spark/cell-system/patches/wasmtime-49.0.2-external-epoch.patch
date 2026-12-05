@@ -1,0 +1,88 @@
+diff -ru a/src/config.rs b/src/config.rs
+--- a/src/config.rs	2026-10-07 09:34:25
++++ b/src/config.rs	2026-10-07 09:34:41
+@@ -201,8 +201,21 @@
+     pub(crate) x86_float_abi_ok: Option<bool>,
+     pub(crate) shared_memory: bool,
+     pub(crate) rr_config: RRConfig,
++    /// Uno Spark: epoch counter owned by the embedder (see [`Config::epoch_counter_external`]).
++    #[cfg(all(feature = "runtime", target_has_atomic = "64"))]
++    pub(crate) epoch_counter: Option<ExternalEpoch>,
+ }
+ 
++/// Uno Spark: a pointer to an epoch counter the embedder owns and keeps alive and in place.
++#[cfg(all(feature = "runtime", target_has_atomic = "64"))]
++#[derive(Clone, Copy)]
++pub(crate) struct ExternalEpoch(pub(crate) core::ptr::NonNull<core::sync::atomic::AtomicU64>);
++// The counter is only ever accessed atomically, from any thread or address space.
++#[cfg(all(feature = "runtime", target_has_atomic = "64"))]
++unsafe impl Send for ExternalEpoch {}
++#[cfg(all(feature = "runtime", target_has_atomic = "64"))]
++unsafe impl Sync for ExternalEpoch {}
++
+ /// User-provided configuration for the compiler.
+ #[cfg(any(feature = "cranelift", feature = "winch"))]
+ #[derive(Debug, Clone)]
+@@ -317,6 +330,8 @@
+             x86_float_abi_ok: None,
+             shared_memory: false,
+             rr_config: RRConfig::None,
++            #[cfg(all(feature = "runtime", target_has_atomic = "64"))]
++            epoch_counter: None,
+         };
+         ret.wasm_backtrace_details(WasmBacktraceDetails::Environment);
+         ret
+@@ -787,6 +802,27 @@
+     /// - [`Store::epoch_deadline_async_yield_and_update`](crate::Store::epoch_deadline_async_yield_and_update)
+     pub fn epoch_interruption(&mut self, enable: bool) -> &mut Self {
+         self.tunables.epoch_interruption = Some(enable);
++        self
++    }
++
++    /// Uno Spark patch: use `counter` as the engine's epoch counter instead of
++    /// one inside the engine. Generated code reads the epoch through a pointer
++    /// in each instance's context, so the counter can live anywhere — e.g. in
++    /// memory shared with a supervisor that advances it while this code runs
++    /// or while its thread is stopped (a seL4 cell whose manager bumps the
++    /// epoch on every scheduling-budget expiry). [`Engine::increment_epoch`]
++    /// still works and bumps the same counter.
++    ///
++    /// # Safety
++    /// `counter` must stay valid, aligned and at the same address for as long
++    /// as the engine or anything created from it lives, and must only be
++    /// accessed atomically by everyone else.
++    #[cfg(all(feature = "runtime", target_has_atomic = "64"))]
++    pub unsafe fn epoch_counter_external(
++        &mut self,
++        counter: core::ptr::NonNull<core::sync::atomic::AtomicU64>,
++    ) -> &mut Self {
++        self.epoch_counter = Some(ExternalEpoch(counter));
+         self
+     }
+ 
+diff -ru a/src/engine.rs b/src/engine.rs
+--- a/src/engine.rs	2026-10-07 09:34:26
++++ b/src/engine.rs	2026-10-07 09:34:41
+@@ -838,7 +838,12 @@
+ 
+     #[cfg(target_has_atomic = "64")]
+     pub(crate) fn epoch_counter(&self) -> &AtomicU64 {
+-        &self.inner.epoch
++        match self.inner.config.epoch_counter {
++            // Uno Spark: valid for the engine's lifetime by the contract of
++            // `Config::epoch_counter_external`.
++            Some(ext) => unsafe { ext.0.as_ref() },
++            None => &self.inner.epoch,
++        }
+     }
+ 
+     #[cfg(target_has_atomic = "64")]
+@@ -873,7 +878,7 @@
+     /// memory.
+     #[cfg(target_has_atomic = "64")]
+     pub fn increment_epoch(&self) {
+-        self.inner.epoch.fetch_add(1, Ordering::Relaxed);
++        self.epoch_counter().fetch_add(1, Ordering::Relaxed);
+     }
+ 
+     /// Returns a [`std::hash::Hash`] that can be used to check precompiled WebAssembly compatibility.

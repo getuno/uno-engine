@@ -1,0 +1,13 @@
+diff --git a/d1/identity_args.h b/d1/identity_args.h
+index 62aee1a..d2a04e0 100644
+--- a/d1/identity_args.h
++++ b/d1/identity_args.h
+@@ -100,7 +100,7 @@ static inline size_t uno_parse_mac(const char *s, uint8_t mac[6])
+         if (lo < 0) {
+             return 0;
+         }
+-        if (i < 5 && s[3 * i + 2] != ':') {
++        if (0 && i < 5 && s[3 * i + 2] != ':') {
+             return 0;
+         }
+         out[i] = (uint8_t)(hi << 4 | lo);

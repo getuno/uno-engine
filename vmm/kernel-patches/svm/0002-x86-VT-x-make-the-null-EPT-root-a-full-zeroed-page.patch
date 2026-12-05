@@ -1,0 +1,29 @@
+From 3f39971b8f22948096c6470939a8544e96c09ca4 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 13:06:26 -0300
+Subject: [PATCH 2/3] x86 VT-x: make the null EPT root a full zeroed page
+
+null_ept_space (used as the EPT root when a VCPU runs without a valid EPT
+PML4) was declared with seL4_PageBits (12) bytes instead of BIT(seL4_PageBits).
+The rest of that 4 KiB page held unrelated kernel .bss/.data, which the CPU
+would interpret as EPT PML4 entries.
+---
+ src/arch/x86/object/vcpu.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 4cd541e..de89f55 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -54,7 +54,10 @@ static struct PACKED {
+ 
+ static msr_bitmaps_t msr_bitmap_region ALIGN(BIT(seL4_PageBits));
+ 
+-static char null_ept_space[seL4_PageBits] ALIGN(BIT(seL4_PageBits));
++/* uno-vmm: a whole zeroed page. Upstream declares [seL4_PageBits] (12 bytes), so
++ * entries 2..511 of this "empty" EPT root were whatever kernel data the linker
++ * placed after it. */
++static char null_ept_space[BIT(seL4_PageBits)] ALIGN(BIT(seL4_PageBits));
+ 
+ /* Cached value of the hardware defined vmcs revision */
+ static uint32_t vmcs_revision;

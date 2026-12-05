@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fuzzing of the keeper's copy on disk: the sidecars `copy.NNNNNN.end` and the open
+# that trusts them (`Copy::open`), against a full scan, on any damage to the files. `cargo +nightly
+# fuzz run sidecar` here.
+[package]
+name = "uno-repl-fuzz"
+license = "GPL-3.0-or-later"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+uno-repl = { path = "..", features = ["std"] }
+crc32fast = "1"
+sha2 = "0.10"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "sidecar"
+path = "fuzz_targets/sidecar.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,1692 @@
+From f5a120464209157c57e3c744097c7a92a7406469 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 21:30:57 +0000
+Subject: [PATCH] x86: guests with several VCPUs, one VMM thread per VCPU (AMD
+ SVM)
+
+Per-VCPU state (VM-exit state, local APIC and its timer, DR0-3, halt), selected by the
+calling thread; the threads of VCPU 1..N-1, the VMM lock and INIT/SIPI/NMI between VCPUs
+(smp.c); IPI and I/O APIC routing by destination; MADT, CPUID topology and the BSP flag per
+VCPU; a VCPU started by a SIPI runs from real mode. Intel VMX: still one VCPU.
+---
+ include/libvmm/arch/x86_64/acpi.h    |   4 +-
+ include/libvmm/arch/x86_64/apic.h    |  15 ++
+ include/libvmm/arch/x86_64/smp.h     | 118 ++++++++++
+ include/libvmm/arch/x86_64/smp_ipc.h |  61 +++++
+ include/libvmm/arch/x86_64/svm.h     |   7 +-
+ include/libvmm/guest.h               |   3 +
+ src/arch/x86_64/acpi.c               |  25 +-
+ src/arch/x86_64/apic.c               | 339 +++++++++++++++++++--------
+ src/arch/x86_64/cpuid.c              |  49 +++-
+ src/arch/x86_64/guest.c              |   7 +
+ src/arch/x86_64/guest_time.c         |   6 +
+ src/arch/x86_64/msr.c                |   2 +-
+ src/arch/x86_64/smp.c                | 332 ++++++++++++++++++++++++++
+ src/arch/x86_64/svm.c                | 117 +++++++--
+ src/arch/x86_64/virq.c               |  19 +-
+ vmm.mk                               |  10 +-
+ 16 files changed, 970 insertions(+), 144 deletions(-)
+ create mode 100644 include/libvmm/arch/x86_64/smp.h
+ create mode 100644 include/libvmm/arch/x86_64/smp_ipc.h
+ create mode 100644 src/arch/x86_64/smp.c
+
+diff --git a/include/libvmm/arch/x86_64/acpi.h b/include/libvmm/arch/x86_64/acpi.h
+index e5d1165..c07b9e4 100644
+--- a/include/libvmm/arch/x86_64/acpi.h
++++ b/include/libvmm/arch/x86_64/acpi.h
+@@ -130,7 +130,9 @@ struct madt {
+     // @billn doing it this way make it hard for user code to add more entries,
+     // but for now it make things way easier as we can just do sizeof(struct madt) as it
+     // is statically sized.
+-    struct madt_lapic lapic_entry;
++    /* One entry per VCPU of the guest; the unused ones are disabled entries with the invalid
++     * APIC ID 0xFF, which an OS skips. */
++    struct madt_lapic lapic_entry[GUEST_MAX_NUM_VCPUS];
+     struct madt_ioapic ioapic_0_entry;
+     struct madt_ioapic_source_override hpet_source_override_entry;
+ } __attribute__((packed));
+diff --git a/include/libvmm/arch/x86_64/apic.h b/include/libvmm/arch/x86_64/apic.h
+index 8c523be..3f33638 100644
+--- a/include/libvmm/arch/x86_64/apic.h
++++ b/include/libvmm/arch/x86_64/apic.h
+@@ -109,12 +109,27 @@ struct ioapic_regs {
+ 
+     /* is the pin "electrically" asserted. */
+     bool pin_asserted[IOAPIC_NUM_PINS];
++    /* An interrupt was signalled while the pin was masked (a guest with several CPUs masks a
++     * pin while it moves or re-runs the interrupt): delivered when the pin is unmasked. */
++    bool pin_latched[IOAPIC_NUM_PINS];
+ 
+     struct ioapic_virq_handle virq_handle_map[IOAPIC_NUM_PINS];
+ };
+ 
++/* Registers of the local APIC of the current VCPU (the VCPU of the calling thread)... */
+ uint32_t lapic_read_reg(int offset);
+ void lapic_write_reg(int offset, uint32_t value);
++/* ...and of any VCPU (with the VMM lock held) */
++uint32_t lapic_read_reg_of(size_t vcpu_id, int offset);
++void lapic_write_reg_of(size_t vcpu_id, int offset, uint32_t value);
++/* Emulation aid (see apic.c): the least time, in TSC ticks, between arming a local APIC timer
++ * and its interrupt. 0 = off (the default; never set it on hardware). */
++void lapic_timer_set_min_delay(uint64_t tsc_ticks);
++/* Power-up / INIT state of the local APIC of a VCPU; its APIC ID is the VCPU number. */
++void lapic_reset(size_t vcpu_id);
++/* Current VCPU, also outside of a VM exit: deliver what its local APIC holds, i.e. inject the
++ * highest-priority eligible interrupt now or open an interrupt window. */
++void lapic_sync(void);
+ 
+ #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
+ /* Inject a highest priority interrupt that is eligible to be delivered.
+diff --git a/include/libvmm/arch/x86_64/smp.h b/include/libvmm/arch/x86_64/smp.h
+new file mode 100644
+index 0000000..509c7a4
+--- /dev/null
++++ b/include/libvmm/arch/x86_64/smp.h
+@@ -0,0 +1,118 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * x86 guests with several VCPUs (uno-vmm docs/X2_SMP_DESIGN.md).
++ *
++ * A guest with one VCPU works as it always did: the VCPU is bound to the PD's own thread, the
++ * libmicrokit event loop enters the guest and calls fault() and notified().
++ *
++ * A guest with several VCPUs has one thread per VCPU, all in the VMM's address space, each
++ * running vmm_vcpu_thread(): VMEnter, handle the VM exit, repeat. The PD's own thread enters no
++ * guest: it only serves the PD's channels (notified(): device back ends, the timer). The
++ * threads and their kernel objects are created with the system (Microkit tool patch of
++ * uno-vmm, later the VM manager) and found in fixed slots of the VMM's CSpace:
++ *   BASE_VM_TCB_CAP + v      TCB of the thread of VCPU v, suspended at start
++ *   BASE_VCPU_CAP + v        VCPU object v, bound to that TCB
++ *   VMM_VCPU_NTFN_CAP(v)     notification bound to the thread of VCPU v: a signal interrupts
++ *                            its VMEnter or wakes it up ("kick")
++ *   VMM_LOCK_NTFN_CAP        notification behind the VMM lock
++ *   VMM_VCPU_SC_CAP(v)       scheduling context of the thread of VCPU v
++ *
++ * Rules:
++ *  - everything in libvmm runs under the VMM lock: take it in notified() (and in fault());
++ *    vmm_vcpu_thread() does it for the VCPUs. With one VCPU the lock does nothing;
++ *  - only the thread of a VCPU touches that VCPU: its kernel object, its VM-exit state, the
++ *    injection of events. Other threads only set state under the lock (a bit in the IRR of its
++ *    local APIC, "INIT pending", "SIPI pending", "NMI pending") and kick it. This is what makes
++ *    the code valid when the VCPUs run on different host cores. The one exception: the PD's
++ *    thread sets up VCPU 0 before any VCPU thread is started;
++ *  - "the current VCPU" is the VCPU of the calling thread: vmm_vcpu_self() (smp_ipc.h). On the
++ *    PD's thread of a guest with several VCPUs there is none (VMM_NO_VCPU).
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <microkit.h>
++#include <libvmm/guest.h>
++#include <libvmm/arch/x86_64/smp_ipc.h>
++
++/* Keep in sync with the Microkit tool patch (uno-vmm x2/patches/microkit). */
++#define VMM_VCPU_NTFN_CAP(v) (BASE_IOPORT_CAP + 64 + (v))
++#define VMM_LOCK_NTFN_CAP (VMM_VCPU_NTFN_CAP(0) + 32)
++#define VMM_VCPU_SC_CAP(v) (VMM_LOCK_NTFN_CAP + 1 + (v))
++#define VMM_VCPU_IPCBUF_VADDR(v) ((seL4_UserVSpaceTop & ~0xfffUL) - 0x20000000UL + (v) * 0x2000UL)
++
++struct x86_vcpu {
++    /* What the next VMEnter of this VCPU passes to the kernel and whether the VCPU runs at all
++     * (false: halted, waiting for a SIPI, not allowed). With one VCPU this is libmicrokit's
++     * microkit_x86_vcpu_state, otherwise thread_entry. */
++    struct microkit_x86_vcpu_state *entry;
++    struct microkit_x86_vcpu_state thread_entry;
++
++    /* May the guest start this VCPU? (the VM manager's "online" count; uno-ctl SET_VCPUS) */
++    bool allowed;
++    /* After reset or INIT: only a SIPI starts it. */
++    bool wait_sipi;
++    /* Set by other VCPUs under the lock, consumed by the owner thread (vmm_vcpu_sync()) */
++    bool init_pending;
++    int sipi_vector; /* -1: none */
++    bool nmi_pending;
++
++    /* Statistics and time stamps (TSC) for the VMM's reporting */
++    uint64_t exits;
++    uint64_t kicks;
++    uint64_t starts;
++    uint64_t tsc_allowed;
++    uint64_t tsc_sipi;
++    uint64_t tsc_first_exit;
++    uint64_t debug_exits;
++};
++
++extern struct x86_vcpu x86_vcpus[VMM_VCPU_SLOTS];
++/* Number of VCPUs of the guest ("possible"), 1..GUEST_MAX_NUM_VCPUS */
++extern size_t x86_num_vcpus;
++
++static inline struct microkit_x86_vcpu_state *x86_vcpu_entry(void)
++{
++    return x86_vcpus[vmm_vcpu_self()].entry;
++}
++
++/* Called by guest_init(). */
++bool vmm_smp_init(size_t num_vcpus);
++/* Called when the guest starts, on the PD's thread, after VCPU 0 has been set up: with several
++ * VCPUs start their threads (VCPU 0 runs, the others wait for a SIPI); from then on the PD's
++ * thread is no VCPU. */
++bool vmm_smp_start_threads(void);
++
++/* The VMM lock. Not recursive. */
++void vmm_lock(void);
++void vmm_unlock(void);
++
++/* Make VCPU v leave the guest / wake up and look at its pending state. */
++void vmm_vcpu_kick(size_t v);
++/* For the thread of the current VCPU, lock held, no VM exit being handled: act on what other
++ * VCPUs and devices left for it (INIT, SIPI, NMI, interrupts in its local APIC). */
++void vmm_vcpu_sync(void);
++
++/* Requests from other VCPUs (local APIC IPIs); lock held. */
++void vmm_vcpu_post_init(size_t v);
++void vmm_vcpu_post_sipi(size_t v, uint8_t vector);
++void vmm_vcpu_post_nmi(size_t v);
++
++/* Allow or forbid the guest to run VCPU v (v >= 1). Forbidding a running VCPU stops it. */
++bool vmm_vcpu_set_allowed(size_t v, bool allowed);
++/* Is VCPU v executing guest code or halted in it (i.e. started by the guest and not reset)? */
++bool vmm_vcpu_is_started(size_t v);
++
++/* Backend: put the current VCPU into the state after INIT + SIPI with this vector (real mode,
++ * CS = vector << 8, IP = 0) and make it runnable. */
++bool vcpu_set_up_sipi_state(uint8_t vector);
++/* Backend: is an event (interrupt, exception, NMI) waiting to be injected at the next entry? */
++bool vcpu_event_pending(void);
+diff --git a/include/libvmm/arch/x86_64/smp_ipc.h b/include/libvmm/arch/x86_64/smp_ipc.h
+new file mode 100644
+index 0000000..18b9000
+--- /dev/null
++++ b/include/libvmm/arch/x86_64/smp_ipc.h
+@@ -0,0 +1,61 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * Several threads in one Microkit PD (x86: one thread per VCPU, see smp.h).
++ *
++ * This header is force-included (-include, vmm.mk) into every file of libvmm and must be
++ * force-included into the VMM's own sources as well. A Microkit PD has no thread-local
++ * storage, and libsel4 keeps the address of the IPC buffer in one global, __sel4_ipc_buffer.
++ * Every thread has its own IPC buffer, so here the global is replaced by a per-thread slot:
++ * all libsel4 stubs and microkit_mr_get/set compiled with this header use the IPC buffer of
++ * the calling thread. libmicrokit itself is not rebuilt: it only ever runs on the PD's main
++ * thread, whose buffer is where it expects it.
++ *
++ * A thread is identified by its stack: the stacks of the VCPU threads are one array
++ * (vmm_vcpu_stacks); everything else is the PD's main thread, which is VCPU 0 of a guest with
++ * one VCPU (and while a guest with several is being set up), and no VCPU at all
++ * (VMM_NO_VCPU) once the VCPU threads run.
++ */
++
++#pragma once
++
++#if !defined(__ASSEMBLER__)
++
++#include <stdint.h>
++
++#ifndef GUEST_MAX_NUM_VCPUS
++#define GUEST_MAX_NUM_VCPUS 4UL
++#endif
++
++/* Stack of a VCPU thread (guests with several VCPUs) */
++#define VMM_VCPU_STACK_SIZE 0x8000UL
++#define VMM_VCPU_STACKS_SIZE (GUEST_MAX_NUM_VCPUS * VMM_VCPU_STACK_SIZE)
++/* What vmm_vcpu_self() says on a thread that is not a VCPU. Per-VCPU arrays have a slot for
++ * it, so that a mistake there cannot corrupt a real VCPU. */
++#define VMM_NO_VCPU GUEST_MAX_NUM_VCPUS
++#define VMM_VCPU_SLOTS (GUEST_MAX_NUM_VCPUS + 1)
++
++struct seL4_IPCBuffer_;
++extern char vmm_vcpu_stacks[];
++extern struct seL4_IPCBuffer_ *vmm_ipc_buffers[];
++extern unsigned vmm_main_thread_vcpu;
++
++/* Index of the VCPU whose thread is running this code. */
++static inline unsigned vmm_vcpu_self(void)
++{
++    uintptr_t off = (uintptr_t)__builtin_frame_address(0) - (uintptr_t)vmm_vcpu_stacks;
++    return off < VMM_VCPU_STACKS_SIZE ? (unsigned)(off / VMM_VCPU_STACK_SIZE) : vmm_main_thread_vcpu;
++}
++
++static inline struct seL4_IPCBuffer_ **vmm_ipc_buffer_slot(void)
++{
++    return &vmm_ipc_buffers[vmm_vcpu_self()];
++}
++
++#define __sel4_ipc_buffer (*vmm_ipc_buffer_slot())
++
++#endif /* !__ASSEMBLER__ */
+diff --git a/include/libvmm/arch/x86_64/svm.h b/include/libvmm/arch/x86_64/svm.h
+index f05ccfd..641b9ae 100644
+--- a/include/libvmm/arch/x86_64/svm.h
++++ b/include/libvmm/arch/x86_64/svm.h
+@@ -28,6 +28,8 @@
+ #if defined(CONFIG_X86_SVM)
+ 
+ #include <sel4/arch/svm.h>
++#include <libvmm/guest.h>
++#include <libvmm/arch/x86_64/smp_ipc.h>
+ 
+ #define SVM_EFER_SVME (1ull << 12)
+ 
+@@ -105,8 +107,9 @@ struct svm_vcpu_snapshot {
+ extern const uint16_t svm_snapshot_fields[SVM_SNAPSHOT_NUM_FIELDS];
+ bool svm_vcpu_save(struct svm_vcpu_snapshot *s);
+ bool svm_vcpu_restore(const struct svm_vcpu_snapshot *s);
+-/* Guest DR0-DR3 (written by the DR intercepts in svm_fault.c) */
+-extern uint64_t svm_guest_dr[4];
++/* Guest DR0-DR3 of the current VCPU (written by the DR intercepts in svm_fault.c) */
++extern uint64_t svm_guest_dr_all[VMM_VCPU_SLOTS][4];
++#define svm_guest_dr (svm_guest_dr_all[vmm_vcpu_self()])
+ 
+ /* Statistics of VM exits by EXITCODE, for the VMM's own reporting */
+ void svm_exit_stats_print(void);
+diff --git a/include/libvmm/guest.h b/include/libvmm/guest.h
+index 5abda47..11fc250 100644
+--- a/include/libvmm/guest.h
++++ b/include/libvmm/guest.h
+@@ -40,6 +40,9 @@ typedef struct guest {
+ } guest_t;
+ 
+ typedef struct arch_guest_init {
++    /* Number of VCPUs of the guest, 0 means 1. More than one: see arch/x86_64/smp.h for what
++     * the system must provide and what the VMM must do (locking). */
++    size_t num_vcpus;
+     /* Is Boot Strap Processor? */
+     bool bsp;
+     /* Channel to a timer driver to measure the host CPU's TSC frequency
+diff --git a/src/arch/x86_64/acpi.c b/src/arch/x86_64/acpi.c
+index f12ba87..62bd62a 100644
+--- a/src/arch/x86_64/acpi.c
++++ b/src/arch/x86_64/acpi.c
+@@ -9,6 +9,7 @@
+ #include <libvmm/guest_ram.h>
+ #include <libvmm/util/util.h>
+ #include <libvmm/arch/x86_64/apic.h>
++#include <libvmm/arch/x86_64/smp.h>
+ #include <libvmm/arch/x86_64/acpi.h>
+ #include <libvmm/arch/x86_64/ioports.h>
+ #include <libvmm/arch/x86_64/fault.h>
+@@ -85,15 +86,21 @@ size_t madt_build(struct madt *madt)
+     madt->h.creator_id = 1;
+     madt->h.creator_revision = 1;
+ 
+-    madt->lapic_entry = (struct madt_lapic) {
+-        .entry = {
+-            .type = MADT_ENTRY_TYPE_LAPIC,
+-            .length = MADT_ENTRY_LAPIC_LENGTH,
+-        },
+-        .acpi_processor_id = 0,
+-        .apic_id = 0,
+-        .flags = MADT_LAPIC_FLAGS,
+-    };
++    /* All VCPUs of the guest are present and enabled: how many the guest brings up at boot
++     * is its own choice (Linux: maxcpus=), the others it can start later with INIT/SIPI
++     * (uno-vmm docs/X2_SMP_DESIGN.md, section 5). */
++    for (size_t v = 0; v < GUEST_MAX_NUM_VCPUS; v++) {
++        bool present = v < x86_num_vcpus;
++        madt->lapic_entry[v] = (struct madt_lapic) {
++            .entry = {
++                .type = MADT_ENTRY_TYPE_LAPIC,
++                .length = MADT_ENTRY_LAPIC_LENGTH,
++            },
++            .acpi_processor_id = present ? v : 0xff,
++            .apic_id = present ? v : 0xff,
++            .flags = present ? MADT_LAPIC_FLAGS : 0,
++        };
++    }
+ 
+     madt->ioapic_0_entry = (struct madt_ioapic) {
+         .entry = {
+diff --git a/src/arch/x86_64/apic.c b/src/arch/x86_64/apic.c
+index 435fb73..a952b6a 100644
+--- a/src/arch/x86_64/apic.c
++++ b/src/arch/x86_64/apic.c
+@@ -4,11 +4,13 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <string.h>
+ #include <microkit.h>
+ #include <libvmm/util/util.h>
+ #include <libvmm/arch/x86_64/apic.h>
+ #include <libvmm/arch/x86_64/guest_time.h>
+ #include <libvmm/arch/x86_64/fault.h>
++#include <libvmm/arch/x86_64/smp.h>
+ #include <libvmm/arch/x86_64/vcpu.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
+ #include <libvmm/guest.h>
+@@ -18,10 +20,7 @@
+ 
+ /* Implementation of a virtual Local APIC and I/O APIC. */
+ 
+-#if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
+ #define LAPIC_REG_BLOCK_SIZE 0x1000
+-char lapic_regs[LAPIC_REG_BLOCK_SIZE];
+-#endif
+ 
+ // Uncomment this to enable debug logging
+ // #define DEBUG_APIC
+@@ -58,26 +57,29 @@ char lapic_regs[LAPIC_REG_BLOCK_SIZE];
+ extern uintptr_t guest_apicv_hva;
+ extern struct ioapic_regs ioapic_regs;
+ 
+-/* Bookkeeping for the local APIC timer */
+-// @billn revisit for multiple vcpus
+-
+-struct lapic_state {
++/* One local APIC per VCPU: its registers and the bookkeeping of its timer. The APIC ID of
++ * VCPU v is v. Functions without a VCPU argument act on the local APIC of the current VCPU
++ * (the VCPU of the calling thread, smp.h); the *_of() ones on any, with the VMM lock held. */
++struct lapic {
++    char regs[LAPIC_REG_BLOCK_SIZE];
+     uint64_t native_scaled_apic_ticks_when_timer_starts;
+     bool timeout_handle_valid;
+     guest_timeout_handle_t timeout_handle;
+ };
+ 
+-struct lapic_state lapic_state;
++static struct lapic lapics[VMM_VCPU_SLOTS];
++#define lapic_state (lapics[vmm_vcpu_self()])
+ 
+ static bool inject_lapic_irq(size_t vcpu_id, uint8_t vector);
+ static bool inject_ioapic_irq(int ioapic, int pin);
+ 
+-uint32_t lapic_read_reg(int offset)
++uint32_t lapic_read_reg_of(size_t vcpu_id, int offset)
+ {
+     assert(offset < 0x1000);
++    assert(vcpu_id < GUEST_MAX_NUM_VCPUS);
+ 
+ #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
+-    uintptr_t lapic_regs_ptr = (uintptr_t)(&lapic_regs);
++    uintptr_t lapic_regs_ptr = (uintptr_t)(&lapics[vcpu_id].regs);
+ #else
+     uintptr_t lapic_regs_ptr = guest_apicv_hva;
+ #endif
+@@ -85,12 +87,13 @@ uint32_t lapic_read_reg(int offset)
+     return *((volatile uint32_t *)(lapic_regs_ptr + offset));
+ }
+ 
+-void lapic_write_reg(int offset, uint32_t value)
++void lapic_write_reg_of(size_t vcpu_id, int offset, uint32_t value)
+ {
+     assert(offset < 0x1000);
++    assert(vcpu_id < GUEST_MAX_NUM_VCPUS);
+ 
+ #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
+-    uintptr_t lapic_regs_ptr = (uintptr_t)(&lapic_regs);
++    uintptr_t lapic_regs_ptr = (uintptr_t)(&lapics[vcpu_id].regs);
+ #else
+     uintptr_t lapic_regs_ptr = guest_apicv_hva;
+ #endif
+@@ -99,6 +102,77 @@ void lapic_write_reg(int offset, uint32_t value)
+     *reg = value;
+ }
+ 
++uint32_t lapic_read_reg(int offset)
++{
++    return lapic_read_reg_of(vmm_vcpu_self(), offset);
++}
++
++void lapic_write_reg(int offset, uint32_t value)
++{
++    lapic_write_reg_of(vmm_vcpu_self(), offset, value);
++}
++
++/* Emulation aid, 0 (off) by default: a local APIC timer never fires sooner than this many TSC
++ * ticks after it was armed. A guest kernel ticks at its HZ on every busy CPU; where a VM exit
++ * costs a millisecond (QEMU TCG emulating SVM) a few VCPUs spend all their time in the tick.
++ * Not for hardware: timers of the guest become late by up to this much. */
++static uint64_t lapic_timer_min_delay;
++
++void lapic_timer_set_min_delay(uint64_t tsc_ticks)
++{
++    lapic_timer_min_delay = tsc_ticks;
++}
++
++static void lapic_cancel_timer(size_t vcpu_id)
++{
++    if (lapics[vcpu_id].timeout_handle_valid) {
++        guest_time_cancel_timeout(lapics[vcpu_id].timeout_handle);
++        lapics[vcpu_id].timeout_handle_valid = false;
++    }
++}
++
++/* Power-up / INIT state of the local APIC of a VCPU ([1] 12.4.7.1 and 12.4.7.3); the APIC ID
++ * is the VCPU number. */
++void lapic_reset(size_t vcpu_id)
++{
++    assert(vcpu_id < GUEST_MAX_NUM_VCPUS);
++    lapic_cancel_timer(vcpu_id);
++#if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
++    memset(lapics[vcpu_id].regs, 0, LAPIC_REG_BLOCK_SIZE);
++#endif
++    /* [1] "Figure 12-6. Local APIC ID Register" */
++    lapic_write_reg_of(vcpu_id, REG_LAPIC_ID, (uint32_t)vcpu_id << 24);
++    // [1] "12.4.8 Local APIC Version Register"
++    // "For processors based on the Nehalem microarchitecture (which has 7 LVT entries) and onward, the value returned is 6."
++    lapic_write_reg_of(vcpu_id, REG_LAPIC_REV, (uint32_t)0x10 | (uint32_t)6 << 16);
++    // [1] "Figure 12-23. Spurious-Interrupt Vector Register (SVR)"
++    lapic_write_reg_of(vcpu_id, REG_LAPIC_SVR, (uint32_t)0xff); // reset value
++    // [1] "Figure 12-8. Local Vector Table (LVT)"
++    // LVT Timer Register
++    lapic_write_reg_of(vcpu_id, REG_LAPIC_TIMER, 0x10000); // reset value, masked.
++    // "Specifies interrupt delivery when an interrupt is signaled at the LINT0 pin"
++    lapic_write_reg_of(vcpu_id, REG_LAPIC_LVT_LINT0, 0x10000); // reset value
++    lapic_write_reg_of(vcpu_id, REG_LAPIC_LVT_LINT1, 0x10000); // reset value
++    // [1] "Figure 12-14. Destination Format Register (DFR)"
++    lapic_write_reg_of(vcpu_id, REG_LAPIC_DFR, 0xffffffff); // reset value
++}
++
++/* Does the local APIC of this VCPU accept a message with this destination field?
++ * [1] 12.6.2 "Determining IPI Destination": physical mode is the APIC ID (0xFF: broadcast),
++ * logical mode compares with the LDR, in the flat or the cluster model of the DFR. */
++static bool lapic_match_dest(size_t vcpu_id, uint8_t dest, bool logical)
++{
++    if (!logical) {
++        return dest == 0xff || dest == vcpu_id;
++    }
++    uint8_t ldr = lapic_read_reg_of(vcpu_id, REG_LAPIC_LDR) >> 24;
++    if ((lapic_read_reg_of(vcpu_id, REG_LAPIC_DFR) >> 28) == 0xf) {
++        return (ldr & dest) != 0;
++    }
++    return (ldr >> 4) == (dest >> 4) && (ldr & dest & 0xf) != 0;
++}
++
++#if APIC_VIRT_LEVEL == APIC_VIRT_LEVEL_APICV
+ static int get_next_pending_irq_vector(void)
+ {
+     /* Scans IRRs for *a* pending interrupt,
+@@ -115,8 +189,14 @@ static int get_next_pending_irq_vector(void)
+     }
+     return -1;
+ }
++#endif
+ 
+-static void mark_irq_pending(uint8_t vector)
++static bool irq_is_pending(size_t vcpu_id, uint8_t vector)
++{
++    return lapic_read_reg_of(vcpu_id, REG_LAPIC_IRR_0 + (vector / 32) * IRR_ISR_MULTIPLIER) & BIT(vector % 32);
++}
++
++static void mark_irq_pending(size_t vcpu_id, uint8_t vector)
+ {
+     int irr_n = vector / 32;
+     int irr_idx = vector % 32;
+@@ -124,13 +204,13 @@ static void mark_irq_pending(uint8_t vector)
+     int irr_reg_off = REG_LAPIC_IRR_0 + (irr_n * IRR_ISR_MULTIPLIER);
+     assert(irr_reg_off <= REG_LAPIC_IRR_7);
+ 
+-    lapic_write_reg(irr_reg_off, lapic_read_reg(irr_reg_off) | BIT(irr_idx));
++    lapic_write_reg_of(vcpu_id, irr_reg_off, lapic_read_reg_of(vcpu_id, irr_reg_off) | BIT(irr_idx));
+ }
+ 
+-static int lapic_dcr_to_divider(void)
++static int lapic_dcr_to_divider(size_t vcpu_id)
+ {
+     /* [1] "Figure 12-10. Divide Configuration Register" */
+-    switch (lapic_read_reg(REG_LAPIC_DCR)) {
++    switch (lapic_read_reg_of(vcpu_id, REG_LAPIC_DCR)) {
+     case 0:
+         return 2;
+     case 1:
+@@ -148,7 +228,7 @@ static int lapic_dcr_to_divider(void)
+     case 11:
+         return 1;
+     default:
+-        LOG_VMM_ERR("unknown LAPIC DCR register encoding: 0x%x\n", lapic_read_reg(REG_LAPIC_DCR));
++        LOG_VMM_ERR("unknown LAPIC DCR register encoding: 0x%x\n", lapic_read_reg_of(vcpu_id, REG_LAPIC_DCR));
+         break;
+     }
+ 
+@@ -282,7 +362,7 @@ static void lapic_write_tpr(uint8_t tpr)
+         return;
+     }
+ 
+-    if (vcpu_can_take_irq(0)) {
++    if (vcpu_can_take_irq(vmm_vcpu_self())) {
+         lapic_maintenance();
+     } else {
+         /* Eligible by priority but IF is clear or we're in a blocking
+@@ -327,6 +407,21 @@ void lapic_maintenance(void)
+     vcpu_exit_inject_irq(vm_entry_interruption);
+ }
+ 
++/* For the current VCPU, outside of a VM exit as well: if its local APIC holds an interrupt it
++ * may take by priority, inject it now or ask for an interrupt window. Used after another
++ * thread has put an interrupt into this local APIC. */
++void lapic_sync(void)
++{
++    if (get_next_eligible_irq_vector() == -1) {
++        return;
++    }
++    if (vcpu_can_take_irq(vmm_vcpu_self())) {
++        lapic_maintenance();
++    } else {
++        vcpu_exit_update_ppvc(VMCS_PPVC_WAIT_IRQ_WINDOW);
++    }
++}
++
+ static void lapic_write_eoi(void)
+ {
+     uint8_t done_vector;
+@@ -343,7 +438,9 @@ static void lapic_write_eoi(void)
+     for (int i = 0; i < IOAPIC_NUM_PINS; i++) {
+         if (ioapic_regs.virq_handle_map[i].valid) {
+             uint8_t candidate_vector = ioapic_pin_to_vector(0, i);
+-            if (candidate_vector == done_vector) {
++            /* Vectors are per CPU: the pin must also be routed to this VCPU. */
++            if (candidate_vector == done_vector
++                && lapic_match_dest(vmm_vcpu_self(), ioapic_regs.ioredtbl[i] >> 56, ioapic_regs.ioredtbl[i] & BIT(11))) {
+                 /* if level triggered then re-inject if the I/O APIC line is still asserted. */
+                 if (ioapic_regs.ioredtbl[i] & BIT(15)) {
+                     /* clear the Remote IRR bit */
+@@ -366,7 +463,7 @@ static void lapic_write_eoi(void)
+ 
+     int next_irq_vector = get_next_eligible_irq_vector();
+     if (next_irq_vector != -1) {
+-        inject_lapic_irq(GUEST_BOOT_VCPU_ID, next_irq_vector);
++        inject_lapic_irq(vmm_vcpu_self(), next_irq_vector);
+     }
+ }
+ 
+@@ -392,6 +489,11 @@ bool lapic_fault_handle(seL4_VCPUContext *vctx, uint64_t offset, seL4_Word quali
+ 
+     return success;
+ }
++#else
++void lapic_sync(void)
++{
++    /* APICv delivers by itself */
++}
+ #endif /* APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV */
+ 
+ enum lapic_timer_mode {
+@@ -400,10 +502,10 @@ enum lapic_timer_mode {
+     LAPIC_TIMER_TSC_DEADLINE,
+ };
+ 
+-static enum lapic_timer_mode lapic_parse_timer_reg(void)
++static enum lapic_timer_mode lapic_parse_timer_reg(size_t vcpu_id)
+ {
+     // [1] "Figure 12-8. Local Vector Table (LVT)"
+-    uint32_t timer_reg = lapic_read_reg(REG_LAPIC_TIMER);
++    uint32_t timer_reg = lapic_read_reg_of(vcpu_id, REG_LAPIC_TIMER);
+     switch (((timer_reg >> 17) & 0x3)) {
+     case 0:
+         return LAPIC_TIMER_ONESHOT;
+@@ -423,14 +525,14 @@ static enum lapic_timer_mode lapic_parse_timer_reg(void)
+ 
+ /* The LAPIC timer counts the core crystal clock (TSC / guest_time_crystal_div(), uno-vmm U1) through the
+  * divide configuration: Linux programs it from CPUID leaf 0x15's crystal frequency. */
+-static uint64_t lapic_ticks_per_count(void)
++static uint64_t lapic_ticks_per_count(size_t vcpu_id)
+ {
+-    return (uint64_t)lapic_dcr_to_divider() * guest_time_crystal_div();
++    return (uint64_t)lapic_dcr_to_divider(vcpu_id) * guest_time_crystal_div();
+ }
+ 
+-static uint64_t lapic_time_now_scaled(void)
++static uint64_t lapic_time_now_scaled(size_t vcpu_id)
+ {
+-    return guest_time_tsc_now() / lapic_ticks_per_count();
++    return guest_time_tsc_now() / lapic_ticks_per_count(vcpu_id);
+ }
+ 
+ static uint32_t lapic_read_curr_count_reg(void)
+@@ -439,7 +541,7 @@ static uint32_t lapic_read_curr_count_reg(void)
+ 
+     /* [1] "12.5.4 APIC Timer" */
+     if (lapic_read_reg(REG_LAPIC_INIT_CNT) != 0) {
+-        uint64_t apic_tick_now_scaled = lapic_time_now_scaled();
++        uint64_t apic_tick_now_scaled = lapic_time_now_scaled(vmm_vcpu_self());
+         uint64_t elapsed_scaled_apic_tick = apic_tick_now_scaled
+                                           - lapic_state.native_scaled_apic_ticks_when_timer_starts;
+ 
+@@ -454,32 +556,38 @@ static uint32_t lapic_read_curr_count_reg(void)
+     return result;
+ }
+ 
++/* The timer of the local APIC of VCPU `vcpu_id` expired. Runs on whichever thread serviced the
++ * guest timeouts, not necessarily that VCPU's. */
+ static void handle_lapic_timer_nftn(size_t vcpu_id)
+ {
+-    assert(lapic_state.timeout_handle_valid);
+-    guest_time_cancel_timeout(lapic_state.timeout_handle);
+-    lapic_state.timeout_handle_valid = false;
++    struct lapic *l = &lapics[vcpu_id];
++    assert(l->timeout_handle_valid);
++    guest_time_cancel_timeout(l->timeout_handle);
++    l->timeout_handle_valid = false;
+ 
+-    if (!(lapic_read_reg(REG_LAPIC_SVR) & BIT(8))) {
++    if (!(lapic_read_reg_of(vcpu_id, REG_LAPIC_SVR) & BIT(8))) {
+         /* [1] "Figure 12-23. Spurious-Interrupt Vector Register (SVR)"
+          * APIC Software Disable bit */
+         return;
+     }
+ 
+     /* Restart timeout if periodic */
+-    uint32_t init_count = lapic_read_reg(REG_LAPIC_INIT_CNT);
+-    if (lapic_parse_timer_reg() == LAPIC_TIMER_PERIODIC && init_count > 0) {
+-        lapic_state.native_scaled_apic_ticks_when_timer_starts = lapic_time_now_scaled();
+-        uint64_t delay_ticks = (uint64_t)init_count * lapic_ticks_per_count();
++    uint32_t init_count = lapic_read_reg_of(vcpu_id, REG_LAPIC_INIT_CNT);
++    if (lapic_parse_timer_reg(vcpu_id) == LAPIC_TIMER_PERIODIC && init_count > 0) {
++        l->native_scaled_apic_ticks_when_timer_starts = lapic_time_now_scaled(vcpu_id);
++        uint64_t delay_ticks = (uint64_t)init_count * lapic_ticks_per_count(vcpu_id);
++        if (delay_ticks < lapic_timer_min_delay) {
++            delay_ticks = lapic_timer_min_delay;
++        }
+         LOG_APIC("restarting periodic timeout for 0x%lx ticks\n", delay_ticks);
+ 
+-        lapic_state.timeout_handle = guest_time_request_timeout(delay_ticks, &handle_lapic_timer_nftn, 0);
+-        assert(lapic_state.timeout_handle != TIMEOUT_HANDLE_INVALID);
+-        lapic_state.timeout_handle_valid = true;
++        l->timeout_handle = guest_time_request_timeout(delay_ticks, &handle_lapic_timer_nftn, vcpu_id);
++        assert(l->timeout_handle != TIMEOUT_HANDLE_INVALID);
++        l->timeout_handle_valid = true;
+     }
+ 
+     /* But only inject IRQ if it is not masked */
+-    uint32_t timer_reg = lapic_read_reg(REG_LAPIC_TIMER);
++    uint32_t timer_reg = lapic_read_reg_of(vcpu_id, REG_LAPIC_TIMER);
+     if (!(timer_reg & BIT(16))) {
+         uint8_t vector = timer_reg & 0xff;
+         assert(inject_lapic_irq(vcpu_id, vector));
+@@ -495,7 +603,10 @@ static void lapic_write_init_count_reg(uint32_t data)
+         (void)timer_reg;
+         LOG_APIC("LAPIC timer started, mode 0x%x, irq masked %d\n", (timer_reg >> 17) % 0x3, !!(timer_reg & BIT(16)));
+ 
+-        uint64_t delay_ticks = (uint64_t)data * lapic_ticks_per_count();
++        uint64_t delay_ticks = (uint64_t)data * lapic_ticks_per_count(vmm_vcpu_self());
++        if (delay_ticks < lapic_timer_min_delay) {
++            delay_ticks = lapic_timer_min_delay;
++        }
+         LOG_APIC("setting timeout for 0x%x ticks\n", data);
+ 
+         if (lapic_state.timeout_handle_valid) {
+@@ -504,11 +615,12 @@ static void lapic_write_init_count_reg(uint32_t data)
+             lapic_state.timeout_handle_valid = false;
+         }
+ 
+-        lapic_state.timeout_handle = guest_time_request_timeout(delay_ticks, &handle_lapic_timer_nftn, 0);
++        lapic_state.timeout_handle = guest_time_request_timeout(delay_ticks, &handle_lapic_timer_nftn,
++                                                                vmm_vcpu_self());
+         assert(lapic_state.timeout_handle != TIMEOUT_HANDLE_INVALID);
+         lapic_state.timeout_handle_valid = true;
+ 
+-        lapic_state.native_scaled_apic_ticks_when_timer_starts = lapic_time_now_scaled();
++        lapic_state.native_scaled_apic_ticks_when_timer_starts = lapic_time_now_scaled(vmm_vcpu_self());
+     } else {
+         if (lapic_state.timeout_handle_valid) {
+             /* Guest kernel has cancelled the timeout */
+@@ -527,56 +639,63 @@ static void lapic_write_icr_low(uint32_t data)
+      */
+     uint64_t icr = (uint64_t)data | (((uint64_t)lapic_read_reg(REG_LAPIC_ICR_HIGH)) << 32);
+ 
++    uint8_t vector = icr & 0xff;
+     uint8_t delivery_mode = ((icr >> 8) & 0x7);
+-    uint8_t dest_mode = ((icr >> 11) & 0x1); /* 0 = Physical, 1 = Logical */
++    bool dest_logical = ((icr >> 11) & 0x1); /* 0 = Physical, 1 = Logical */
++    bool level_assert = ((icr >> 14) & 0x1);
+     uint8_t destination_short_hand = (icr >> 18) & 0x3;
++    uint8_t dest_field = (icr >> 56) & 0xff;
++    size_t self = vmm_vcpu_self();
+ 
+-    int target_vcpu = -1;
+-
+-    if (destination_short_hand == 0) {
+-        /* No shorthand: destination is determined by bits 56-63 */
+-        uint8_t dest_field = (icr >> 56) & 0xff;
+-
+-        if (dest_mode == 0) {
+-            /* Physical Mode: dest_field is the exact APIC ID */
+-            /* Assuming our 1-vCPU BSP has APIC ID 0 */
+-            if (dest_field == 0) {
+-                target_vcpu = 0;
+-            }
+-        } else {
+-            /* Logical Mode: dest_field is a bitmask */
+-            /* Assuming Flat Model, bit 0 corresponds to APIC ID 0 */
+-            if (dest_field & 0x01) {
+-                target_vcpu = 0;
+-            }
+-        }
+-    } else if (destination_short_hand == 3) {
+-        LOG_VMM_ERR("unsupported All Excluding Self IPI mode\n");
++    if (delivery_mode == 5 && !level_assert) {
++        /* "INIT Level De-assert": synchronises arbitration IDs on old buses, nothing to do */
+         return;
+-    } else {
+-        /* Self (1) or All-including-self (2) IPI mode */
+-        /* Since we only support 1 vCPU, it always targets vCPU 0 */
+-        target_vcpu = 0;
+     }
+ 
+-    if (target_vcpu != 0) {
+-        LOG_VMM_ERR("dropping IPI: unroutable destination field 0x%lx (mode: %s, shorthand: %u)\n", (icr >> 56) & 0xff,
+-                    dest_mode ? "Logical" : "Physical", destination_short_hand);
+-        return;
+-    }
++    for (size_t v = 0; v < x86_num_vcpus; v++) {
++        bool target;
++        switch (destination_short_hand) {
++        case 0: /* No shorthand: the destination field */
++            target = lapic_match_dest(v, dest_field, dest_logical);
++            break;
++        case 1: /* Self */
++            target = v == self;
++            break;
++        case 2: /* All including self */
++            target = true;
++            break;
++        default: /* All excluding self */
++            target = v != self;
++            break;
++        }
++        if (!target) {
++            continue;
++        }
+ 
+-    if (delivery_mode == 0) {
+-        /* Fixed Delivery */
+-        uint8_t vector = icr & 0xff;
+-        if (!inject_lapic_irq(GUEST_BOOT_VCPU_ID, vector)) {
+-            LOG_VMM_ERR("failed to send Fixed IPI\n");
++        switch (delivery_mode) {
++        case 0: /* Fixed */
++            /* A local APIC that is software disabled (e.g. of a VCPU that was never started)
++             * does not accept it. */
++            inject_lapic_irq(v, vector);
++            break;
++        case 1: /* Lowest priority: one of the targets */
++            if (inject_lapic_irq(v, vector)) {
++                return;
++            }
++            break;
++        case 4: /* NMI */
++            vmm_vcpu_post_nmi(v);
++            break;
++        case 5: /* INIT */
++            vmm_vcpu_post_init(v);
++            break;
++        case 6: /* Start-up */
++            vmm_vcpu_post_sipi(v, vector);
++            break;
++        default: /* SMI, ExtINT, reserved */
++            LOG_VMM_ERR("LAPIC received request for unsupported delivery mode 0x%x\n", delivery_mode);
++            return;
+         }
+-    } else if (delivery_mode == 4) {
+-        LOG_VMM_ERR("NMI IPI delivery requested (not yet implemented)\n");
+-    } else if (delivery_mode == 5) {
+-        LOG_VMM_ERR("INIT IPI delivery requested (not yet implemented)\n");
+-    } else {
+-        LOG_VMM_ERR("LAPIC received request for unknown delivery mode 0x%x\n", delivery_mode);
+     }
+ }
+ 
+@@ -787,7 +906,7 @@ bool ioapic_fault_handle(seL4_VCPUContext *vctx, uint64_t offset, seL4_Word qual
+                             }
+ 
+                             /* Attempt reinjection as well */
+-                            if (ioapic_regs.pin_asserted[i]) {
++                            if (ioapic_regs.pin_asserted[i] || ioapic_regs.pin_latched[i]) {
+                                 inject_ioapic_irq(0, i);
+                             }
+ 
+@@ -811,24 +930,36 @@ bool ioapic_fault_handle(seL4_VCPUContext *vctx, uint64_t offset, seL4_Word qual
+ 
+ static bool inject_lapic_irq(size_t vcpu_id, uint8_t vector)
+ {
+-    assert(vcpu_id == 0);
++    assert(vcpu_id < x86_num_vcpus);
+ 
+     if (vector < MIN_VECTOR) {
+         /* Architecturally reserved vector. */
+         return false;
+     }
+ 
+-    if (!(lapic_read_reg(REG_LAPIC_SVR) & BIT(8))) {
++    if (!(lapic_read_reg_of(vcpu_id, REG_LAPIC_SVR) & BIT(8))) {
+         /* [1] "Figure 12-23. Spurious-Interrupt Vector Register (SVR)"
+          * APIC Software Disable bit */
+         return false;
+     }
+ 
+     /* If this IRQ vector is already pending then it will get coalesced. */
+-    mark_irq_pending(vector);
++    bool was_pending = irq_is_pending(vcpu_id, vector);
++    mark_irq_pending(vcpu_id, vector);
++
++    if (vcpu_id != vmm_vcpu_self()) {
++        /* Only the thread of a VCPU injects into it: it leaves the guest (or wakes up from
++         * HLT) and runs lapic_sync(). If the vector was pending already, the VCPU has been
++         * told and has not taken it yet (it is on its way out of the guest, or waits for an
++         * interrupt window): nothing more to do. */
++        if (!was_pending) {
++            vmm_vcpu_kick(vcpu_id);
++        }
++        return true;
++    }
+ 
+ #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
+-    if (vcpu_can_take_irq(0)) {
++    if (vcpu_can_take_irq(vcpu_id)) {
+         lapic_maintenance();
+     } else {
+         vcpu_exit_update_ppvc(VMCS_PPVC_WAIT_IRQ_WINDOW);
+@@ -848,10 +979,13 @@ static bool inject_lapic_irq(size_t vcpu_id, uint8_t vector)
+ 
+ static bool inject_ioapic_irq(int ioapic, int pin)
+ {
+-    /* Check if the irq line is masked. */
++    /* Check if the irq line is masked. Not an error: the devices here signal with a pulse
++     * (virq_inject()), so remember it for the unmask instead of losing it. */
+     if (ioapic_regs.ioredtbl[pin] & BIT(16)) {
+-        return false;
++        ioapic_regs.pin_latched[pin] = true;
++        return true;
+     }
++    ioapic_regs.pin_latched[pin] = false;
+ 
+     // @billn sus revisit delivery mode 1 for multiple vcpu
+     uint8_t delivery_mode = (ioapic_regs.ioredtbl[pin] >> 8) & 0x7;
+@@ -911,8 +1045,27 @@ static bool inject_ioapic_irq(int ioapic, int pin)
+     }
+ #endif
+ 
+-    // @billn need to read cpu id from redirection register, revisit for multi vcpu
+-    return inject_lapic_irq(0, vector);
++    /* [2] 3.2.4: destination field and mode of the redirection entry; with "lowest priority"
++     * delivery one of the addressed local APICs gets it (the first that accepts). */
++    uint8_t dest = ioapic_regs.ioredtbl[pin] >> 56;
++    bool dest_logical = ioapic_regs.ioredtbl[pin] & BIT(11);
++    bool delivered = false;
++    for (size_t v = 0; v < x86_num_vcpus; v++) {
++        if (lapic_match_dest(v, dest, dest_logical) && inject_lapic_irq(v, vector)) {
++            delivered = true;
++            if (delivery_mode == 1) {
++                break;
++            }
++        }
++    }
++    if (!delivered) {
++        /* No local APIC took it (wrong destination, software-disabled APIC, reserved vector):
++         * as on hardware the interrupt is gone; a level-triggered pin is not "in service". */
++        LOG_APIC("I/O APIC pin %d: vector 0x%x to destination 0x%x (%s) not accepted\n", pin, vector, dest,
++                 dest_logical ? "logical" : "physical");
++        ioapic_regs.ioredtbl[pin] &= ~BIT(14);
++    }
++    return true;
+ }
+ 
+ bool ioapic_assert_pin(int ioapic, int pin, bool assert)
+diff --git a/src/arch/x86_64/cpuid.c b/src/arch/x86_64/cpuid.c
+index 95213c9..ae86054 100644
+--- a/src/arch/x86_64/cpuid.c
++++ b/src/arch/x86_64/cpuid.c
+@@ -11,6 +11,7 @@
+ #include <libvmm/arch/x86_64/cpuid.h>
+ #include <libvmm/arch/x86_64/fault.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
++#include <libvmm/arch/x86_64/smp.h>
+ #include <libvmm/arch/x86_64/vcpu.h>
+ #include <libvmm/arch/x86_64/svm.h>
+ #include <libvmm/arch/x86_64/guest_time.h>
+@@ -108,6 +109,17 @@ bool initialise_cpuid(void)
+     return true;
+ }
+ 
++/* Topology shown to a guest with several VCPUs: one package, one thread per core, the APIC ID
++ * of a VCPU is its number. Number of APIC ID bits that select the core: */
++static uint32_t cpuid_core_id_bits(void)
++{
++    uint32_t bits = 0;
++    while ((1ul << bits) < x86_num_vcpus) {
++        bits++;
++    }
++    return bits;
++}
++
+ bool emulate_cpuid(seL4_VCPUContext *vctx)
+ {
+     switch (vctx->eax) {
+@@ -141,16 +153,30 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
+         if (cr4 & CR4_OSXSAVE) {
+             vctx->ecx |= CPUID_1H_ECX_OSXSAVE;
+         }
++        if (x86_num_vcpus > 1) {
++            /* EBX[31:24] initial APIC ID, EBX[23:16] "maximum number of addressable IDs for
++             * logical processors in this physical package" (valid with EDX.HTT[28]) */
++            vctx->ebx |= ((uint32_t)vmm_vcpu_self() << 24) | ((1u << cpuid_core_id_bits()) << 16);
++            vctx->edx |= BIT(28);
++        }
+         break;
+     }
+ 
+     case 0x2: /* "Cache and TLB Information" */
+ 
+-    case 0x4: /* "Deterministic Cache Parameters" */
++    case 0x4: { /* "Deterministic Cache Parameters" */
+         /* Passthrough host's values */
++        bool leaf4 = vctx->eax == 0x4;
+         cpuid(vctx->eax, vctx->ecx, (uint32_t *)&vctx->eax, (uint32_t *)&vctx->ebx, (uint32_t *)&vctx->ecx,
+               (uint32_t *)&vctx->edx);
++        if (leaf4 && x86_num_vcpus > 1 && (vctx->eax & 0x1f)) {
++            /* ...but not the host's topology: EAX[31:26] "maximum number of addressable IDs for
++             * processor cores in the physical package" - 1, EAX[25:14] the same for logical
++             * processors sharing this cache - 1 (no cache is shared between VCPUs) */
++            vctx->eax = (vctx->eax & 0x3fff) | (((1u << cpuid_core_id_bits()) - 1) << 26);
++        }
+         break;
++    }
+ 
+     case 0x7: /* "Structured Extended Feature Flags Enumeration" */
+         if (vctx->ecx == 0) {
+@@ -163,13 +189,26 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
+         vctx->edx = 0;
+         break;
+ 
+-    case 0xb: /* "Extended Topology Enumeration Leaf" */
+-        // @billn revisit for multiple VCPUs
++    case 0xb: { /* "Extended Topology Enumeration Leaf" */
++        uint32_t level = vctx->ecx & 0xff;
+         vctx->eax = 0;
+         vctx->ebx = 0;
+-        vctx->ecx = vctx->ecx;
+-        vctx->edx = 0; // x2apic id, though we don't use x2apic
++        vctx->ecx = level;
++        vctx->edx = vmm_vcpu_self(); /* x2APIC ID = APIC ID */
++        if (x86_num_vcpus > 1) {
++            if (level == 0) {
++                /* SMT level: one logical processor per core, no APIC ID bits */
++                vctx->ebx = 1;
++                vctx->ecx |= 1 << 8;
++            } else if (level == 1) {
++                /* Core level: all VCPUs in one package */
++                vctx->eax = cpuid_core_id_bits();
++                vctx->ebx = x86_num_vcpus;
++                vctx->ecx |= 2 << 8;
++            }
++        }
+         break;
++    }
+ 
+     case 0xd: { /* "Processor Extended State Enumeration" */
+         uint32_t ecx = vctx->ecx;
+diff --git a/src/arch/x86_64/guest.c b/src/arch/x86_64/guest.c
+index 2c87656..3c429ee 100644
+--- a/src/arch/x86_64/guest.c
++++ b/src/arch/x86_64/guest.c
+@@ -19,6 +19,7 @@
+ #include <libvmm/arch/x86_64/fault.h>
+ #include <libvmm/arch/x86_64/i440fx.h>
+ #include <libvmm/arch/x86_64/cmos.h>
++#include <libvmm/arch/x86_64/smp.h>
+ #include <sel4/arch/vmenter.h>
+ #endif
+ 
+@@ -45,6 +46,12 @@ bool guest_init(arch_guest_init_t init_args)
+         }
+     }
+ 
++    /* Per-VCPU state: before anything that has some (local APICs, ACPI tables, CPUID) */
++    if (!vmm_smp_init(init_args.num_vcpus)) {
++        LOG_VMM_ERR("failed to initialise the VCPUs\n");
++        return false;
++    }
++
+     /* Initialise guest time library */
+     if (!initialise_guest_time(init_args.timer_ch)) {
+         LOG_VMM_ERR("failed to initialise guest time keeper.\n");
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index 2ad63d9..7df12af 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -39,6 +39,12 @@
+ #define MAX_CONCURRENT_TIMEOUT 4
+ #endif
+ 
++/* uno-vmm X2: a local APIC timer for every VCPU (the count above has room for one) and one more
++ * timer of the VMM (test hooks). Kept apart from the lines above, which other patch sets change. */
++enum { GUEST_TIME_BASE_TIMEOUTS = MAX_CONCURRENT_TIMEOUT };
++#undef MAX_CONCURRENT_TIMEOUT
++#define MAX_CONCURRENT_TIMEOUT (GUEST_TIME_BASE_TIMEOUTS + GUEST_MAX_NUM_VCPUS)
++
+ typedef struct virtual_timer_time_out {
+     bool valid;
+     uint64_t absolute_expiry_tsc;
+diff --git a/src/arch/x86_64/msr.c b/src/arch/x86_64/msr.c
+index d85cd12..c081373 100644
+--- a/src/arch/x86_64/msr.c
++++ b/src/arch/x86_64/msr.c
+@@ -112,7 +112,7 @@ bool emulate_rdmsr(seL4_VCPUContext *vctx)
+         case IA32_APIC_BASE:
+             /* Figure 11-5. IA32_APIC_BASE MSR (APIC_BASE_MSR in P6 Family)
+              *                   enable    is boot cpu? */
+-            result = LAPIC_GPA | BIT(11) | apic_base_msr_mask;
++            result = LAPIC_GPA | BIT(11) | (vmm_vcpu_self() == 0 ? apic_base_msr_mask : 0);
+             break;
+         case IA32_SPEC_CTRL:
+             // @billn revisit, I think we should use Virtualize IA32_SPEC_CTRL
+diff --git a/src/arch/x86_64/smp.c b/src/arch/x86_64/smp.c
+new file mode 100644
+index 0000000..65cb92d
+--- /dev/null
++++ b/src/arch/x86_64/smp.c
+@@ -0,0 +1,332 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * x86 guests with several VCPUs: the VCPU threads, the VMM lock, and the requests VCPUs make
++ * of each other (INIT, SIPI, NMI). See smp.h and uno-vmm docs/X2_SMP_DESIGN.md.
++ */
++
++#include <microkit.h>
++#include <string.h>
++#include <libvmm/guest.h>
++#include <libvmm/util/util.h>
++#include <libvmm/arch/x86_64/apic.h>
++#include <libvmm/arch/x86_64/fault.h>
++#include <libvmm/arch/x86_64/guest_time.h>
++#include <libvmm/arch/x86_64/smp.h>
++#include <libvmm/arch/x86_64/vcpu.h>
++#include <sel4/arch/vmenter.h>
++#include <sddf/util/printf.h>
++
++/* The stacks identify the threads (vmm_vcpu_self()): the thread of VCPU v owns
++ * [v * VMM_VCPU_STACK_SIZE, (v + 1) * VMM_VCPU_STACK_SIZE). */
++char vmm_vcpu_stacks[VMM_VCPU_STACKS_SIZE] __attribute__((aligned(16)));
++/* The PD's main thread is VCPU 0 until the VCPU threads of a guest with several VCPUs start. */
++unsigned vmm_main_thread_vcpu = 0;
++/* Where the Microkit tool and libmicrokit put the IPC buffer of the PD's main thread */
++#define MAIN_IPCBUF ((seL4_IPCBuffer *)(seL4_UserVSpaceTop & ~0xfffUL))
++seL4_IPCBuffer *vmm_ipc_buffers[VMM_VCPU_SLOTS] = { [0] = MAIN_IPCBUF, [VMM_NO_VCPU] = MAIN_IPCBUF };
++
++struct x86_vcpu x86_vcpus[VMM_VCPU_SLOTS] = {
++    /* valid before vmm_smp_init() too: the single-VCPU paths use it from the start */
++    { .entry = &microkit_x86_vcpu_state, .allowed = true, .sipi_vector = -1 },
++};
++size_t x86_num_vcpus = 1;
++
++/* [1] 6.3.1 "External Interrupts" / AMD APM vol. 2 15.20: NMI is event type 2, vector 2; the
++ * VM-entry interruption-information field of VMX and EVENTINJ[31:0] of SVM share the layout. */
++#define EVENT_NMI (2u | (2u << 8) | (1u << 31))
++
++/* Build with -DDEBUG_SMP to trace INIT/SIPI and the first VM exits of a started VCPU. */
++#if defined(DEBUG_SMP)
++#define LOG_SMP(...) do{ printf("%s|SMP: ", microkit_name); printf(__VA_ARGS__); }while(0)
++#define DEBUG_SMP_FIRST_EXITS 40
++#else
++#define LOG_SMP(...) do{}while(0)
++#endif
++
++/* ---- the VMM lock: an atomic count and a notification, no system call when uncontended ---- */
++
++static bool vmm_lock_enabled;
++static int vmm_lock_count;
++
++void vmm_lock(void)
++{
++    if (!vmm_lock_enabled) {
++        return;
++    }
++    if (__atomic_fetch_add(&vmm_lock_count, 1, __ATOMIC_SEQ_CST) > 0) {
++        /* The raw system call: seL4_Wait() would copy the message registers into the IPC
++         * buffer, and the caller may not have read its VM-exit message yet. */
++        seL4_Word badge, info, mr0, mr1, mr2, mr3;
++        x64_sys_recv(seL4_SysWait, VMM_LOCK_NTFN_CAP, &badge, &info, &mr0, &mr1, &mr2, &mr3, 0);
++    }
++}
++
++void vmm_unlock(void)
++{
++    if (!vmm_lock_enabled) {
++        return;
++    }
++    if (__atomic_fetch_sub(&vmm_lock_count, 1, __ATOMIC_SEQ_CST) > 1) {
++        /* Someone is waiting, or about to: exactly one signal per waiter. */
++        seL4_Signal(VMM_LOCK_NTFN_CAP);
++    }
++}
++
++/* ---- requests between VCPUs ---- */
++
++void vmm_vcpu_kick(size_t v)
++{
++    if (v >= x86_num_vcpus || x86_num_vcpus == 1) {
++        return;
++    }
++    seL4_Signal(VMM_VCPU_NTFN_CAP(v));
++}
++
++void vmm_vcpu_post_init(size_t v)
++{
++    if (v >= x86_num_vcpus) {
++        return;
++    }
++    if (v == 0 || v == vmm_vcpu_self()) {
++        /* A reset of the boot VCPU (guest reboot through INIT) is not implemented. */
++        LOG_VMM_ERR("INIT for VCPU %lu from VCPU %u ignored\n", v, vmm_vcpu_self());
++        return;
++    }
++    LOG_SMP("VCPU %u sends INIT to VCPU %lu\n", vmm_vcpu_self(), v);
++    x86_vcpus[v].init_pending = true;
++    x86_vcpus[v].sipi_vector = -1;
++    vmm_vcpu_kick(v);
++}
++
++void vmm_vcpu_post_sipi(size_t v, uint8_t vector)
++{
++    if (v == 0 || v >= x86_num_vcpus || v == vmm_vcpu_self()) {
++        return;
++    }
++    LOG_SMP("VCPU %u sends SIPI 0x%x to VCPU %lu\n", vmm_vcpu_self(), vector, v);
++    x86_vcpus[v].sipi_vector = vector;
++    vmm_vcpu_kick(v);
++}
++
++void vmm_vcpu_post_nmi(size_t v)
++{
++    if (v >= x86_num_vcpus || x86_vcpus[v].wait_sipi) {
++        /* A processor in the wait-for-SIPI state does not take an NMI ([1] 9.4.4.1 / AMD APM
++         * vol. 2 16.5): left pending, it would hit the guest's real-mode trampoline. */
++        return;
++    }
++    x86_vcpus[v].nmi_pending = true;
++    vmm_vcpu_kick(v);
++}
++
++bool vmm_vcpu_set_allowed(size_t v, bool allowed)
++{
++    if (v == 0 || v >= x86_num_vcpus) {
++        return false;
++    }
++    x86_vcpus[v].allowed = allowed;
++    if (allowed) {
++        x86_vcpus[v].tsc_allowed = guest_time_tsc_now();
++    }
++    vmm_vcpu_kick(v);
++    return true;
++}
++
++bool vmm_vcpu_is_started(size_t v)
++{
++    return v < x86_num_vcpus && !x86_vcpus[v].wait_sipi;
++}
++
++static void vcpu_enter_wait_sipi(size_t v)
++{
++    struct x86_vcpu *c = &x86_vcpus[v];
++    /* [1] 11.4.7.3 "Local APIC State After It Receives an INIT Reset": all registers but the ID */
++    lapic_reset(v);
++    c->entry->is_on = seL4_False;
++    c->entry->irq_info = 0;
++    c->wait_sipi = true;
++    c->nmi_pending = false;
++}
++
++void vmm_vcpu_sync(void)
++{
++    size_t v = vmm_vcpu_self();
++    struct x86_vcpu *c = &x86_vcpus[v];
++
++    if (v != 0) {
++        if (c->init_pending) {
++            LOG_SMP("VCPU %lu: INIT, now waiting for a SIPI\n", v);
++            c->init_pending = false;
++            vcpu_enter_wait_sipi(v);
++        }
++        if (c->sipi_vector >= 0) {
++            int vector = c->sipi_vector;
++            c->sipi_vector = -1;
++            /* [1] 9.4.4.1: a SIPI is only accepted in the wait-for-SIPI state */
++            LOG_SMP("VCPU %lu: SIPI 0x%x, waiting %d, allowed %d\n", v, vector, c->wait_sipi, c->allowed);
++            if (c->wait_sipi && c->allowed) {
++                if (vcpu_set_up_sipi_state(vector)) {
++                    c->wait_sipi = false;
++                    c->starts++;
++                    c->tsc_sipi = guest_time_tsc_now();
++                    c->tsc_first_exit = 0;
++                    c->debug_exits = 0;
++                } else {
++                    LOG_VMM_ERR("VCPU %lu: could not set up the SIPI state\n", v);
++                }
++            }
++        }
++        if (!c->allowed && !c->wait_sipi) {
++            /* Taken away while the guest still uses it (it should have offlined the CPU and
++             * left it halted with interrupts off): stop it as an INIT would. */
++            LOG_VMM("VCPU %lu is no longer allowed: stopped\n", v);
++            vcpu_enter_wait_sipi(v);
++        }
++    }
++    if (c->wait_sipi) {
++        return;
++    }
++    if (c->nmi_pending && !vcpu_event_pending()) {
++        /* NMI blocking until IRET is not tracked (no vNMI): a second NMI can nest. */
++        c->nmi_pending = false;
++        vcpu_exit_inject_irq(EVENT_NMI);
++    }
++    lapic_sync();
++}
++
++/* ---- VCPU threads (guests with several VCPUs) ---- */
++
++static void vmm_vcpu_thread(void)
++{
++    size_t v = vmm_vcpu_self();
++    struct x86_vcpu *c = &x86_vcpus[v];
++
++    vmm_lock();
++    for (;;) {
++        vmm_vcpu_sync();
++        bool on = c->entry->is_on;
++        vmm_unlock();
++
++        seL4_Word badge = 0, info = 0;
++        if (on) {
++            /* As libmicrokit's x86_vcpu_resume(): RIP, the controls / intercepts and the event
++             * to inject go in and come back in MR0..MR2; on a VM exit MR3 is the exit reason
++             * and the rest of the message is in this thread's IPC buffer. */
++            seL4_Word reason = 0;
++            x64_sys_send_recv(seL4_SysVMEnter, 0, &badge, 0, &info, &c->entry->rip, &c->entry->prim_proc_ctl,
++                              &c->entry->irq_info, &reason, 0);
++            vmm_lock();
++            if (info == SEL4_VMENTER_RESULT_FAULT) {
++                seL4_SetMR(SEL4_VMENTER_CALL_EIP_MR, c->entry->rip);
++                seL4_SetMR(SEL4_VMENTER_CALL_CONTROL_PPC_MR, c->entry->prim_proc_ctl);
++                seL4_SetMR(SEL4_VMENTER_CALL_INTERRUPT_INFO_MR, c->entry->irq_info);
++                seL4_SetMR(SEL4_VMENTER_FAULT_REASON_MR, reason);
++                c->exits++;
++#if defined(DEBUG_SMP)
++                if (++c->debug_exits <= DEBUG_SMP_FIRST_EXITS) {
++                    LOG_SMP("VCPU %lu: exit %lu reason 0x%lx at RIP 0x%lx\n", v, c->debug_exits, reason, c->entry->rip);
++                }
++#endif
++                if (!c->tsc_first_exit) {
++                    c->tsc_first_exit = guest_time_tsc_now();
++                }
++                if (!fault_handle(v, microkit_msginfo_new(0, SEL4_VMENTER_NUM_FAULT_MSGS))) {
++                    c->entry->is_on = seL4_False;
++                }
++            } else {
++                c->kicks++;
++            }
++        } else {
++            /* Halted, waiting for a SIPI or not allowed: sleep until kicked. */
++            seL4_Word mr0, mr1, mr2, mr3;
++            x64_sys_recv(seL4_SysWait, VMM_VCPU_NTFN_CAP(v), &badge, &info, &mr0, &mr1, &mr2, &mr3, 0);
++            vmm_lock();
++            c->kicks++;
++        }
++    }
++}
++
++bool vmm_smp_init(size_t num_vcpus)
++{
++    if (num_vcpus == 0) {
++        num_vcpus = 1;
++    }
++    if (num_vcpus > GUEST_MAX_NUM_VCPUS) {
++        LOG_VMM_ERR("%lu VCPUs requested, libvmm is built for at most %lu (GUEST_MAX_NUM_VCPUS)\n", num_vcpus,
++                    GUEST_MAX_NUM_VCPUS);
++        return false;
++    }
++#if !defined(CONFIG_X86_SVM)
++    if (num_vcpus > 1) {
++        LOG_VMM_ERR("several VCPUs are only implemented for the AMD SVM backend\n");
++        return false;
++    }
++#endif
++    x86_num_vcpus = num_vcpus;
++    if (num_vcpus == 1) {
++        return true;
++    }
++    for (size_t v = 0; v < num_vcpus; v++) {
++        struct x86_vcpu *c = &x86_vcpus[v];
++        memset(c, 0, sizeof(*c));
++        c->entry = &c->thread_entry;
++        c->allowed = true;
++        /* VCPU 0 is the boot processor, the others start as after INIT */
++        c->wait_sipi = v != 0;
++        c->sipi_vector = -1;
++        if (v != 0) {
++            vmm_ipc_buffers[v] = (seL4_IPCBuffer *)VMM_VCPU_IPCBUF_VADDR(v);
++        }
++    }
++    return true;
++}
++
++bool vmm_smp_start_threads(void)
++{
++    if (x86_num_vcpus == 1) {
++        return true;
++    }
++    assert(vmm_vcpu_self() == 0);
++    vmm_lock_enabled = true;
++    /* From here on this thread is not VCPU 0 any more (it keeps its IPC buffer); the thread
++     * about to start is, with a buffer of its own. */
++    vmm_main_thread_vcpu = VMM_NO_VCPU;
++    vmm_ipc_buffers[0] = (seL4_IPCBuffer *)VMM_VCPU_IPCBUF_VADDR(0);
++    for (size_t v = 0; v < x86_num_vcpus; v++) {
++        seL4_UserContext ctx;
++        memset(&ctx, 0, sizeof(ctx));
++        ctx.rip = (seL4_Word)vmm_vcpu_thread;
++        /* as after a call: the stack pointer is 8 below a 16-byte boundary */
++        ctx.rsp = (seL4_Word)vmm_vcpu_stacks + (v + 1) * VMM_VCPU_STACK_SIZE - 8;
++        ctx.rflags = 0x202;
++        seL4_Error err = seL4_TCB_WriteRegisters(BASE_VM_TCB_CAP + v, seL4_True, 0,
++                                                 sizeof(ctx) / sizeof(seL4_Word), &ctx);
++        if (err != seL4_NoError) {
++            LOG_VMM_ERR("could not start the thread of VCPU %lu: error %d (is the system built with %lu VCPUs?)\n",
++                        v, (int)err, x86_num_vcpus);
++            return false;
++        }
++    }
++    vmm_lock();
++    LOG_VMM("%lu VCPUs, one thread each: VCPU 0 runs, %lu wait for a SIPI\n", x86_num_vcpus, x86_num_vcpus - 1);
++    vmm_unlock();
++    return true;
++}
++
++#if !defined(CONFIG_X86_SVM)
++/* Intel VMX: only one VCPU so far (vmm_smp_init() refuses more). */
++bool vcpu_set_up_sipi_state(uint8_t vector)
++{
++    return false;
++}
++
++bool vcpu_event_pending(void)
++{
++    return microkit_x86_vcpu_state.irq_info & BIT(31);
++}
++#endif
+diff --git a/src/arch/x86_64/svm.c b/src/arch/x86_64/svm.c
+index 609a8db..316edab 100644
+--- a/src/arch/x86_64/svm.c
++++ b/src/arch/x86_64/svm.c
+@@ -39,10 +39,15 @@
+ #include <libvmm/arch/x86_64/svm.h>
+ #include <libvmm/arch/x86_64/fault.h>
+ #include <libvmm/arch/x86_64/instruction.h>
++#include <libvmm/arch/x86_64/smp.h>
+ #include <sel4/arch/vmenter.h>
+ #include <sddf/util/printf.h>
+ 
+-#define VCPU_CAP (BASE_VCPU_CAP + GUEST_BOOT_VCPU_ID)
++/* Everything here acts on the current VCPU, i.e. the VCPU of the calling thread (smp.h): only
++ * its own thread invokes a VCPU object and uses its VM-exit state. */
++#define VCPU_CAP (BASE_VCPU_CAP + vmm_vcpu_self())
++/* RIP, intercepts and EVENTINJ of the next VMEnter, and "is on" (libmicrokit's state for VCPU 0) */
++#define microkit_x86_vcpu_state (*x86_vcpu_entry())
+ 
+ /* State of the VM exit being handled (valid between vcpu_cache_exit_state() and
+  * vcpu_exit_prepare_resume()). Outside of it (in notified()) the guest is stopped, and what is
+@@ -73,12 +78,18 @@ struct svm_exit_state {
+     uint64_t cr0, cr4, efer, rsp;
+ };
+ 
+-static struct svm_exit_state ex;
++struct svm_vcpu {
++    struct svm_exit_state ex;
++    /* INT_CTL as last written by us: V_IRQ is set only while an interrupt window is open. */
++    uint64_t int_ctl;
++    /* The guest executed HLT and waits for an interrupt: the VCPU is off until one is injected. */
++    bool halted;
++};
+ 
+-/* INT_CTL as last written by us: V_IRQ is set only while an interrupt window is open. */
+-static uint64_t svm_int_ctl;
+-/* The guest executed HLT and waits for an interrupt: the VCPU is off until one is injected. */
+-static bool svm_halted;
++static struct svm_vcpu svm_vcpus[VMM_VCPU_SLOTS];
++#define ex (svm_vcpus[vmm_vcpu_self()].ex)
++#define svm_int_ctl (svm_vcpus[vmm_vcpu_self()].int_ctl)
++#define svm_halted (svm_vcpus[vmm_vcpu_self()].halted)
+ /* Interrupts and exceptions handed to the guest, by vector (for the VMM's statistics) */
+ uint64_t svm_injected[256];
+ 
+@@ -219,6 +230,11 @@ bool guest_in_64_bits(void)
+ int svm_fetch_insn(uint8_t *buf, int len)
+ {
+     uint64_t rip = ex.valid ? ex.rip : microkit_x86_vcpu_state.rip;
++    if (!guest_in_64_bits()) {
++        /* Real and protected mode (a VCPU started by a SIPI runs the guest's trampoline in
++         * them): the linear address is CS.base + IP. */
++        rip += svm_vmcb_read(SEL4_SVM_VMCB_SEG_BASE(SEL4_SVM_SEG_CS));
++    }
+     int got = 0;
+     while (got < len) {
+         uint64_t gpa;
+@@ -349,17 +365,86 @@ bool guest_start_long_mode(uint64_t kernel_rip, uint64_t cr3, uint64_t gdt_gpa,
+     }
+ 
+     /* Linux expects the GPA of the "zero page" in RSI, etc. */
+-    microkit_vcpu_x86_write_regs(GUEST_BOOT_VCPU_ID, initial_regs);
++    microkit_vcpu_x86_write_regs(vmm_vcpu_self(), initial_regs);
+ 
+     LOG_VMM("starting guest in long mode at 0x%lx (AMD SVM)\n", kernel_rip);
+     microkit_x86_vcpu_state.rip = kernel_rip;
+     microkit_x86_vcpu_state.prim_proc_ctl = SVM_VMM_INTERCEPTS;
+     microkit_x86_vcpu_state.irq_info = 0;
+     svm_halted = false;
+-    microkit_vcpu_x86_on();
++    microkit_x86_vcpu_state.is_on = seL4_True;
++
++    /* A guest with several VCPUs: from here on every VCPU has its own thread (this one was
++     * VCPU 0 until now); the others wait for the guest's INIT + SIPI. */
++    return vmm_smp_start_threads();
++}
++
++/* [1] 14.1.3 "Processor Initialization State" and the INIT-SIPI-SIPI sequence of the MP
++ * specification: the state of an application processor that received INIT and then a SIPI with
++ * this vector. Real mode with nested paging needs nothing special on SVM. Model-specific
++ * registers and the FPU state survive INIT. */
++#define SVM_ATTR_CODE16 0x09b /* present, execute/read accessed, 16-bit */
++#define SVM_ATTR_DATA16 0x093 /* present, read/write accessed, 16-bit */
++#define SVM_ATTR_LDT    0x082
++#define SVM_ATTR_TSS16  0x08b /* busy TSS; type 3 (16-bit busy) is not accepted by VMRUN */
++
++bool vcpu_set_up_sipi_state(uint8_t vector)
++{
++    assert(!ex.valid);
++    if (!svm_set_check(SEL4_SVM_VMCB_CR0, CR0_RESET, "CR0") ||
++        !svm_set_check(SEL4_SVM_VMCB_CR3, 0, "CR3") ||
++        !svm_set_check(SEL4_SVM_VMCB_CR4, 0, "CR4") ||
++        !svm_set_check(SEL4_SVM_VMCB_EFER, SVM_EFER_SVME, "EFER")) {
++        return false;
++    }
++    svm_vmcb_write(SEL4_SVM_VMCB_CR2, 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_RFLAGS, RFLAGS_DEFAULT);
++    svm_vmcb_write(SEL4_SVM_VMCB_RSP, 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_DR7, 0x400);
++    svm_vmcb_write(SEL4_SVM_VMCB_DR6, 0xffff0ff0);
++    svm_vmcb_write(SEL4_SVM_VMCB_CPL, 0);
++
++    svm_set_seg(SEL4_SVM_SEG_CS, (uint16_t)vector << 8, SVM_ATTR_CODE16, 0xffff, (uint64_t)vector << 12);
++    svm_set_seg(SEL4_SVM_SEG_DS, 0, SVM_ATTR_DATA16, 0xffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_ES, 0, SVM_ATTR_DATA16, 0xffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_SS, 0, SVM_ATTR_DATA16, 0xffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_FS, 0, SVM_ATTR_DATA16, 0xffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_GS, 0, SVM_ATTR_DATA16, 0xffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_LDTR, 0, SVM_ATTR_LDT, 0xffff, 0);
++    svm_set_seg(SEL4_SVM_SEG_TR, 0, SVM_ATTR_TSS16, 0xffff, 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_BASE(SEL4_SVM_SEG_GDTR), 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_LIMIT(SEL4_SVM_SEG_GDTR), 0xffff);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_BASE(SEL4_SVM_SEG_IDTR), 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_SEG_LIMIT(SEL4_SVM_SEG_IDTR), 0xffff);
++
++    svm_vmcb_write(SEL4_SVM_VMCB_INTERCEPT_CR, SVM_VMM_CR_INTERCEPTS);
++    svm_vmcb_write(SEL4_SVM_VMCB_INTERCEPT_EXC, 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_INTERCEPT_MISC2, 0);
++    svm_vmcb_write(SEL4_SVM_VMCB_TSC_OFFSET, 0);
++    svm_int_ctl = 0;
++    svm_vmcb_write(SEL4_SVM_VMCB_INT_CTL, svm_int_ctl);
++    svm_vmcb_write(SEL4_SVM_VMCB_INT_STATE, 0);
++
++    /* EDX = processor signature, the other general-purpose registers 0 */
++    seL4_VCPUContext regs;
++    memset(&regs, 0, sizeof(regs));
++    regs.edx = 0x600;
++    microkit_vcpu_x86_write_regs(vmm_vcpu_self(), &regs);
++    memset(svm_guest_dr, 0, sizeof(svm_guest_dr));
++
++    microkit_x86_vcpu_state.rip = 0;
++    microkit_x86_vcpu_state.prim_proc_ctl = SVM_VMM_INTERCEPTS;
++    microkit_x86_vcpu_state.irq_info = 0;
++    svm_halted = false;
++    microkit_x86_vcpu_state.is_on = seL4_True;
+     return true;
+ }
+ 
++bool vcpu_event_pending(void)
++{
++    return vcpu_exit_get_irq_raw() & SEL4_SVM_EVENT_VALID;
++}
++
+ bool guest_start_reset_state(void)
+ {
+     return vcpu_set_up_reset_state();
+@@ -418,7 +503,7 @@ static void svm_wake(void)
+ {
+     if (svm_halted) {
+         svm_halted = false;
+-        microkit_vcpu_x86_on();
++        microkit_x86_vcpu_state.is_on = seL4_True;
+     }
+ }
+ 
+@@ -535,7 +620,7 @@ void vcpu_exit_prepare_resume(uint64_t rip_additive)
+         ex.int_state = 0;
+     }
+     if (memcmp(&ex.vctx, &ex.vctx_at_exit, sizeof(ex.vctx)) != 0) {
+-        microkit_vcpu_x86_write_regs(GUEST_BOOT_VCPU_ID, &ex.vctx);
++        microkit_vcpu_x86_write_regs(vmm_vcpu_self(), &ex.vctx);
+     }
+     if (ex.int_state != ex.int_state_at_exit) {
+         svm_vmcb_write(SEL4_SVM_VMCB_INT_STATE, ex.int_state);
+@@ -576,7 +661,7 @@ void svm_vcpu_halt(void)
+         return;
+     }
+     svm_halted = true;
+-    microkit_vcpu_x86_off();
++    microkit_x86_vcpu_state.is_on = seL4_False;
+ }
+ 
+ bool svm_vcpu_is_halted(void)
+@@ -586,7 +671,7 @@ bool svm_vcpu_is_halted(void)
+ 
+ /* ---- complete VCPU state (snapshots) ---- */
+ 
+-uint64_t svm_guest_dr[4];
++uint64_t svm_guest_dr_all[VMM_VCPU_SLOTS][4];
+ 
+ #define SEG_FIELDS(n) SEL4_SVM_VMCB_SEG_SELECTOR(n), SEL4_SVM_VMCB_SEG_ATTRIB(n), SEL4_SVM_VMCB_SEG_LIMIT(n), \
+                       SEL4_SVM_VMCB_SEG_BASE(n)
+@@ -665,18 +750,14 @@ bool svm_vcpu_restore(const struct svm_vcpu_snapshot *s)
+     for (int i = 0; i < SVM_SNAPSHOT_NUM_FIELDS; i++) {
+         svm_vmcb_write(svm_snapshot_fields[i], s->vmcb[i]);
+     }
+-    microkit_vcpu_x86_write_regs(GUEST_BOOT_VCPU_ID, (seL4_VCPUContext *)&s->gprs);
++    microkit_vcpu_x86_write_regs(vmm_vcpu_self(), (seL4_VCPUContext *)&s->gprs);
+     microkit_x86_vcpu_state.rip = s->rip;
+     microkit_x86_vcpu_state.prim_proc_ctl = s->intercepts;
+     microkit_x86_vcpu_state.irq_info = s->eventinj;
+     memcpy(svm_guest_dr, s->dr, sizeof(svm_guest_dr));
+     svm_int_ctl = s->int_ctl_vmm;
+     svm_halted = s->halted;
+-    if (svm_halted) {
+-        microkit_vcpu_x86_off();
+-    } else {
+-        microkit_vcpu_x86_on();
+-    }
++    microkit_x86_vcpu_state.is_on = svm_halted ? seL4_False : seL4_True;
+     return true;
+ }
+ 
+diff --git a/src/arch/x86_64/virq.c b/src/arch/x86_64/virq.c
+index f2b0c6c..5c7514a 100644
+--- a/src/arch/x86_64/virq.c
++++ b/src/arch/x86_64/virq.c
+@@ -9,6 +9,7 @@
+ #include <libvmm/virq.h>
+ #include <libvmm/arch/x86_64/apic.h>
+ #include <libvmm/arch/x86_64/linux.h>
++#include <libvmm/arch/x86_64/smp.h>
+ 
+ /* Documents referenced:
+  * 1. Intel® 64 and IA-32 Architectures Software Developer’s Manual
+@@ -37,20 +38,10 @@ bool virq_controller_init(uintptr_t apicv_hva)
+     guest_apicv_hva = apicv_hva;
+ #endif
+ 
+-    // [1] "12.4.8 Local APIC Version Register"
+-    // "For processors based on the Nehalem microarchitecture (which has 7 LVT entries) and onward, the value returned is 6."
+-    lapic_write_reg(REG_LAPIC_REV, (uint32_t)0x10 | (uint32_t)6 << 16);
+-    // [1] "Figure 12-23. Spurious-Interrupt Vector Register (SVR)"
+-    lapic_write_reg(REG_LAPIC_SVR, (uint32_t)0xff); // reset value
+-    // [1] "Figure 12-8. Local Vector Table (LVT)"
+-    // LVT Timer Register
+-    lapic_write_reg(REG_LAPIC_TIMER, 0x10000); // reset value, masked.
+-    // [1] "Figure 12-8. Local Vector Table (LVT)"
+-    // "Specifies interrupt delivery when an interrupt is signaled at the LINT0 pin"
+-    lapic_write_reg(REG_LAPIC_LVT_LINT0, 0x10000); // reset value
+-    lapic_write_reg(REG_LAPIC_LVT_LINT1, 0x10000); // reset value
+-    // [1] "Figure 12-14. Destination Format Register (DFR)"
+-    lapic_write_reg(REG_LAPIC_DFR, 0xffffffff); // reset value
++    /* One local APIC per VCPU, in its reset state (apic.c) */
++    for (size_t v = 0; v < x86_num_vcpus; v++) {
++        lapic_reset(v);
++    }
+ 
+     LOG_VMM("initialising I/O APIC\n");
+     // [2] default value for the Intel 82093AA IOAPIC.
+diff --git a/vmm.mk b/vmm.mk
+index aeead43..863ae90 100644
+--- a/vmm.mk
++++ b/vmm.mk
+@@ -47,7 +47,8 @@ X86_64_FILES = src/arch/x86_64/fault.c \
+ 			   src/arch/x86_64/mtrr.c \
+ 			   src/arch/x86_64/machine_check.c \
+ 			   src/arch/x86_64/svm.c \
+-			   src/arch/x86_64/svm_fault.c
++			   src/arch/x86_64/svm_fault.c \
++			   src/arch/x86_64/smp.c
+ 
+ # VIRTIO MMIO and PCI depends on sddf
+ ifeq ($(strip $(SDDF)),)
+@@ -56,6 +57,13 @@ endif
+ 
+ LIBVMM_CFLAGS = $(CFLAGS)
+ 
++# x86: the VMM may have one thread per VCPU, each with its own IPC buffer. This header must
++# come before any seL4 header in every file of libvmm and of the VMM itself (see the header).
++ifeq ($(ARCH),x86_64)
++LIBVMM_SMP_CFLAGS := -include $(LIBVMM_DIR)/include/libvmm/arch/x86_64/smp_ipc.h
++LIBVMM_CFLAGS += $(LIBVMM_SMP_CFLAGS)
++endif
++
+ # we need ${SDDF} for virtIO; we need ${LIBVMM} for all
+ # the libvmm api interfaces
+ ifeq ($(findstring ${SDDF}/include, ${CFLAGS}),)

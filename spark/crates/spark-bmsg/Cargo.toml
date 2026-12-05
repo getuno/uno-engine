@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-bmsg"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark broker <-> cell manager interface inside a seL4 cell system (docs/NET_PHASE2.md §4): shared-memory rings whose two sides do not trust each other, fixed-format messages, and the broker's translation of spark-proto frames into them"
+
+[features]
+default = []
+# The broker's half: assembling spark-proto frames from a byte stream and turning them into
+# fixed-format messages. The manager builds without it (it never decodes a frame from outside).
+proto = ["dep:spark-proto", "dep:postcard"]
+# The broker's core for a session with streams (docs/CONTROL_CHANNEL.md §5.6): the frames of many
+# streams of `spark-link`'s multiplexer to the one manager and its answers back to their streams.
+streams = ["proto", "dep:spark-link"]
+# The manager's bookkeeping of a cell's fetch whose bodies go in parts (GAPS S4, `relay`).
+relay = []
+
+[dependencies]
+spark-proto = { path = "../spark-proto", optional = true }
+postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
+spark-link = { path = "../spark-link", optional = true }

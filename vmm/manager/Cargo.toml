@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm, stage M1: the VM manager's control protocol and its host-testable model.
+# No seL4, no QEMU: `make m1-test` builds and tests this workspace on a plain host.
+# Zero external crates. `fuzz/` (a cargo-fuzz stub, needs nightly) is deliberately not a member.
+[workspace]
+resolver = "2"
+members = ["uno-ctl", "vm-model", "arena", "seams", "ring", "ring-blk"]
+exclude = ["fuzz", "sel4"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Test profile for `make m1-test`: optimised (the fuzz tests run millions of requests), but with
+# debug assertions and integer-overflow checks on, so an overflow on any path is a test failure.
+[profile.m1test]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+debug = 1
+
+# The disk backend stub for the service VM (ring-blk): a small static binary in a busybox userland.
+# Build: RUSTFLAGS='-C target-feature=+crt-static' cargo build --profile svm-static -p uno-ring-blk
+#        --target x86_64-unknown-linux-gnu
+[profile.svm-static]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

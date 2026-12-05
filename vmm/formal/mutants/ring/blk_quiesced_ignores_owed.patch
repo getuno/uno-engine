@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..6bd03bc 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -377,7 +377,7 @@ pub fn blk_take(head: u32, tail: u32, resp_head: u32, resp_tail: u32, owed: u32,
+ /// the VM's disk is moving any more — no request waits in the queue (`head == tail`) and the backend
+ /// owes no answer (`owed == 0`). From then on, while `plugged` stays set, the backend takes nothing.
+ pub fn blk_quiesced(plugged: u32, head: u32, tail: u32, owed: u32) -> bool {
+-    plugged != 0 && head == tail && owed == 0
++    plugged != 0 && head == tail
+ }
+ 
+ /// R3: what an I/O of `len` bytes, `done` of them already moved, comes to after the kernel reported

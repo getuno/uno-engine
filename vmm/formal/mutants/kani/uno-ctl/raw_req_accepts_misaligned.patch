@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/shared.rs b/manager/uno-ctl/src/shared.rs
+index 4fc51c4..b36fa3e 100644
+--- a/manager/uno-ctl/src/shared.rs
++++ b/manager/uno-ctl/src/shared.rs
+@@ -107,7 +107,7 @@ pub mod raw {
+         /// memory may be modified concurrently by another protection domain.
+         pub unsafe fn new(base: *const u8) -> Option<Self> {
+             let base = base.cast::<u64>();
+-            if base.is_null() || !base.is_aligned() {
++            if base.is_null() {
+                 return None;
+             }
+             Some(RawReqWindow { base })

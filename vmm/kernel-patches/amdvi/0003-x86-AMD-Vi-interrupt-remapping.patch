@@ -1,0 +1,680 @@
+From d6410fa2601815769cd84f7728c763a387d2da34 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 02:06:48 +0000
+Subject: [PATCH] x86/AMD-Vi: interrupt remapping
+
+Without interrupt remapping any device can send any vector to any CPU
+with an MSI (or a DMA write to the interrupt address range), whatever
+IRQ handler capabilities exist. With KernelAMDVi the IOMMU now remaps
+interrupts:
+
+- every device starts refused: device table entry IV=1, IntCtl=abort,
+  no table, the INIT/ExtInt/NMI/LINT pass bits 0;
+- issuing an IRQ handler for an MSI of bus/dev/fun (GetMSI) or for an
+  IOAPIC pin (GetIOAPIC; the IOAPIC's bus/dev/fun comes from the IVRS
+  special device entry matching its MADT ID) gives that source a 128-bit
+  (GAEn) remapping table of 512 entries from a pool set aside at boot
+  (KernelAMDViIntRemapTables) and enables entry v = the IRQ's vector:
+  vector v, fixed, the boot CPU. Index = vector, so devices and drivers
+  send what they send today;
+- deleting the handler removes the entry; a source without entries
+  returns its table and goes back to refused;
+- the checks that can fail (no IOMMU remapping, IOAPIC not in the IVRS,
+  pool empty) are made at decode time.
+
+Masking an IRQ at delivery does not touch the entry: an entry with
+RemapEn=0 discards interrupts instead of holding them.
+
+Other configurations are not changed: object/interrupt.c gets one macro
+on a comment line and one on an empty line, both empty without
+KernelAMDVi; the headers are appended to.
+---
+ include/arch/x86/arch/object/interrupt.h   |  13 +
+ include/plat/pc99/plat/machine/amd-vi.h    |  60 +++++
+ include/plat/pc99/plat/machine/interrupt.h |  13 +
+ src/arch/x86/config.cmake                  |   5 +
+ src/arch/x86/object/interrupt.c            |   4 +-
+ src/plat/pc99/machine/acpi.c               |  64 +++++
+ src/plat/pc99/machine/amd-vi.c             | 300 ++++++++++++++++++++-
+ 7 files changed, 455 insertions(+), 4 deletions(-)
+
+diff --git a/include/arch/x86/arch/object/interrupt.h b/include/arch/x86/arch/object/interrupt.h
+index 5667b76..e7a3535 100644
+--- a/include/arch/x86/arch/object/interrupt.h
++++ b/include/arch/x86/arch/object/interrupt.h
+@@ -16,3 +16,16 @@ exception_t Arch_decodeIRQControlInvocation(word_t invLabel, word_t length,
+ void Arch_irqStateInit(void);
+ exception_t Arch_checkIRQ(word_t irq_w);
+ 
++
++/* uno-vmm: decode-time checks of the IOMMU for IRQControl GetMSI / GetIOAPIC. Each is used
++ * on one line of object/interrupt.c, where it is empty in kernels without AMD-Vi. */
++#ifdef CONFIG_AMD_VI
++#include <plat/machine/amd-vi.h>
++#define X86_IRQ_DECODE_MSI(bus, dev, func) { exception_t amdvi_status = amdvi_decode_msi(bus, dev, func); \
++        if (amdvi_status != EXCEPTION_NONE) { return amdvi_status; } }
++#define X86_IRQ_DECODE_IOAPIC(ioapic) { exception_t amdvi_status = amdvi_decode_ioapic(ioapic); \
++        if (amdvi_status != EXCEPTION_NONE) { return amdvi_status; } }
++#else
++#define X86_IRQ_DECODE_MSI(bus, dev, func)
++#define X86_IRQ_DECODE_IOAPIC(ioapic)
++#endif
+diff --git a/include/plat/pc99/plat/machine/amd-vi.h b/include/plat/pc99/plat/machine/amd-vi.h
+index 1c20fc5..1ac9f23 100644
+--- a/include/plat/pc99/plat/machine/amd-vi.h
++++ b/include/plat/pc99/plat/machine/amd-vi.h
+@@ -21,6 +21,7 @@
+ #ifdef CONFIG_AMD_VI
+ 
+ #include <types.h>
++#include <api/failures.h>
+ #include <plat/machine/acpi.h>
+ 
+ /* IOMMU units we drive. EPYC has one per PCI root complex (4 per socket). */
+@@ -94,6 +95,42 @@ compile_assert(amdvi_dte_size, sizeof(amdvi_dte_t) == 32)
+  * unit supports it (EFR[HATS] names the maximum, never less than 4 levels). */
+ #define AMDVI_IOPT_LEVELS           4
+ 
++/* Interrupt remapping. Device table entry, bits 191:128 (w[2]): */
++#define AMDVI_DTE2_IV               BIT(0)  /* interrupt fields valid: without it interrupts pass unremapped */
++#define AMDVI_DTE2_INT_TAB_LEN(n)   ((uint64_t)(n) << 1) /* log2 of the number of table entries */
++#define AMDVI_DTE2_INT_TAB_ADDR(e)  ((e) & 0x000fffffffffffc0ull)
++#define AMDVI_DTE2_INT_CTL_ABORT    (0ull << 60) /* fixed and arbitrated interrupts are refused */
++#define AMDVI_DTE2_INT_CTL_REMAP    (2ull << 60) /* ... are remapped through the table */
++/* Bits 56 (INIT), 57 (ExtInt), 58 (NMI), 62 (LINT0), 63 (LINT1) would let these interrupts
++ * of the device pass untranslated; they are always 0. */
++
++/* The interrupt remapping table (IRT) of a device: 128-bit entries (Control[GAEn]), indexed
++ * by bits 10:0 of the MSI data. 512 entries, the most AMD hardware supports (Linux uses the
++ * same number): indexes 0-255 are the vectors, 256-511 are what a device reaches by setting
++ * delivery mode "arbitrated" (MSI data bit 8). Those stay zero, refused, and no index that
++ * a fixed or arbitrated MSI can carry falls outside the table. */
++#define AMDVI_IRT_LEN_LOG2          9
++#define AMDVI_IRT_ENTRIES           BIT(AMDVI_IRT_LEN_LOG2)
++#define AMDVI_IRT_BYTES             (AMDVI_IRT_ENTRIES * 16)
++#define AMDVI_IRT_PAGES             (AMDVI_IRT_BYTES >> seL4_PageBits)
++/* tables in the pool set aside at boot (KernelAMDViIntRemapTables): one per device that
++ * holds an interrupt, the IOAPIC included */
++#define AMDVI_IRT_TABLES            CONFIG_AMD_VI_IRT_TABLES
++#define AMDVI_IRTE_REMAP_EN         BIT(0)  /* word 0 */
++#define AMDVI_IRTE_DEST(apic_id)    ((uint64_t)((apic_id) & 0xffffff) << 8) /* word 0, physical mode */
++#define AMDVI_IRTE_VECTOR(v)        ((uint64_t)((v) & 0xff))                /* word 1 */
++
++#define AMDVI_EFR_GA_SUP            BIT(7)  /* 128-bit IRT entries supported */
++#define AMDVI_CTL_GA_EN             BIT(17) /* use them */
++
++/* IVHD device entry "special device" (type 48h): IOAPIC (variety 1) or HPET (variety 2),
++ * named by its ACPI handle (the IOAPIC ID in the MADT), and the bus/dev/fun its interrupt
++ * messages carry */
++#define AMDVI_MAX_SPECIAL           16
++#define AMDVI_SPECIAL_IOAPIC        1
++#define AMDVI_SPECIAL_HPET          2
++#define AMDVI_MAX_IOAPICS           8
++
+ /* What acpi_ivrs_scan found in the IVRS table */
+ typedef struct amdvi_ivrs_unit {
+     paddr_t  base;       /* MMIO base */
+@@ -102,10 +139,21 @@ typedef struct amdvi_ivrs_unit {
+     uint8_t  ivhd_flags;
+ } amdvi_ivrs_unit_t;
+ 
++typedef struct amdvi_ivrs_special {
++    uint8_t  variety;
++    uint8_t  handle;
++    uint16_t device;
++} amdvi_ivrs_special_t;
++
+ typedef struct amdvi_ivrs {
+     uint32_t num_units;
+     uint32_t num_ivmd;   /* unity-mapped ranges asked for by the firmware; not honoured */
+     amdvi_ivrs_unit_t unit[AMDVI_MAX_UNITS];
++    uint32_t num_special;
++    amdvi_ivrs_special_t special[AMDVI_MAX_SPECIAL];
++    /* IOAPIC IDs from the MADT, in the order the kernel numbers the IOAPICs (acpi_madt_scan) */
++    uint32_t num_ioapic;
++    uint8_t ioapic_id[AMDVI_MAX_IOAPICS];
+ } amdvi_ivrs_t;
+ 
+ extern amdvi_ivrs_t amdvi_ivrs;
+@@ -130,6 +178,18 @@ void amdvi_flush(word_t device, word_t io_address, bool_t all);
+  * *overflow: a log was full and events were lost. */
+ bool_t amdvi_read_event(word_t *unit, uint64_t *lo, uint64_t *hi, bool_t *overflow);
+ 
++/* Interrupt remapping. Every device starts with its interrupts refused. An IRQ handler
++ * issued for an MSI of bus/dev/fun, or for an IOAPIC pin, enables one entry of that device's
++ * (or that IOAPIC's) table: index = vector = the IRQ's vector, delivered to the boot CPU.
++ * The entry is removed when the IRQ becomes inactive (handler deleted).
++ * Decode time: can a handler for this source be issued (returns a syscall error if not)? */
++exception_t amdvi_decode_msi(word_t bus, word_t dev, word_t func);
++exception_t amdvi_decode_ioapic(word_t ioapic);
++/* Called after every maskInterrupt (plat/machine/interrupt.h): unmasking an active IRQ that
++ * has no entry yet creates it, masking an IRQ that is no longer active removes it. Masking
++ * an active IRQ (at delivery) changes nothing: see the design notes in amd-vi.c. */
++void amdvi_mask_interrupt(bool_t disable, word_t irq);
++
+ #define vtd_get_n_paging    amdvi_get_n_paging
+ #define vtd_init_num_iopts  amdvi_init_num_iopts
+ #define vtd_init            amdvi_init
+diff --git a/include/plat/pc99/plat/machine/interrupt.h b/include/plat/pc99/plat/machine/interrupt.h
+index 3d4fb93..8fcedd2 100644
+--- a/include/plat/pc99/plat/machine/interrupt.h
++++ b/include/plat/pc99/plat/machine/interrupt.h
+@@ -146,3 +146,16 @@ static inline void maskInterrupt(bool_t disable, irq_t irq)
+     }
+ }
+ 
++
++#ifdef CONFIG_AMD_VI
++/* uno-vmm: with AMD-Vi interrupt remapping, the IOMMU's table entry of an IRQ's source is
++ * created when the IRQ is issued and removed when it becomes inactive. Both pass through
++ * maskInterrupt (setIRQState), which therefore also tells the IOMMU driver. Defined here,
++ * after the function, so that no line above moves. */
++static inline void amdvi_maskInterrupt(bool_t disable, irq_t irq)
++{
++    (maskInterrupt)(disable, irq);
++    amdvi_mask_interrupt(disable, irq);
++}
++#define maskInterrupt amdvi_maskInterrupt
++#endif
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index 689fa78..a1e5f23 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -88,6 +88,11 @@ config_option(KernelIOMMU IOMMU "IOMMU support for VT-d enabled chipset" DEFAULT
+ config_option(KernelAMDVi AMD_VI "AMD-Vi (AMD I/O Virtualization Technology) backend for the IOMMU"
+               DEFAULT OFF
+               DEPENDS "KernelSel4ArchX86_64;KernelIOMMU;NOT KernelVerificationBuild")
++config_string(KernelAMDViIntRemapTables AMD_VI_IRT_TABLES
++              "AMD-Vi interrupt remapping: number of tables (8 KiB each, allocated at boot). One is \
++              used by every device that holds an IRQ handler (MSI), and one by each IOAPIC."
++              DEFAULT 32
++              DEPENDS "KernelAMDVi" UNDEF_DISABLED UNQUOTE)
+ 
+ config_string(
+   KernelMaxRMRREntries MAX_RMRR_ENTRIES
+diff --git a/src/arch/x86/object/interrupt.c b/src/arch/x86/object/interrupt.c
+index 464591e..e2c5af7 100644
+--- a/src/arch/x86/object/interrupt.c
++++ b/src/arch/x86/object/interrupt.c
+@@ -140,7 +140,7 @@ exception_t Arch_decodeIRQControlInvocation(word_t invLabel, word_t length, cte_
+         if (status != EXCEPTION_NONE) {
+             return status;
+         }
+-
++        X86_IRQ_DECODE_IOAPIC(ioapic)
+         setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
+         return invokeIssueIRQHandlerIOAPIC(irq, ioapic, pin, level, polarity, vector, destSlot, srcSlot);
+     }
+@@ -151,7 +151,7 @@ exception_t Arch_decodeIRQControlInvocation(word_t invLabel, word_t length, cte_
+         word_t pci_func = getSyscallArg(4, buffer);
+         word_t handle = getSyscallArg(5, buffer);
+         x86_irq_state_t irqState;
+-        /* until we support msi interrupt remapping through vt-d we ignore the
++        X86_IRQ_DECODE_MSI(pci_bus, pci_dev, pci_func) /* until we support msi interrupt remapping through vt-d we ignore the
+          * vector and trust the user */
+ 
+         if (pci_bus > PCI_BUS_MAX) {
+diff --git a/src/plat/pc99/machine/acpi.c b/src/plat/pc99/machine/acpi.c
+index 41f7045..b959f56 100644
+--- a/src/plat/pc99/machine/acpi.c
++++ b/src/plat/pc99/machine/acpi.c
+@@ -629,6 +629,63 @@ enum acpi_ivrs_block_type {
+ 
+ const char acpi_str_ivrs[] = {'I', 'V', 'R', 'S', 0};
+ 
++/* The IOAPIC IDs of the MADT, in the order acpi_madt_scan numbers the IOAPICs (the IVRS
++ * names an IOAPIC by this ID) */
++BOOT_CODE static void acpi_ivrs_madt_ioapics(acpi_madt_t *madt)
++{
++    acpi_madt_header_t *h = (acpi_madt_header_t *)(madt + 1);
++
++    while ((char *)h < (char *)madt + madt->header.length) {
++        if (h->length == 0) {
++            break;
++        }
++        if (h->type == MADT_IOAPIC && h->length >= sizeof(acpi_madt_ioapic_t) &&
++            amdvi_ivrs.num_ioapic < MIN(CONFIG_MAX_NUM_IOAPIC, AMDVI_MAX_IOAPICS)) {
++            amdvi_ivrs.ioapic_id[amdvi_ivrs.num_ioapic++] = ((acpi_madt_ioapic_t *)h)->ioapic_id;
++        }
++        h = (acpi_madt_header_t *)((char *)h + h->length);
++    }
++}
++
++/* The device entries of an IVHD block: we keep the special devices (type 48h), which give
++ * the bus/dev/fun of the interrupt messages of each IOAPIC and HPET. Entry lengths as in
++ * the specification: types below 80h are 4 << (type >> 6) bytes, F0h (ACPI HID) has its
++ * length at offset 21; anything else ends the walk. */
++BOOT_CODE static void acpi_ivrs_ivhd_entries(acpi_ivrs_block_t *b)
++{
++    uint8_t *e = (uint8_t *)b + (b->type == IVRS_IVHD_10 ? 24 : 40);
++    uint8_t *end = (uint8_t *)b + b->length;
++
++    while (e + 4 <= end) {
++        word_t len = e[0] < 0x80 ? 4ul << (e[0] >> 6) : (e[0] == 0xf0 && e + 22 <= end) ? 22ul + e[21] : 0;
++        word_t i;
++
++        if (len == 0 || e + len > end) {
++            break;
++        }
++        if (e[0] == 0x48) {
++            uint8_t handle = e[4];
++            uint16_t device = e[5] | (e[6] << 8);
++            uint8_t variety = e[7];
++
++            for (i = 0; i < amdvi_ivrs.num_special &&
++                 (amdvi_ivrs.special[i].variety != variety || amdvi_ivrs.special[i].handle != handle); i++);
++            if (i < amdvi_ivrs.num_special) {
++                if (amdvi_ivrs.special[i].device != device) {
++                    printf("ACPI: IVRS names two devices for %s %d, the first is used\n",
++                           variety == AMDVI_SPECIAL_IOAPIC ? "IOAPIC" : "special device", handle);
++                }
++            } else if (i < AMDVI_MAX_SPECIAL) {
++                amdvi_ivrs.special[i] = (amdvi_ivrs_special_t) {
++                    .variety = variety, .handle = handle, .device = device
++                };
++                amdvi_ivrs.num_special++;
++            }
++        }
++        e += len;
++    }
++}
++
+ BOOT_CODE void acpi_ivrs_scan(
+     acpi_rsdp_t *acpi_rsdp,
+     paddr_t     *drhu_list,
+@@ -646,6 +703,8 @@ BOOT_CODE void acpi_ivrs_scan(
+ 
+     amdvi_ivrs.num_units = 0;
+     amdvi_ivrs.num_ivmd = 0;
++    amdvi_ivrs.num_special = 0;
++    amdvi_ivrs.num_ioapic = 0;
+     /* there is no RMRR on AMD; its counterpart, IVMD, is only counted */
+     rmrr_list->num = 0;
+ 
+@@ -655,6 +714,10 @@ BOOT_CODE void acpi_ivrs_scan(
+         char *block;
+         char *end;
+ 
++        if (strncmp(acpi_str_apic, acpi_ivrs_mapped->header.signature, 4) == 0) {
++            acpi_ivrs_madt_ioapics(acpi_table_init((void *)(word_t)acpi_rsdt_mapped->entry[count], ACPI_RSDT));
++            continue;
++        }
+         if (strncmp(acpi_str_ivrs, acpi_ivrs_mapped->header.signature, 4) != 0) {
+             continue;
+         }
+@@ -699,6 +762,7 @@ BOOT_CODE void acpi_ivrs_scan(
+                     amdvi_ivrs.unit[i].ivhd_flags = b->flags;
+                     amdvi_ivrs.unit[i].device = b->device_id;
+                 }
++                acpi_ivrs_ivhd_entries(b);
+             }
+         }
+     }
+diff --git a/src/plat/pc99/machine/amd-vi.c b/src/plat/pc99/machine/amd-vi.c
+index 1076675..bcf5050 100644
+--- a/src/plat/pc99/machine/amd-vi.c
++++ b/src/plat/pc99/machine/amd-vi.c
+@@ -38,11 +38,15 @@
+ #include <plat/machine/acpi.h>
+ #include <plat/machine/devices.h>
+ #include <plat/machine/intel-vtd.h>
++#include <plat/machine.h>
++#include <api/types.h>
++#include <object/interrupt.h>
+ #include <util.h>
+ 
+ #define AMDVI_CMD_COMPLETION_WAIT        0x1ull
+ #define AMDVI_CMD_INVALIDATE_DEVTAB      0x2ull
+ #define AMDVI_CMD_INVALIDATE_PAGES       0x3ull
++#define AMDVI_CMD_INVALIDATE_IRT         0x5ull
+ #define AMDVI_CMD_INVALIDATE_ALL         0x8ull
+ #define AMDVI_CMD(op)                    ((op) << 60)
+ /* INVALIDATE_IOMMU_PAGES, second word: S = size from the address bits, PDE = also the
+@@ -59,6 +63,12 @@
+ /* Commands issued between two completion waits: the buffer holds 255, one is the wait */
+ #define AMDVI_CMD_BATCH                  254
+ 
++/* IOAPIC registers used for its explicit EOI */
++#define AMDVI_IOAPIC_REGSEL              0x00
++#define AMDVI_IOAPIC_WINDOW              0x10
++#define AMDVI_IOAPIC_EOI                 0x40
++#define AMDVI_IOAPIC_VERSION             0x01
++
+ /* Polling bound for anything we wait for. Hardware answers within microseconds; an IOMMU
+  * that does not answer cannot be trusted to isolate, so the kernel stops. */
+ #define AMDVI_POLL_LIMIT                 BIT(30)
+@@ -83,6 +93,15 @@ static uint64_t *amdviEmptyRoot;
+ static volatile uint64_t amdviCompletion ALIGN(8);
+ static uint64_t amdviSequence;
+ 
++/* Interrupt remapping (see "Interrupt remapping" below) */
++static bool_t amdviIntRemap;                    /* every unit remaps with 128-bit entries */
++static word_t amdviIntDest;                     /* APIC ID of the CPU all device interrupts go to */
++static uint64_t *amdviIrtPool;                  /* AMDVI_IRT_TABLES tables of AMDVI_IRT_BYTES */
++static uint32_t amdviIrtOwner[AMDVI_IRT_TABLES]; /* device + 1 of the table's device, 0: free */
++static uint32_t amdviIrtLive[AMDVI_IRT_TABLES];  /* enabled entries in the table */
++static uint32_t amdviIrqSource[maxIRQ + 1];     /* device + 1 whose entry the IRQ holds, 0: none */
++static bool_t amdviIoapicEoi[AMDVI_MAX_IOAPICS]; /* the IOAPIC has the EOI register (version >= 0x20) */
++
+ /* Two register pages per unit are mapped into the kernel device window, one after the other
+  * (see acpi_ivrs_scan): the one at offset 0x0000 and the one at offset 0x2000. */
+ static inline volatile uint64_t *amdvi_reg(word_t unit, word_t offset)
+@@ -266,13 +285,243 @@ void amdvi_handle_fault(void)
+ {
+ }
+ 
++/*
++ * Interrupt remapping.
++ *
++ * An interrupt from a device (an MSI, or an IOAPIC message: the IOAPIC is a device with a
++ * bus/dev/fun of its own, named in the IVRS) is looked up in the device's interrupt
++ * remapping table, at the index in bits 10:0 of the message data. The entry says whether
++ * it is delivered, with which vector and to which CPU.
++ *
++ * - Every device starts with "refused": DTE w[2] = IV, IntCtl abort, no table; the bits
++ *   that would let INIT, ExtInt, NMI, LINT0/1 through untranslated are 0.
++ * - Issuing an IRQ handler (IRQControl GetMSI / GetIOAPIC) for vector v of a source gives
++ *   the source a table (from a pool set aside at boot) if it has none and enables entry v:
++ *   vector v, fixed, physical destination the boot CPU. Index = vector: the device sends
++ *   what it sends without remapping (MSI data = vector, delivery mode fixed), drivers do
++ *   not change. Only the IRQ that owns vector v can hold entry v of any table, and IRQs
++ *   are unique, so a vector is enabled for at most one source at a time.
++ * - When the IRQ becomes inactive (its handler capability is deleted), the entry is
++ *   removed; the table of a source without entries goes back to the pool and the source
++ *   back to "refused".
++ * - Masking at delivery (the kernel masks an IRQ until IRQHandler_Ack) does not touch the
++ *   entry. An entry with RemapEn=0 does not hold an interrupt back like a mask does, it
++ *   discards it: an edge-triggered MSI that arrives between delivery and Ack would be lost.
++ *   The cost would also be two commands to every IOMMU per interrupt. So an MSI stays
++ *   unmaskable, as it is in seL4 without an IOMMU, and a device can only flood the vector
++ *   it was given.
++ * Every change returns after INVALIDATE_INTERRUPT_TABLE (and INVALIDATE_DEVTAB_ENTRY for
++ * the DTE) and COMPLETION_WAIT on every unit.
++ */
++
++static void amdvi_flush_interrupts(word_t device, bool_t dte)
++{
++    for (word_t unit = 0; unit < amdviNumUnits; unit++) {
++        if (dte) {
++            amdvi_cmd_invalidate_dte(unit, device);
++        }
++        amdvi_cmd(unit, AMDVI_CMD(AMDVI_CMD_INVALIDATE_IRT) | device, 0);
++        amdvi_cmd_sync(unit);
++    }
++}
++
++static inline uint64_t *amdvi_irt(word_t table)
++{
++    return amdviIrtPool + table * (AMDVI_IRT_BYTES / sizeof(uint64_t));
++}
++
++/* The table of a device, or AMDVI_IRT_TABLES if it has none */
++static word_t amdvi_irt_of(word_t device)
++{
++    word_t table;
++
++    for (table = 0; table < AMDVI_IRT_TABLES && amdviIrtOwner[table] != device + 1; table++);
++    return table;
++}
++
++static word_t amdvi_irt_free(void)
++{
++    return amdvi_irt_of(-1ul);
++}
++
++/* bus/dev/fun of the messages of IOAPIC number ioapic (the kernel's numbering), or -1 */
++static word_t amdvi_ioapic_device(word_t ioapic)
++{
++    if (ioapic >= amdvi_ivrs.num_ioapic) {
++        return -1ul;
++    }
++    for (word_t i = 0; i < amdvi_ivrs.num_special; i++) {
++        if (amdvi_ivrs.special[i].variety == AMDVI_SPECIAL_IOAPIC &&
++            amdvi_ivrs.special[i].handle == amdvi_ivrs.ioapic_id[ioapic]) {
++            return amdvi_ivrs.special[i].device;
++        }
++    }
++    return -1ul;
++}
++
++static exception_t amdvi_decode_source(word_t device)
++{
++    if (amdviNumUnits == 0) {
++        /* no IOMMU (none found or disable_iommu): interrupts are not remapped at all */
++        return EXCEPTION_NONE;
++    }
++    if (!amdviIntRemap) {
++        userError("IRQControl: the IOMMU cannot remap interrupts, device interrupts are refused.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if (amdvi_irt_of(device) == AMDVI_IRT_TABLES && amdvi_irt_free() == AMDVI_IRT_TABLES) {
++        userError("IRQControl: no interrupt remapping table left for device 0x%lx (KernelAMDViIntRemapTables).",
++                  (long)device);
++        current_syscall_error.type = seL4_NotEnoughMemory;
++        current_syscall_error.memoryLeft = 0;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    return EXCEPTION_NONE;
++}
++
++exception_t amdvi_decode_msi(word_t bus, word_t dev, word_t func)
++{
++    if (bus > 0xff || dev > 0x1f || func > 0x7) {
++        /* reported by the range checks of the caller */
++        return EXCEPTION_NONE;
++    }
++    return amdvi_decode_source((bus << 8) | (dev << 3) | func);
++}
++
++exception_t amdvi_decode_ioapic(word_t ioapic)
++{
++    word_t device;
++
++    if (amdviNumUnits == 0) {
++        return EXCEPTION_NONE;
++    }
++    device = amdvi_ioapic_device(ioapic);
++    if (device == -1ul) {
++        userError("IRQControl: IOAPIC %ld is not described in the IVRS, its interrupts are refused.", (long)ioapic);
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    return amdvi_decode_source(device);
++}
++
++static void amdvi_irq_enable(word_t irq, word_t device)
++{
++    word_t vector = irq + IRQ_INT_OFFSET;
++    word_t table = amdvi_irt_of(device);
++    bool_t fresh = false;
++    uint64_t *entry;
++
++    if (table == AMDVI_IRT_TABLES) {
++        table = amdvi_irt_free();
++        if (table == AMDVI_IRT_TABLES) {
++            /* cannot happen after amdvi_decode_source; refusing is the safe outcome */
++            printf("AMD-Vi: no interrupt remapping table for device 0x%lx, IRQ %ld refused\n", (long)device, (long)irq);
++            return;
++        }
++        amdviIrtOwner[table] = device + 1;
++        fresh = true;
++    }
++    /* The table is not in use by the IOMMU yet, or the entry is 0 (RemapEn clear): the
++     * word with the vector first, then the one with RemapEn. */
++    entry = amdvi_irt(table) + 2 * vector;
++    entry[1] = AMDVI_IRTE_VECTOR(vector);
++    entry[0] = AMDVI_IRTE_REMAP_EN | AMDVI_IRTE_DEST(amdviIntDest);
++    amdviIrtLive[table]++;
++    amdviIrqSource[irq] = device + 1;
++    if (fresh) {
++        amdviDevTable[device].w[2] = AMDVI_DTE2_IV | AMDVI_DTE2_INT_TAB_LEN(AMDVI_IRT_LEN_LOG2) |
++                                     pptr_to_paddr(amdvi_irt(table)) | AMDVI_DTE2_INT_CTL_REMAP;
++    }
++    amdvi_flush_interrupts(device, fresh);
++}
++
++static void amdvi_irq_release(word_t irq)
++{
++    word_t device = amdviIrqSource[irq] - 1;
++    word_t vector = irq + IRQ_INT_OFFSET;
++    word_t table = amdvi_irt_of(device);
++    uint64_t *entry;
++
++    amdviIrqSource[irq] = 0;
++    if (table == AMDVI_IRT_TABLES) {
++        return;
++    }
++    entry = amdvi_irt(table) + 2 * vector;
++    entry[0] = 0;
++    entry[1] = 0;
++    amdviIrtLive[table]--;
++    if (amdviIrtLive[table] == 0) {
++        /* back to "refused"; the table (all zero again) returns to the pool once no unit
++         * can use it any more, that is after the flush */
++        amdviDevTable[device].w[2] = AMDVI_DTE2_IV | AMDVI_DTE2_INT_CTL_ABORT;
++        amdvi_flush_interrupts(device, true);
++        amdviIrtOwner[table] = 0;
++    } else {
++        amdvi_flush_interrupts(device, false);
++    }
++}
++
++void amdvi_mask_interrupt(bool_t disable, word_t irq)
++{
++    x86_irq_state_t state;
++    word_t device;
++
++    if (amdviNumUnits == 0 || !amdviIntRemap || irq < irq_user_min || irq > irq_user_max) {
++        return;
++    }
++    if (disable) {
++        /* deletedIRQHandler: setIRQState(IRQInactive) masks the IRQ. Masking an active
++         * IRQ is the mask at delivery: the entry stays. */
++        if (amdviIrqSource[irq] != 0 && !isIRQActive(irq)) {
++            amdvi_irq_release(irq);
++        }
++        return;
++    }
++    if (!isIRQActive(irq)) {
++        return;
++    }
++    state = x86KSIRQState[irq];
++    if (amdviIrqSource[irq] != 0) {
++        /* IRQHandler_Ack of an IRQ that has its entry. A level-triggered IOAPIC pin gets an
++         * explicit EOI at the IOAPIC, as Linux does under interrupt remapping: whether the
++         * remapped message keeps the trigger mode (so that the CPU's EOI is broadcast to the
++         * IOAPIC and clears its Remote IRR) is not something to rely on. QEMU's AMD IOMMU
++         * drops it, and the pin would never fire a second time. */
++        if (x86_irq_state_get_irqType(state) == x86_irq_state_irq_ioapic &&
++            x86_irq_state_irq_ioapic_get_level(state) && x86_irq_state_irq_ioapic_get_id(state) < AMDVI_MAX_IOAPICS &&
++            amdviIoapicEoi[x86_irq_state_irq_ioapic_get_id(state)]) {
++            *(volatile uint32_t *)(PPTR_IOAPIC_START + x86_irq_state_irq_ioapic_get_id(state) * BIT(PAGE_BITS) +
++                                   AMDVI_IOAPIC_EOI) = irq + IRQ_INT_OFFSET;
++        }
++        return;
++    }
++    /* the IRQ was just issued (invokeIRQControl: setIRQState(IRQSignal) unmasks it) */
++    switch (x86_irq_state_get_irqType(state)) {
++    case x86_irq_state_irq_msi:
++        device = (x86_irq_state_irq_msi_get_bus(state) << 8) | (x86_irq_state_irq_msi_get_dev(state) << 3) |
++                 x86_irq_state_irq_msi_get_func(state);
++        break;
++    case x86_irq_state_irq_ioapic:
++        device = amdvi_ioapic_device(x86_irq_state_irq_ioapic_get_id(state));
++        if (device == -1ul) {
++            return;
++        }
++        break;
++    default:
++        return;
++    }
++    amdvi_irq_enable(irq, device);
++}
++
+ BOOT_CODE word_t amdvi_get_n_paging(acpi_rmrr_list_t *rmrr_list)
+ {
+     if (amdvi_ivrs.num_units == 0) {
+         return 0;
+     }
+-    /* device table, the empty root, command buffer and event log of every unit */
+-    return AMDVI_DEVTAB_PAGES + 1 + 2 * amdvi_ivrs.num_units;
++    /* device table, the empty root, command buffer and event log of every unit, the pool
++     * of interrupt remapping tables */
++    return AMDVI_DEVTAB_PAGES + 1 + 2 * amdvi_ivrs.num_units + AMDVI_IRT_TABLES * AMDVI_IRT_PAGES;
+ }
+ 
+ BOOT_CODE bool_t amdvi_init_num_iopts(uint32_t num_drhu)
+@@ -362,6 +611,9 @@ BOOT_CODE static bool_t amdvi_unit_enable(word_t unit)
+     if (flags & AMDVI_IVHD_ISOC) {
+         control |= AMDVI_CTL_ISOC;
+     }
++    if (amdviIntRemap) {
++        control |= AMDVI_CTL_GA_EN;
++    }
+     amdvi_write(unit, AMDVI_REG_CONTROL, control);
+     if (!amdvi_wait_status(unit, AMDVI_STS_CMD_RUN | AMDVI_STS_EVT_RUN, AMDVI_STS_CMD_RUN | AMDVI_STS_EVT_RUN)) {
+         printf("AMD-Vi %d: does not start\n", (int)unit);
+@@ -405,8 +657,25 @@ BOOT_CODE bool_t amdvi_init(cpu_id_t cpu_id, acpi_rmrr_list_t *rmrr_list)
+         assert(page == (pptr_t)amdviDevTable + (i << seL4_PageBits));
+     }
+     amdviEmptyRoot = (uint64_t *)it_alloc_paging();
++    /* the interrupt remapping tables: AMDVI_IRT_PAGES contiguous pages each */
++    amdviIrtPool = (uint64_t *)it_alloc_paging();
++    for (word_t i = 1; i < AMDVI_IRT_TABLES * AMDVI_IRT_PAGES; i++) {
++        UNUSED pptr_t page = it_alloc_paging();
++        assert(page == (pptr_t)amdviIrtPool + (i << seL4_PageBits));
++    }
++    /* Interrupts are remapped with 128-bit entries (Control[GAEn]); the destination field
++     * of the entry is the boot CPU's APIC ID in xAPIC form (8 bits, XTEn is not used). A
++     * unit that cannot do this leaves every device interrupt refused. */
++    amdviIntRemap = cpu_id <= 0xff;
++    amdviIntDest = cpu_id;
++    for (word_t unit = 0; unit < amdviNumUnits; unit++) {
++        if (!(amdvi_read(unit, AMDVI_REG_EFR) & AMDVI_EFR_GA_SUP)) {
++            amdviIntRemap = false;
++        }
++    }
+     for (word_t device = 0; device < AMDVI_NUM_DEVICES; device++) {
+         amdviDevTable[device].w[0] = amdvi_deny_dte0();
++        amdviDevTable[device].w[2] = AMDVI_DTE2_IV | AMDVI_DTE2_INT_CTL_ABORT;
+     }
+     for (word_t unit = 0; unit < amdviNumUnits; unit++) {
+         amdviUnits[unit].cmd = (uint64_t *)it_alloc_paging();
+@@ -419,6 +688,33 @@ BOOT_CODE bool_t amdvi_init(cpu_id_t cpu_id, acpi_rmrr_list_t *rmrr_list)
+         printf("AMD-Vi %d: enabled, DMA of every device is denied until it is given an I/O address space\n",
+                (int)unit);
+     }
++    if (amdviIntRemap) {
++        printf("AMD-Vi: interrupt remapping on, every device interrupt is refused until an IRQ handler is issued "
++               "for it; delivered to APIC ID %ld; %d tables\n", (long)amdviIntDest, (int)AMDVI_IRT_TABLES);
++    } else {
++        printf("AMD-Vi: interrupt remapping unavailable (EFR[GASup] missing or boot CPU APIC ID %ld > 255): "
++               "every device interrupt is refused\n", (long)cpu_id);
++    }
++    for (word_t ioapic = 0; ioapic < amdvi_ivrs.num_ioapic; ioapic++) {
++        word_t device = amdvi_ioapic_device(ioapic);
++
++        if (config_set(CONFIG_IRQ_IOAPIC)) {
++            volatile uint32_t *regs = (volatile uint32_t *)(PPTR_IOAPIC_START + ioapic * BIT(PAGE_BITS));
++            regs[AMDVI_IOAPIC_REGSEL / 4] = AMDVI_IOAPIC_VERSION;
++            amdviIoapicEoi[ioapic] = (regs[AMDVI_IOAPIC_WINDOW / 4] & 0xff) >= 0x20;
++            if (!amdviIoapicEoi[ioapic]) {
++                printf("AMD-Vi: IOAPIC %d has no EOI register: its level-triggered pins rely on the CPU's EOI "
++                       "reaching it\n", (int)ioapic);
++            }
++        }
++        if (device == -1ul) {
++            printf("AMD-Vi: IOAPIC %d (ID %d) is not described in the IVRS: its interrupts are refused\n",
++                   (int)ioapic, amdvi_ivrs.ioapic_id[ioapic]);
++        } else {
++            printf("AMD-Vi: IOAPIC %d (ID %d) sends as device 0x%x\n", (int)ioapic, amdvi_ivrs.ioapic_id[ioapic],
++                   (int)device);
++        }
++    }
+     return true;
+ }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-store-log-fuzz"
+license = "GPL-3.0-or-later"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+# cargo-fuzz layout (`cargo fuzz run <target>` from crates/uno-store-log). Its own workspace:
+# the main build never sees libfuzzer-sys. Without cargo-fuzz the same entry points run as unit
+# tests of uno-store-log (`fuzz_targets_as_tests`) and, under libFuzzer + ASan with the pinned
+# toolchain, as the `store_parse` / `store_recover` / `store_image` targets of fuzz/ (docs/FUZZING.md).
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+uno-store-log = { path = "..", features = ["std"] }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recover"
+path = "fuzz_targets/recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

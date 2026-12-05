@@ -1,0 +1,3 @@
+# sdfgen for the Linux x86_64 stand (CPython 3.14); same version as scripts/requirements-sdfgen.txt (macOS).
+sdfgen==0.35.0 \
+    --hash=sha256:af854f16a9c4598292b1b61fef6ad736fc75320c44cfc5526863cf1facd4370e

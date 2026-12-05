@@ -1,0 +1,17 @@
+Mutant of kernel-patches/vtx/0016 (scripts/vtx/k2-mutants.sh): k2-no-host-msrs
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index b046945..32f3270 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1912,9 +1912,7 @@ exception_t handleVmEntryFail(word_t error)
+ #ifdef ENABLE_SMP_SUPPORT
+     vmx_left_guest();
+ #endif
+-#ifdef CONFIG_X86_64_VTX_64BIT_GUESTS
+-    vcpu_restore_host_msrs();
+-#endif
++    /* MUTANT: host SYSCALL MSRs not restored */
+     handleVmxFault(-1, error);
+ 
+     return EXCEPTION_NONE;

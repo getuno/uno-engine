@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/cfg.rs b/manager/sel4/mgr/src/cfg.rs
+index 99c78d9..5e23798 100644
+--- a/manager/sel4/mgr/src/cfg.rs
++++ b/manager/sel4/mgr/src/cfg.rs
+@@ -137,7 +137,7 @@ pub fn validate(c: MgrConfig) -> Option<MgrConfig> {
+         && (10..=20).contains(&c.cnode_bits)
+         && c.n_untyped as usize <= MAX_UNTYPED
+         && c.untyped.iter().take(c.n_untyped as usize).all(|u| (1..64).contains(&u[0]) && (21..=47).contains(&u[1]))
+-        && c.n_dev as usize <= MAX_DEV
++
+         && (c.n_dev == 0
+             || [c.irq_control_slot, c.io_space_slot, c.root_cnode_slot].iter().all(|s| (1..64).contains(s))
+                 && c.cfg_ioport != NO_CHANNEL)

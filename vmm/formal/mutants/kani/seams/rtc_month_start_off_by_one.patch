@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/rtc.rs b/manager/sel4/mgr/src/rtc.rs
+index 3961222..b47e931 100644
+--- a/manager/sel4/mgr/src/rtc.rs
++++ b/manager/sel4/mgr/src/rtc.rs
+@@ -52,7 +52,7 @@ pub fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
+     let era = y / 400;
+     let yoe = y - era * 400;
+     let mp = if m > 2 { m - 3 } else { m + 9 };
+-    let doy = (153 * mp + 2) / 5 + d - 1;
++    let doy = (153 * mp + 3) / 5 + d - 1;
+     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+     era * 146_097 + doe - 719_468
+ }

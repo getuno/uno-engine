@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm, stage M1: the VM manager protection domain for seL4 (x86_64, Microkit).
+# A separate workspace: it needs the seL4 headers of a Microkit SDK (SEL4_INCLUDE_DIRS), the
+# x86_64-unknown-none target and the pinned rust-sel4 tree in vendor/ (scripts/m1/make-sdk.sh).
+# Built by `make m1-sel4` on a Linux build host; the host-testable crates stay in ../Cargo.toml.
+[workspace]
+resolver = "2"
+members = ["mgr", "ctl"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = 2
+debug = 1
+panic = "abort"
+overflow-checks = true
+debug-assertions = false
+codegen-units = 1

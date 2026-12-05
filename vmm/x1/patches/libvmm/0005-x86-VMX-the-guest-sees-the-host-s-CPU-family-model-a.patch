@@ -1,0 +1,99 @@
+From e9d07b1d3593519309154dc9c5e7e8923e40d7a7 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 8 Oct 2026 23:00:14 +0000
+Subject: [PATCH] x86 VMX: the guest sees the host's CPU family, model and
+ stepping
+
+CPUID leaf 1 EAX was the constant 0x00050054, commented as a Skylake
+signature, whose family field is 0: Linux reports 'microcode: Intel CPU
+family 0x0 not supported' and selects none of its per-model tables
+(vulnerabilities, quirks). Report the signature of the host CPU instead; the
+feature bits stay the fixed baseline that initialise_cpuid() checks against
+the host.
+
+With a real Intel family Linux reads two MSRs that were not emulated:
+IA32_MISC_ENABLE (verify_cpu, before there is an IDT: the injected #GP was a
+triple fault) and IA32_BIOS_SIGN_ID (the microcode revision). Both get fixed
+values; writes are accepted and ignored.
+
+The SVM build keeps the constant and its MSR set.
+---
+ src/arch/x86_64/cpuid.c | 15 +++++++++++++--
+ src/arch/x86_64/msr.c   | 24 ++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/src/arch/x86_64/cpuid.c b/src/arch/x86_64/cpuid.c
+index 07194bc..0d3b5e4 100644
+--- a/src/arch/x86_64/cpuid.c
++++ b/src/arch/x86_64/cpuid.c
+@@ -129,12 +129,23 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
+ 
+     case 0x1: {
+         /* First read the host cache line size. */
+-        uint32_t unused, ebx, clflush_line_size_mask;
+-        cpuid(vctx->eax, vctx->ecx, &unused, &ebx, &unused, &unused);
++        uint32_t unused, host_eax, ebx, clflush_line_size_mask;
++        cpuid(vctx->eax, vctx->ecx, &host_eax, &ebx, &unused, &unused);
+         /* "CLFLUSH instruction cache line size (second byte of EBX) " */
+         clflush_line_size_mask = ebx & 0x0000ff00;
+ 
++#if defined(CONFIG_X86_SVM)
+         vctx->eax = CPUID_1H_EAX;
++#else
++        /* uno-vmm X1: the guest sees the family, model and stepping of the host CPU (the
++         * feature bits below stay the fixed, checked baseline). The constant CPUID_1H_EAX
++         * (0x00050054) has family 0: Linux then selects nothing by model ("microcode: Intel
++         * CPU family 0x0 not supported") and would pick the wrong per-model tables if the
++         * intended Skylake signature were spelt out on a CPU that is not one (Broadwell).
++         * Bits 31:28 and 15:14 are reserved. With a real family Linux reads two more MSRs
++         * during boot: see IA32_MISC_ENABLE and IA32_BIOS_SIGN_ID in msr.c. */
++        vctx->eax = host_eax & 0x0fff3fff;
++#endif
+         vctx->ebx = clflush_line_size_mask;
+         vctx->ecx = CPUID_1H_X64_ECX;
+         vctx->edx = CPUID_1H_X64_EDX_GUEST;
+diff --git a/src/arch/x86_64/msr.c b/src/arch/x86_64/msr.c
+index d85cd12..6fadb13 100644
+--- a/src/arch/x86_64/msr.c
++++ b/src/arch/x86_64/msr.c
+@@ -129,6 +129,21 @@ bool emulate_rdmsr(seL4_VCPUContext *vctx)
+         case IA32_TSC_ADJUST:
+             result = 0;
+             break;
++#if !defined(CONFIG_X86_SVM)
++        /* uno-vmm X1: read by Linux once CPUID reports a real Intel family (cpuid.c).
++         * IA32_MISC_ENABLE: verify_cpu reads it for family 6 before there is an IDT, so a #GP
++         * there is a triple fault. Fast strings on, BTS and PEBS unavailable (what a CPU
++         * without those debug features reports); XD is not disabled, CPUID is not limited.
++         * IA32_BIOS_SIGN_ID: the microcode revision in the upper half. The VMM cannot read
++         * the host's; all ones keeps Linux from applying "microcode older than ..." errata
++         * work-arounds to a virtual CPU (e.g. it would switch the TSC-deadline timer off). */
++        case IA32_MISC_ENABLE:
++            result = BIT(0) | BIT(11) | BIT(12);
++            break;
++        case IA32_BIOS_SIGN_ID:
++            result = 0xffffffffull << 32;
++            break;
++#endif
+         default:
+             return false;
+         }
+@@ -213,6 +228,15 @@ bool emulate_wrmsr(seL4_VCPUContext *vctx)
+         case IA32_SPEC_CTRL:
+             // @billn revisit, security concerns same as IA32_SPEC_CTRL, as they are used for speculative exec controls
+             break;
++#if !defined(CONFIG_X86_SVM)
++        case IA32_BIOS_SIGN_ID:
++            /* Linux writes 0 before it reads the revision (uno-vmm X1, see emulate_rdmsr) */
++            break;
++        case IA32_MISC_ENABLE:
++            /* nothing here can be switched; Linux only writes it back to clear bits that
++             * are already clear in what emulate_rdmsr reports */
++            break;
++#endif
+         case IA32_XSS:
+             if (value != 0) {
+                 LOG_VMM_ERR("unexpected value 0x%lx written to IA32_XSS\n", value);
+-- 
+2.43.0
+

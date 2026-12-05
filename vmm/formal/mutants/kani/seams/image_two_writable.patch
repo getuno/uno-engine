@@ -1,0 +1,14 @@
+diff --git a/manager/sel4/mgr/src/image.rs b/manager/sel4/mgr/src/image.rs
+index 87d038f..4ffae74 100644
+--- a/manager/sel4/mgr/src/image.rs
++++ b/manager/sel4/mgr/src/image.rs
+@@ -109,9 +109,6 @@ pub fn parse(elf: &'static [u8], vm: bool) -> Result<Image, ImageError> {
+             .ok_or(ImageError::Truncated)?;
+         let writable = flags & 2 != 0;
+         // one writable segment, and it is the last: its start is where the cell config goes
+-        if writable_seen {
+-            return Err(ImageError::Layout);
+-        }
+         writable_seen = writable;
+         if writable {
+             // the capability word of `.cell_config`, if the file has it (zero otherwise: bss)

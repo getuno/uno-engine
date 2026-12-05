@@ -1,0 +1,4 @@
+[
+  {"op": "insert", "args": {"table": "accounts", "id": "alice", "row": {"owner": "alice", "balance": 10000}}, "id": "seed-alice"},
+  {"op": "insert", "args": {"table": "accounts", "id": "bob", "row": {"owner": "bob", "balance": 5000}}, "id": "seed-bob"}
+]

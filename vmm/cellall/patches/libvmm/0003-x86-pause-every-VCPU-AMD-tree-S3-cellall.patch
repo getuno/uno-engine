@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 11 Nov 2026 14:37:08 +0000
+Subject: [PATCH] x86: pause every VCPU of a guest with several VCPUs, work on
+ the parked ones, resume them, AMD tree (uno-vmm S3, cellall)
+
+uno-vmm s3/patches/libvmm/0003 rebased onto the AMD X2 tree for the one cell VMM
+(uno-vmm docs/CELL_VMM_ALL.md). The same API and code (vmm_smp_pause_all(),
+vmm_smp_each_parked(), vmm_smp_resume_all(), vmm_vcpu_parked()); what differs from S3:
+this tree has no vmm_smp_stop_all() (an x2-vmx patch), so a pause is refused only when one
+is already asked for; the pause point is the top of the AMD VCPU loop (before
+vmm_vcpu_sync()); the parked VCPU's timeouts go to the timer driver through
+svm_owner_enters() (the VMX hunk has no context here).
+
+vmm_smp_pause_all(): each VCPU thread parks at the top of its loop and calls on_parked(v) for
+its own VCPU (e.g. save it), the last one calls all_parked(). Parked VCPUs take nothing from
+their local APIC (their state stays as at their last VM exit; IPIs, INIT, SIPI, NMI stay
+pending) and their timeouts go to the timer driver. vmm_smp_each_parked(): every parked thread
+runs a function for its own VCPU. vmm_smp_resume_all(): each thread restores its own VCPU and
+none enters the guest before all have. With one VCPU everything runs at once on the PD's thread.
+
+uno-vmm CELLALL: a VCPU the guest may not run that waits for a SIPI (offline: never started, or
+taken away by SET_VCPUS down) is dormant (vmm_vcpu_dormant()): the manager gives its thread no budget, so it never
+reaches its pause point. vmm_smp_pause_all() counts it parked and the work (each_parked, resume_all) done at once,
+without callbacks for it; before this a SNAPSHOT of a VM with a vCPU offline never ended (the pause waited for that
+thread for ever) and its RESTORE would have hung the same way.
+
+uno-vmm CELLALL: at its pause point a VCPU runs guest_time_maintenance() before on_parked(), not
+after: a local APIC timer of its own that is due then is injected on its thread (vector in service, event in the
+VMCB) and so saved with it. After, the snapshot had the timer vector in service in the local APIC but no event to
+inject; the restored guest halted with it in service and every lower interrupt blocked (seen as a hang after the
+RESTORE of a 1-of-2-vCPU snapshot, intermittently).
+---
+ include/libvmm/arch/x86_64/smp.h |  26 +++++
+ src/arch/x86_64/guest_time.c     |   2 +-
+ src/arch/x86_64/smp.c            | 195 +++++++++++++++++++++++++++++++
+ 3 files changed, 222 insertions(+), 1 deletion(-)
+
+diff --git a/include/libvmm/arch/x86_64/smp.h b/include/libvmm/arch/x86_64/smp.h
+index 509c7a4..abe5c44 100644
+--- a/include/libvmm/arch/x86_64/smp.h
++++ b/include/libvmm/arch/x86_64/smp.h
+@@ -110,6 +110,32 @@ void vmm_vcpu_post_nmi(size_t v);
+ bool vmm_vcpu_set_allowed(size_t v, bool allowed);
+ /* Is VCPU v executing guest code or halted in it (i.e. started by the guest and not reset)? */
+ bool vmm_vcpu_is_started(size_t v);
++/* uno-vmm S3 (snapshots): pause every VCPU, lock held, from any thread (with one VCPU: from the
++ * PD's thread, which is VCPU 0 and runs the callbacks at once). Each VCPU thread stops at its next
++ * pass through its loop (the running ones are kicked) and calls on_parked(v) for its own VCPU
++ * (lock held, on its thread: the only place to read the VCPU's state); the last one to stop calls
++ * all_parked() (lock held) - from then on no VCPU runs. Parked VCPUs leave everything others post
++ * them (IPIs, INIT, SIPI, NMI) pending; their timeouts go to the timer driver. False: already
++ * paused or stopped. Also before vmm_smp_start_threads() (the threads then park at their start). */
++bool vmm_smp_pause_all(void (*on_parked)(size_t v), void (*all_parked)(void));
++/* uno-vmm CELLALL: VCPU v (>= 1) may not be run by the guest and waits for a SIPI. Its thread need not run (the
++ * manager gives no budget to vCPUs offline): vmm_smp_pause_all() and the work below count it parked and done at
++ * once and call no callback for it (its state is as after INIT, nothing to save; nothing to write back). */
++bool vmm_vcpu_dormant(size_t v);
++/* Paused: every parked VCPU thread (also those still on their way to park) calls fn(v) for its
++ * own VCPU, lock held; the last one calls all_done(). The VCPUs stay parked. False: not paused,
++ * or the previous work is not done. */
++bool vmm_smp_each_parked(void (*fn)(size_t v), void (*all_done)(void));
++/* The same, and then the VCPUs go on: each thread calls on_resume(v) (write the saved state back
++ * into its own VCPU); none enters the guest before all have; the last one calls all_resumed()
++ * (which may pause them again, e.g. when a VCPU's state was refused). */
++bool vmm_smp_resume_all(void (*on_resume)(size_t v), void (*all_resumed)(void));
++/* Was a pause asked for (and not yet resumed)? Are all VCPUs parked? */
++bool vmm_smp_pausing(void);
++bool vmm_smp_all_parked(void);
++/* Is VCPU v parked (it does not enter the guest; its timeouts go to the timer driver)? */
++bool vmm_vcpu_parked(size_t v);
++
+ 
+ /* Backend: put the current VCPU into the state after INIT + SIPI with this vector (real mode,
+  * CS = vector << 8, IP = 0) and make it runnable. */
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index d9e489a..e4cad73 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -234,7 +234,7 @@ uint64_t svm_kicks_saved;
+ /* Will the thread of VCPU v enter the guest (and so carry its deadline)? Lock held. */
+ static bool svm_owner_enters(size_t v)
+ {
+-    return v < x86_num_vcpus && x86_vcpus[v].entry && x86_vcpus[v].entry->is_on;
++    return v < x86_num_vcpus && x86_vcpus[v].entry && x86_vcpus[v].entry->is_on && !vmm_vcpu_parked(v);
+ }
+ 
+ /* Soonest deadline of VCPU v's timeouts (0: none) */
+diff --git a/src/arch/x86_64/smp.c b/src/arch/x86_64/smp.c
+index b4e5c4f..9b9a203 100644
+--- a/src/arch/x86_64/smp.c
++++ b/src/arch/x86_64/smp.c
+@@ -201,6 +201,193 @@ void vmm_vcpu_sync(void)
+ 
+ /* ---- VCPU threads (guests with several VCPUs) ---- */
+ 
++/* ---- uno-vmm S3: pause every VCPU (snapshots), work on the parked VCPUs, resume them ---- */
++
++static bool vmm_smp_pause_req;
++static size_t vmm_smp_parked_n;
++static bool vmm_smp_parked[VMM_VCPU_SLOTS];
++static void (*vmm_smp_on_parked)(size_t v);
++static void (*vmm_smp_on_all_parked)(void);
++/* work for every parked VCPU thread (vmm_smp_each_parked(), vmm_smp_resume_all()): generation
++ * vmm_smp_work_gen, done by VCPU v when vmm_smp_work_done[v] equals it */
++static uint64_t vmm_smp_work_gen;
++static uint64_t vmm_smp_work_done[VMM_VCPU_SLOTS];
++static size_t vmm_smp_work_n;
++static bool vmm_smp_work_busy;
++static bool vmm_smp_work_resumes;
++static void (*vmm_smp_work_fn)(size_t v);
++static void (*vmm_smp_work_all_done)(void);
++uint64_t vmm_smp_pauses;
++
++static void vmm_smp_kick_others(void)
++{
++    for (size_t v = 0; v < x86_num_vcpus; v++) {
++        if (v != vmm_vcpu_self()) {
++            vmm_vcpu_kick(v);
++        }
++    }
++}
++
++static void vmm_smp_unpark_all(void)
++{
++    vmm_smp_pause_req = false;
++    vmm_smp_parked_n = 0;
++    for (size_t i = 0; i < VMM_VCPU_SLOTS; i++) {
++        vmm_smp_parked[i] = false;
++    }
++}
++
++/* VCPU v (its thread, or the PD's thread with one VCPU) did the current work */
++static void vmm_smp_work_one(size_t v)
++{
++    vmm_smp_work_done[v] = vmm_smp_work_gen;
++    if (vmm_smp_work_fn) {
++        vmm_smp_work_fn(v);
++    }
++    if (++vmm_smp_work_n < x86_num_vcpus) {
++        return;
++    }
++    /* the last one: every VCPU has done it */
++    void (*all_done)(void) = vmm_smp_work_all_done;
++    vmm_smp_work_busy = false;
++    if (vmm_smp_work_resumes) {
++        /* every VCPU has its state: all go on together (all_done may pause them again) */
++        vmm_smp_unpark_all();
++    }
++    if (all_done) {
++        all_done();
++    }
++    vmm_smp_kick_others();
++}
++
++bool vmm_smp_pausing(void)
++{
++    return vmm_smp_pause_req;
++}
++
++/* uno-vmm CELLALL: a VCPU the guest may not run that waits for a SIPI (offline: never started, or taken away by
++ * the VMM's SET_VCPUS down). Its thread has no scheduling context from the manager (the budget goes with the
++ * vCPUs online), so it would never reach its pause point: a pause or work counts it as parked and done at once,
++ * without calling the callbacks for it. Should its thread still run (taken away, budget not yet gone), it finds
++ * itself parked and the work done. */
++bool vmm_vcpu_dormant(size_t v)
++{
++    return v != 0 && v < x86_num_vcpus && !x86_vcpus[v].allowed && x86_vcpus[v].wait_sipi;
++}
++
++bool vmm_smp_pause_all(void (*on_parked)(size_t v), void (*all_parked)(void))
++{
++    if (vmm_smp_pause_req) {
++        LOG_VMM_ERR("pause of all VCPUs refused: already paused\n");
++        return false;
++    }
++    vmm_smp_pauses++;
++    vmm_smp_pause_req = true;
++    vmm_smp_parked_n = 0;
++    for (size_t v = 0; v < VMM_VCPU_SLOTS; v++) {
++        vmm_smp_parked[v] = false;
++    }
++    vmm_smp_on_parked = on_parked;
++    vmm_smp_on_all_parked = all_parked;
++    if (x86_num_vcpus == 1) {
++        /* One VCPU: the PD's thread is VCPU 0 and is not in the guest while it runs this */
++        vmm_smp_parked[0] = true;
++        vmm_smp_parked_n = 1;
++        if (on_parked) {
++            on_parked(0);
++        }
++        if (all_parked) {
++            all_parked();
++        }
++        return true;
++    }
++    for (size_t v = 1; v < x86_num_vcpus; v++) {
++        if (vmm_vcpu_dormant(v)) {
++            vmm_smp_parked[v] = true;
++            vmm_smp_parked_n++;
++        }
++    }
++    vmm_smp_kick_others();
++    return true;
++}
++
++static bool vmm_smp_work(void (*fn)(size_t v), void (*all_done)(void), bool resumes)
++{
++    if (!vmm_smp_pause_req || vmm_smp_work_busy) {
++        LOG_VMM_ERR("work on the parked VCPUs refused: %s\n", vmm_smp_pause_req ? "other work running" : "not paused");
++        return false;
++    }
++    vmm_smp_work_gen++;
++    vmm_smp_work_n = 0;
++    vmm_smp_work_busy = true;
++    vmm_smp_work_resumes = resumes;
++    vmm_smp_work_fn = fn;
++    vmm_smp_work_all_done = all_done;
++    if (x86_num_vcpus == 1) {
++        vmm_smp_work_one(0);
++        return true;
++    }
++    /* VCPU 0 is never dormant: the last one done is a running thread */
++    for (size_t v = 1; v < x86_num_vcpus; v++) {
++        if (vmm_vcpu_dormant(v)) {
++            vmm_smp_work_done[v] = vmm_smp_work_gen;
++            vmm_smp_work_n++;
++        }
++    }
++    vmm_smp_kick_others();
++    return true;
++}
++
++bool vmm_smp_each_parked(void (*fn)(size_t v), void (*all_done)(void))
++{
++    return vmm_smp_work(fn, all_done, false);
++}
++
++bool vmm_smp_resume_all(void (*on_resume)(size_t v), void (*all_resumed)(void))
++{
++    return vmm_smp_work(on_resume, all_resumed, true);
++}
++
++bool vmm_smp_all_parked(void)
++{
++    return vmm_smp_pause_req && vmm_smp_parked_n == x86_num_vcpus;
++}
++
++bool vmm_vcpu_parked(size_t v)
++{
++    return vmm_smp_pause_req && v < VMM_VCPU_SLOTS && vmm_smp_parked[v];
++}
++
++/* The thread of VCPU v at the top of its loop, lock held: true while it has to stay out of the
++ * guest (paused); it then sleeps until kicked and asks again. The VCPU's state is left exactly as
++ * it was at its last VM exit: no vmm_vcpu_sync() while parked (an interrupt taken from its local
++ * APIC into the VMCS after the VCPU was saved would be lost to the snapshot), requests of others
++ * (IPIs, INIT, SIPI, NMI) stay pending in its local APIC and x86_vcpus[v]. */
++static bool vmm_vcpu_pause_point(size_t v)
++{
++    if (!vmm_smp_pause_req) {
++        return false;
++    }
++    if (!vmm_smp_parked[v]) {
++        vmm_smp_parked[v] = true;
++        /* its timeouts now go to the timer driver (svm_owner_enters()). First: a timeout of its own that is due
++         * now (its local APIC timer) is injected on this thread at once - in service in its local APIC and the
++         * event in its VMCB; the VCPU is saved after that (on_parked), so a snapshot has both. Saved before, it had
++         * the vector in service but never delivered, and the restored guest halted for ever. */
++        guest_time_maintenance();
++        if (vmm_smp_on_parked) {
++            vmm_smp_on_parked(v);
++        }
++        if (++vmm_smp_parked_n == x86_num_vcpus && vmm_smp_on_all_parked) {
++            vmm_smp_on_all_parked();
++        }
++    }
++    if (vmm_smp_pause_req && vmm_smp_work_busy && vmm_smp_work_done[v] != vmm_smp_work_gen) {
++        vmm_smp_work_one(v);
++    }
++    return vmm_smp_pause_req;
++}
++
+ /* uno-vmm: called on the thread of VCPU v, lock held, right after each VMEnter returned (info:
+  * SEL4_VMENTER_RESULT_FAULT or _NOTIF, reason: the exit reason of a fault, rip_in: the RIP passed
+  * in). A VMM may define it (debug checks); the default does nothing. */
+@@ -226,6 +413,14 @@ static void vmm_vcpu_thread(void)
+ 
+     vmm_lock();
+     for (;;) {
++        if (vmm_vcpu_pause_point(v)) {
++            seL4_Word badge, info, mr0, mr1, mr2, mr3;
++            vmm_unlock();
++            x64_sys_recv(seL4_SysWait, VMM_VCPU_NTFN_CAP(v), &badge, &info, &mr0, &mr1, &mr2, &mr3, 0);
++            vmm_lock();
++            c->kicks++;
++            continue;
++        }
+         vmm_vcpu_sync();
+         bool on = c->entry->is_on;
+ #if defined(CONFIG_X86_SVM)
+-- 
+2.43.0
+

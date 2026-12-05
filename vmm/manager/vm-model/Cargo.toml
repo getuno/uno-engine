@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "vm-model"
+license = "GPL-3.0-or-later"
+description = "The VM manager's logic without seL4: VM table, lifecycle, resource accounting, flood limits, events"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+uno-ctl = { path = "../uno-ctl" }
+
+[dev-dependencies]
+uno-arena = { path = "../arena" }
+uno-ctl = { path = "../uno-ctl", features = ["testkit"] }

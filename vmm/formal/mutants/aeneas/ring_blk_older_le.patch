@@ -1,0 +1,13 @@
+diff --git a/manager/ring-blk/src/lib.rs b/manager/ring-blk/src/lib.rs
+index 4e37f07..125096f 100644
+--- a/manager/ring-blk/src/lib.rs
++++ b/manager/ring-blk/src/lib.rs
+@@ -496,7 +496,7 @@ impl Server {
+     /// `copy_in_use`: Aeneas cannot translate this iterator chain inside the generic `complete`
+     /// (formal/aeneas/README.md, ring-blk).
+     fn older_in_flight(&self, seq: u64) -> bool {
+-        self.slots.iter().flatten().any(|s| s.seq < seq)
++        self.slots.iter().flatten().any(|s| s.seq <= seq)
+     }
+ 
+     /// A write in flight goes to the disk from bytes of the copy within window range

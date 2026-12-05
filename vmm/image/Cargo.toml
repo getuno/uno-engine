@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm signed boot/update image (docs/IMAGE_SIGNING.md).
+# A separate workspace: the manager workspace (../manager) is deliberately zero-external-crates;
+# this one pulls ed25519-dalek and sha2 (verification only in `verify`, signing only in `sign`).
+[workspace]
+resolver = "2"
+members = ["verify", "sign", "abstate", "abtool", "devkey", "ramband"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+overflow-checks = true

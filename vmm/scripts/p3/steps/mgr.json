@@ -1,0 +1,95 @@
+[
+ {
+  "name": "manager: the device is assignable (config space read through the manager's ports, MSI-X capability found)",
+  "expect": "MGR\\|DEV 00:07\\.0: vendor 0x1af4 device 0x1042, IOMMU domain 1, 2 BARs, MSI-X capability at 0x98: assignable",
+  "timeout": 300
+ },
+ {
+  "name": "controller talks uno-ctl",
+  "expect": "CTL\\|INFO: controller: the manager answers on uno-ctl",
+  "timeout": 300
+ },
+ {
+  "name": "HELLO advertises PCI passthrough",
+  "expect": "CTL\\|TEST HELLO: the manager can give PCI devices to VMs[^\\n]*: PASS"
+ },
+ {
+  "name": "CREATE A: the manager gives it the device (IOMMU domain over its RAM, BARs)",
+  "expect": "MGR\\|DEV 00:07\\.0 given to the VM in slot \\d+: IOMMU domain 1 over its RAM"
+ },
+ {
+  "name": "VMM cell takes the MSI-X table (host vectors from the manager), the guest enables MSI-X (the debug kernel's own lines can split the VMM's long one: match the short one)",
+  "expect": "P1MSI\\|guest enabled MSI-X",
+  "timeout": 600
+ },
+ {
+  "name": "guest unmasks: the manager issues a host vector for this device only",
+  "expect": "MGR\\|DEV 00:07\\.0 MSI-X entry 1 of the VM in slot \\d+: host vector 0x[0-9a-f]+ issued",
+  "timeout": 600
+ },
+ {
+  "name": "guest A: what is on the disk before",
+  "expect": "P2G disk before: \\[",
+  "timeout": 900
+ },
+ {
+  "name": "guest A: 1 MiB by DMA through the IOMMU domain, read back, sha256 matches",
+  "expect": "P2G disk ok: tag \\[UNO_P2_[0-9a-f]+\\] sha256 [0-9a-f]{64}",
+  "timeout": 300
+ },
+ {
+  "name": "guest A: interrupts by MSI-X only",
+  "expect": "P2G interrupts: [1-9] MSI-X vectors, queue [1-9][0-9]* by MSI-X, 0 by INTx",
+  "timeout": 120
+ },
+ {
+  "name": "A stopped (killed): device silenced (MSI handlers deleted, IOMMU domain removed)",
+  "expect": "MGR\\|DEV 00:07\\.0 of the killed VM in slot \\d+ silenced: [1-9] MSI handlers deleted \\(remapping entries off\\), IOMMU domain removed",
+  "timeout": 600
+ },
+ {
+  "name": "then bus mastering and MSI-X off (the stand rang its doorbell in between)",
+  "expect": "MGR\\|DEV 00:07\\.0 of the killed VM in slot \\d+: bus mastering off, MSI-X off; test: its doorbell was rung",
+  "timeout": 60
+ },
+ {
+  "name": "the device's DMA after the kill: no IOMMU domain, refused (VT-d fault reason 2), in the log the manager reads",
+  "expect": "MGR\\|IOMMU event 258 \\(DMA_NO_DOMAIN\\) device 00:07\\.0[^\\n]*killed VM in slot \\d+, refused",
+  "timeout": 120
+ },
+ {
+  "name": "A's slot reclaimed: device taken back (BAR frames revoked)",
+  "expect": "MGR\\|DEV 00:07\\.0 taken back from slot \\d+: BAR frames revoked; free for another VM",
+  "timeout": 120
+ },
+ {
+  "name": "CREATE C with the same device",
+  "expect": "MGR\\|DEV 00:07\\.0 given to the VM in slot \\d+: IOMMU domain 1",
+  "timeout": 120
+ },
+ {
+  "name": "guest C sees what A wrote on the device",
+  "expect": "P2G disk before: \\[UNO_P2_[0-9a-f]+",
+  "timeout": 900
+ },
+ {
+  "name": "guest C: DMA through its own domain, sha256 matches",
+  "expect": "P2G disk ok: tag \\[UNO_P2_[0-9a-f]+\\] sha256 [0-9a-f]{64}",
+  "timeout": 300
+ },
+ {
+  "name": "C stopped: device silenced again",
+  "expect": "MGR\\|DEV 00:07\\.0 of the killed VM in slot \\d+ silenced",
+  "timeout": 600
+ },
+ {
+  "name": "controller: A, the busy and unknown CREATEs, C as expected (two PDs print on one console: the summary line, not the TEST line, which the manager's output can split)",
+  "expect": "CTL\\|RESULT passthrough: A Some\\(Ok\\), busy Some\\(\\(DeviceBusy, 24\\)\\), unknown Some\\(\\(InvalidArg, 24\\)\\), C Some\\(Ok\\); B at the end Some\\(\\(Running",
+  "timeout": 2400
+ },
+ {
+  "name": "controller: every check passed (0 failed), the ten give-and-take-back cycles included (its own lines can be split by the manager's output on the same console: counted here and by the log checker)",
+  "expect": "CTL\\|RESULT uno-ctl: PASS \\(\\d+ requests sent, 0 not answered, 0 checks failed\\)",
+  "timeout": 60
+ }
+]

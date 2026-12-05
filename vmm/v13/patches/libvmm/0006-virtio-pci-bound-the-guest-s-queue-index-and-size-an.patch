@@ -1,0 +1,141 @@
+From 68269c6786064f1d69c726ac3033e85664ddc383 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 10 Nov 2026 13:15:41 +0000
+Subject: [PATCH] virtio-pci: bound the guest's queue index and size, and the
+ virtio-blk config window (uno-vmm 8.1)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The guest writes queue_sel, the queue size and the offset into the device
+config, and libvmm used them as they came:
+
+- Q_ENABLE (read and write) and a Q_SIZE read indexed dev->vqs[] with
+  queue_sel unchecked: a write of true or 256 anywhere in the VMM's memory
+  in reach of a 32-bit index (fuzz: regress/blk/f2*, regress/net/f2*).
+- A Q_SIZE write of 0 divided by zero in the ring code; a size past the one
+  offered made the VMM walk far past the rings. It must be a power of 2 no
+  larger than VIRTIO_DEFAULT_QUEUE_SIZE (virtio 1.2, 2.7).
+- A notify for a queue that does not exist ran virtio-net's TX path on a
+  queue that was never set up.
+- virtio_blk_get/set_device_config copied 4 bytes at any offset up to 0xfff
+  from or into struct virtio_blk_device, whose config is 33 bytes. Past it
+  are the queue and the request bookkeeping with each request's pointer into
+  the data region: the guest could read the VMM's pointers and set one, and
+  the next completion copied its sector to (or from) that address — a read
+  and write anywhere in the VMM (regress/blk/f1*). The config now reads as
+  itself and zeros past it, and writes are ignored (we do not offer
+  VIRTIO_BLK_F_CONFIG_WCE, no field is the driver's to write).
+
+Found by the libvmm harnesses of uno-vmm 8.1 (v13/fuzz/libvmm).
+
+---
+ src/virtio/block.c | 16 +++++++++++-----
+ src/virtio/pci.c   | 32 ++++++++++++++++++++++++++++----
+ 2 files changed, 39 insertions(+), 9 deletions(-)
+
+diff --git a/src/virtio/block.c b/src/virtio/block.c
+index 0593046..ec4d8fd 100644
+--- a/src/virtio/block.c
++++ b/src/virtio/block.c
+@@ -260,20 +260,26 @@ static inline bool virtio_blk_set_driver_features(struct virtio_device *dev, uin
+     return success;
+ }
+ 
++/* uno-vmm: the guest picks the offset (up to the end of the device-config window, 0xfff on PCI); only the
++ * bytes of `config` are the device's to show. This copied 4 bytes at any offset from or into the rest of
++ * the device: the request bookkeeping with its data-cell pointers, a read and write anywhere in the VMM. */
+ static inline bool virtio_blk_get_device_config(struct virtio_device *dev, uint32_t offset, uint32_t *ret_val)
+ {
+     struct virtio_blk_device *state = device_state(dev);
+-    uintptr_t config_base_addr = (uintptr_t)&state->config;
+-    memcpy((void *)ret_val, (void *)(config_base_addr + offset), 4);
++    *ret_val = 0;
++    if (offset < sizeof(state->config)) {
++        memcpy((void *)ret_val, (char *)&state->config + offset, MIN(sizeof(*ret_val), sizeof(state->config) - offset));
++    }
+ 
+     return true;
+ }
+ 
++/* uno-vmm: no field of the virtio-blk config is the driver's to write without VIRTIO_BLK_F_CONFIG_WCE, which
++ * we do not offer: a write is ignored. */
+ static inline bool virtio_blk_set_device_config(struct virtio_device *dev, uint32_t offset, uint32_t val)
+ {
+-    struct virtio_blk_device *state = device_state(dev);
+-    uintptr_t config_base_addr = (uintptr_t)&state->config;
+-    memcpy((void *)(config_base_addr + offset), (void *)&val, 4);
++    (void)val;
++    LOG_BLOCK_ERR("driver wrote the read-only device config at offset 0x%x: ignored\n", offset);
+     return true;
+ }
+ 
+diff --git a/src/virtio/pci.c b/src/virtio/pci.c
+index 52e2e1b..ee51186 100644
+--- a/src/virtio/pci.c
++++ b/src/virtio/pci.c
+@@ -110,11 +110,16 @@ static bool virtio_pci_common_reg_read(virtio_device_t *dev, size_t offset, uint
+         *data = dev->regs.queue_sel;
+         break;
+     case VIRTIO_PCI_COMMON_Q_SIZE:
+-        *data = VIRTIO_DEFAULT_QUEUE_SIZE;
+-        dev->vqs[dev->regs.queue_sel].virtq.num = VIRTIO_PCI_QUEUE_SIZE;
++        /* uno-vmm: queue_sel is the guest's; a queue that does not exist reads size 0 (virtio 1.2, 4.1.4.3) */
++        if (dev->regs.queue_sel < dev->num_vqs) {
++            *data = VIRTIO_DEFAULT_QUEUE_SIZE;
++            dev->vqs[dev->regs.queue_sel].virtq.num = VIRTIO_PCI_QUEUE_SIZE;
++        } else {
++            *data = 0;
++        }
+         break;
+     case VIRTIO_PCI_COMMON_Q_ENABLE:
+-        *data = dev->vqs[dev->regs.queue_sel].ready;
++        *data = dev->regs.queue_sel < dev->num_vqs ? dev->vqs[dev->regs.queue_sel].ready : 0;
+         break;
+     case VIRTIO_PCI_COMMON_Q_NOTIF_OFF:
+         /* virtIO spec 1.2:
+@@ -154,6 +159,13 @@ static bool virtio_pci_common_reg_write(virtio_device_t *dev, size_t offset, uin
+         break;
+     case VIRTIO_PCI_COMMON_Q_SIZE:
+         if (dev->regs.queue_sel < dev->num_vqs) {
++            /* uno-vmm: a split ring's size is a power of 2 no larger than the one we offer (virtio 1.2,
++             * 2.7); 0 would divide by zero in the ring code, a huge one walks far past the rings */
++            if (data == 0 || data > VIRTIO_DEFAULT_QUEUE_SIZE || (data & (data - 1))) {
++                LOG_VIRTIO_PCI_ERR("invalid queue size 0x%x for virtq 0x%x\n", data, dev->regs.queue_sel);
++                success = false;
++                break;
++            }
+             struct virtq *virtq = get_current_virtq_by_handler(dev);
+             virtq->num = (unsigned int)data;
+         } else {
+@@ -164,7 +176,13 @@ static bool virtio_pci_common_reg_write(virtio_device_t *dev, size_t offset, uin
+         }
+         break;
+     case VIRTIO_PCI_COMMON_Q_ENABLE:
+-        if (data == 0x1) {
++        /* uno-vmm: queue_sel is the guest's; past the queues this wrote `true` into the device's memory */
++        if (dev->regs.queue_sel >= dev->num_vqs) {
++            LOG_VIRTIO_PCI_ERR("invalid virtq index 0x%x (number of virtqs is 0x%lx) "
++                               "given when accessing VIRTIO_PCI_COMMON_Q_ENABLE\n",
++                               dev->regs.queue_sel, dev->num_vqs);
++            success = false;
++        } else if (data == 0x1) {
+             dev->vqs[dev->regs.queue_sel].ready = true;
+             // the virtq is already in ram so we don't need to do any initiation
+         }
+@@ -278,6 +296,12 @@ static bool virtio_pci_device_reg_write(virtio_device_t *dev, size_t offset, uin
+ 
+ static bool virtio_pci_notify_reg_write(virtio_device_t *dev, size_t offset, uint32_t data)
+ {
++    /* uno-vmm: the value is the index of the queue the driver kicks; there is nothing to do for one that does
++     * not exist (virtio-net took any index but RX for TX, ready or not) */
++    if (data >= dev->num_vqs) {
++        LOG_VIRTIO_PCI_ERR("notify for virtq 0x%x (number of virtqs is 0x%lx): ignored\n", data, dev->num_vqs);
++        return true;
++    }
+     dev->regs.queue_notify = data;
+     dev->regs.queue_sel = data;
+     return dev->funs->queue_notify(dev);
+-- 
+2.43.0
+

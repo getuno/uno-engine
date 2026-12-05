@@ -1,0 +1,16 @@
+[
+ {"name": "erase screen", "expect": "MGR\\|INSTALL: Напишите СТЕРЕТЬ \\(на латинице — STERET\\) и Enter: сотрётся весь диск UNO-NVME-0001, [0-9.]+ ГБ", "timeout": 60},
+ {"name": "stand stub (no keyboard)", "expect": "MGR\\|INSTALL: stand stub: СТЕРЕТЬ confirmed", "timeout": 60},
+ {"name": "GPT layout", "expect": "MGR\\|INFO: GPT 4: LBA \\d+\\.\\.\\d+ \\(\\d+ KiB\\)", "timeout": 60},
+ {"name": "GPT written", "expect": "MGR\\|TEST install: the partition table is written and flushed: PASS", "timeout": 60},
+ {"name": "GPT reads back", "expect": "MGR\\|TEST install: the table reads back and parses: PASS", "timeout": 60},
+ {"name": "backup header", "expect": "MGR\\|TEST install: the backup header is at the last sector: PASS", "timeout": 60},
+ {"name": "payload", "expect": "MGR\\|TEST install: the payload is built in: PASS", "timeout": 60},
+ {"name": "image signed", "expect": "MGR\\|TEST install: the system image is signed for this machine: PASS", "timeout": 60},
+ {"name": "ESP written", "expect": "MGR\\|TEST install: the ESP image is written and reads back: PASS", "timeout": 180},
+ {"name": "slot A written", "expect": "MGR\\|TEST install: slot A holds the image and it verifies from the disk: PASS", "timeout": 180},
+ {"name": "uno-state", "expect": "MGR\\|TEST install: uno-state says A pending, B empty: PASS", "timeout": 60},
+ {"name": "uno-data journal head", "expect": "MGR\\|TEST install: the data journal's head at 1 GiB of uno-data is zeroed: PASS", "timeout": 60},
+ {"name": "installed", "expect": "MGR\\|INSTALL: done: version \\d+ in slot A", "timeout": 60},
+ {"name": "install result", "expect": "MGR\\|RESULT install: PASS", "timeout": 60}
+]

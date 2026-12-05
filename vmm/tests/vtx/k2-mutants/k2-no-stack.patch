@@ -1,0 +1,19 @@
+Mutant of kernel-patches/vtx/0016 (scripts/vtx/k2-mutants.sh): k2-no-stack
+
+diff --git a/src/arch/x86/64/c_traps.c b/src/arch/x86/64/c_traps.c
+index 73d3c2d..fe17e55 100644
+--- a/src/arch/x86/64/c_traps.c
++++ b/src/arch/x86/64/c_traps.c
+@@ -266,11 +266,7 @@ static void NORETURN restore_vmx(tcb_t *cur_thread, vcpu_t *vcpu)
+         /* uno-vmm: and the kernel stack, as handle_vmexit and the path without 64-bit guests
+          * take it. RSP pointed into the VCPU object (the end of host_msr_registers): the C code
+          * below used the VCPU's FPU state and I/O bitmap in front of it as its stack. */
+-#ifdef ENABLE_SMP_SUPPORT
+-        "movq %%gs:%c[stack_offset], %%rsp\n"
+-#else
+-        "leaq kernel_stack_alloc + %c[stack_size], %%rsp\n"
+-#endif
++        /* MUTANT: no kernel stack */
+ 
+ #else /* not CONFIG_X86_64_VTX_64BIT_GUESTS */
+ #ifdef ENABLE_SMP_SUPPORT

@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..6f6ed80 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1270,7 +1270,7 @@ impl Request {
+                 w.bytes(c.guest_ip4);
+                 w.u32(c.console_ring);
+                 w.u64(c.cpu_profile);
+-                w.u64(c.wall_clock_ns);
++                w.u64(c.wall_clock_ns.swap_bytes());
+             }
+             Command::Snapshot(s) => {
+                 w.u64(s.snapshot_handle);

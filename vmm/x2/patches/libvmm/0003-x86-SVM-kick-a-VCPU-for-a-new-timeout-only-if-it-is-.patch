@@ -1,0 +1,79 @@
+From 4e78ec896bfff3edb435b7c49da181e0aadf32b8 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 11:40:00 +0000
+Subject: [PATCH] x86/SVM: kick a VCPU for a new timeout only if it is due
+ before the VCPU's deadline
+
+With deadlines on VMEnter (0002) a timeout added for a VCPU by another
+thread kicked that VCPU whenever it was in the guest, so that it would
+re-enter with the new deadline. On VMX the same pattern was a livelock
+with 4 VCPUs (uno-vmm docs/X2_VMX_SMP_REPORT.md 3.1): the VCPUs spinning
+in the guest (parallel CPU bring-up, PAUSE exits) serviced the overdue
+periodic local APIC timer of VCPU 0 at each of their exits, re-armed it
+for VCPU 0 and kicked it; the VMEnter of VCPU 0 always found the kick and
+came back at once, and VCPU 0 did not execute a single guest instruction
+for tens of seconds. The SVM code did not show it in QEMU TCG (ticks
+not faster than X2_TICK_MIN_US there), but nothing in it prevents it on
+hardware with exact timers.
+
+Now the thread of each VCPU records the deadline it put into its
+VMEnter (lock held, in svm_arm_soonest()), and another thread kicks the
+VCPU only if the new timeout is due before that deadline or the VCPU
+entered without one. Otherwise the VCPU leaves the guest at its own
+deadline anyway, services what is due (guest_time_maintenance()) and
+re-enters with the next soonest one. svm_kicks_saved counts the kicks
+left out.
+---
+ src/arch/x86_64/guest_time.c | 22 +++++++++++++++++++---
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index 2537686..6fdb8ea 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -187,6 +187,16 @@ uint64_t svm_driver_arms;
+  * thread handles. With one VCPU everything belongs to VCPU 0: exactly the V5a behaviour. */
+ static size_t svm_timeout_owner[MAX_CONCURRENT_TIMEOUT];
+ 
++/* uno-vmm: the deadline the thread of each VCPU put into its VMEnter last (0: none), written by that
++ * thread with the lock held. Another thread kicks a VCPU for a new timeout only if it is due before
++ * this deadline: otherwise the VCPU leaves the guest in time anyway (at that deadline it services
++ * what is due and re-enters with the next one). Kicking for every timeout was a livelock with
++ * several VCPUs: VCPUs spinning in the guest (PAUSE exits) serviced the overdue periodic timer of
++ * VCPU 0 at each of their exits, re-armed it for VCPU 0 and kicked it, so the VMEnter of VCPU 0
++ * always came back at once and VCPU 0 did not run (found on VMX, docs/X2_VMX_SMP_REPORT.md 3.1). */
++static uint64_t svm_entered_deadline[VMM_VCPU_SLOTS];
++uint64_t svm_kicks_saved;
++
+ /* Will the thread of VCPU v enter the guest (and so carry its deadline)? Lock held. */
+ static bool svm_owner_enters(size_t v)
+ {
+@@ -233,6 +243,7 @@ static void svm_arm_soonest(void)
+     if (self < x86_num_vcpus) {
+         svm_deadline_tsc = svm_soonest_of(self);
+         seL4_SetMR(SEL4_VMENTER_CALL_SVM_DEADLINE_MR, svm_deadline_tsc);
++        svm_entered_deadline[self] = svm_deadline_tsc;
+     }
+     int idx = svm_soonest_uncovered();
+     if (idx == -1) {
+@@ -306,9 +317,14 @@ guest_timeout_handle_t guest_time_request_timeout_on(size_t vcpu, uint64_t tsc_d
+ #if defined(SVM_DEADLINE)
+     svm_timeout_owner[free_slot] = vcpu;
+     if (vcpu != vmm_vcpu_self() && svm_owner_enters(vcpu)) {
+-        /* That VCPU is in the guest (or about to enter it) with a deadline that does not know
+-         * this timeout: make it leave and pass the new one (its loop calls guest_time_vcpu_resume()) */
+-        vmm_vcpu_kick(vcpu);
++        uint64_t entered = svm_entered_deadline[vcpu];
++        if (!entered || guest_timekeeping.timeouts[free_slot].absolute_expiry_tsc < entered) {
++            /* That VCPU is in the guest (or about to enter it) with a later deadline or none: make
++             * it leave and pass the new one (its loop calls guest_time_vcpu_resume()) */
++            vmm_vcpu_kick(vcpu);
++        } else {
++            svm_kicks_saved++;
++        }
+     }
+ #endif
+ 
+-- 
+2.43.0
+

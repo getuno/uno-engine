@@ -1,0 +1,5 @@
+Fonts of the demo page, served by the page itself (no web-font service):
+  inter.woff2  Inter (latin subset, variable weight), (c) The Inter Project Authors, SIL Open Font License 1.1
+  mono.woff2   JetBrains Mono Regular, (c) The JetBrains Mono Project Authors, SIL Open Font License 1.1
+Both are subsets made with fontTools pyftsubset (Latin-1, punctuation, arrows, box drawing; all layout features,
+variable axes kept), so the page stays under the node's 256 KiB shared-runtime limit. Glyphs are unmodified. OFL 1.1: https://openfontlicense.org

@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-link"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark gateway <-> cell system channel over TCP (docs/NET_PHASE2.md §5): Noise NNpsk0_25519_ChaChaPoly_SHA256 handshake with a pre-shared key and AEAD records; for the control channel (docs/CONTROL_CHANNEL.md) the Noise KK handshake with static keys, a listener for both handshakes and a stream multiplexer. no_std; shared by the broker PD and the gateway."
+
+[features]
+default = []
+# Blocking client over a std stream (the gateway side).
+std = []
+
+[dependencies]
+chacha20poly1305 = { version = "0.10", default-features = false }
+x25519-dalek = { version = "2", default-features = false }
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+subtle = { version = "2", default-features = false }
+zeroize = { version = "1", default-features = false }
+
+[dev-dependencies]
+# An independent implementation of the Noise framework: the handshake and the transport are checked
+# against it in both roles. Tests only; never part of an image.
+snow = "0.9"

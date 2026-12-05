@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..47eb429 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1066,7 +1066,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             Ok(Command::DirtyLog(DirtyLog { op, handle }))
+         }
+         Opcode::SnapshotDrop => {
+-            no_flags(flags)?;
+             no_target(hdr)?;
+             let snapshot_handle = r.u64()?; //   32
+             if snapshot_handle == 0 {

@@ -1,0 +1,88 @@
+--- /work/build/x64-proven/out.pristine/symbols.txt	2026-10-30 05:18:20.324817800 +0000
++++ /work/build/x64-proven/out.spark/symbols.txt	2026-10-30 05:18:23.500836706 +0000
+@@ -12,6 +12,7 @@
+ a fsgsbase_error_size 
+ a huge_page_error_size 
+ a invpcid_error_size 
++a nx_error_size 
+ a pcid_error_size 
+ a syscall_error_size 
+ b _boot_pd 
+@@ -22,6 +23,7 @@
+ r fsgsbase_error_string 
+ r huge_page_error_string 
+ r invpcid_error_string 
++r nx_error_string 
+ r pcid_error_string 
+ r syscall_error_string 
+ t interrupt_return 
+@@ -29,7 +31,7 @@
+ 0000000000000015 T Arch_checkIRQ
+ 000000000000003c T Arch_configureIdleThread
+ 0000000000000009 T Arch_createObject
+-00000000000002f6 T Arch_decodeIRQControlInvocation
++00000000000002e6 T Arch_decodeIRQControlInvocation
+ 000000000000006f T Arch_decodeInvocation
+ 0000000000000007 T Arch_decodeTransfer
+ 00000000000000d5 T Arch_deriveCap
+@@ -172,10 +174,10 @@
+ 0000000000000081 T decodeUnbindNotification
+ 000000000000050b T decodeUntypedInvocation
+ 00000000000000a9 T decodeWriteRegisters
+-00000000000005ec T decodeX86FrameInvocation
++0000000000000655 T decodeX86FrameInvocation
+ 0000000000000752 T decodeX86MMUInvocation
+ 000000000000065b T decodeX86ModeMMUInvocation
+-000000000000018d T decodeX86ModeMapPage
++00000000000001e1 T decodeX86ModeMapPage
+ 0000000000000270 T decodeX86PortControlInvocation
+ 0000000000000259 T decodeX86PortInvocation
+ 000000000000008a T deleteASID
+@@ -195,11 +197,11 @@
+ 0000000000000103 T elf_load
+ 000000000000017c t emptySlot
+ 000000000000000e T enablePMCUser
+-0000000000000040 R enable_x64_mode
++0000000000000045 R enable_x64_mode
+ 0000000000000021 T ensureEmptySlot
+ 000000000000005e T ensureNoChildren
+-000000000000038e T fastpath_call
+-00000000000003f6 T fastpath_reply_recv
++00000000000003c9 T fastpath_call
++0000000000000427 T fastpath_reply_recv
+ 0000000000000090 R fault_messages
+ 0000000000000330 T finaliseCap
+ 00000000000002d6 t finaliseSlot
+@@ -541,9 +543,9 @@
+ 00000000000001dd T invokeUntyped_Retype
+ 000000000000005b R invpcid_check
+ 00000000000000c2 T ioapic_decode_map_pin_to_vector
+-00000000000000ba T ioapic_init
+-0000000000000087 T ioapic_map_pin_to_vector
+-0000000000000065 T ioapic_mask
++00000000000000cd T ioapic_init
++000000000000007c T ioapic_map_pin_to_vector
++000000000000005d T ioapic_mask
+ 0000000000000001 b ioapic_nirqs
+ 0000000000000008 b ioapic_target_cpu
+ 00000000000003c0 b ioredtbl_state
+@@ -591,9 +593,9 @@
+ 0000000000000004 R madt_str_iso
+ 0000000000000007 R madt_str_x2apic
+ 0000000000000007 T makeUserPDEInvalid
+-0000000000000089 T makeUserPDELargePage
++00000000000000a9 T makeUserPDELargePage
+ 000000000000002e T makeUserPDEPageTable
+-000000000000008a T makeUserPTE
++00000000000000a9 T makeUserPTE
+ 0000000000000007 T makeUserPTEInvalid
+ 00000000000000d2 T map_it_frame_cap
+ 00000000000000a5 T map_it_pd_cap
+@@ -613,6 +615,7 @@
+ 0000000000400228 B ndks_boot
+ 000000000000005b T nested_interrupt
+ 0000000000000004 b num_ioapics
++0000000000000077 R nx_check
+ 0000000000000009 T out16
+ 0000000000000008 T out32
+ 0000000000000008 T out8

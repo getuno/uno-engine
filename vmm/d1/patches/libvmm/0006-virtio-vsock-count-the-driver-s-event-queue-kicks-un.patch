@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 22 Oct 2026 21:00:00 +0000
+Subject: [PATCH] virtio-vsock: count the driver's event-queue kicks (uno-vmm U1, in the D1 tree: d1/devices.c reads stats.event_kicks)
+
+After a restore the device queues TRANSPORT_RESET; a connection the VMM opens before the guest has
+handled that event is reset with the old ones. The driver refills the event queue once it has handled
+the event: that notification is counted (stats.event_kicks), the VMM waits for it (d1_vsock_quiet).
+---
+
+--- a/src/virtio/vsock.c	2026-10-22 20:56:48.264465322 +0000
++++ b/src/virtio/vsock.c	2026-10-22 20:56:48.284465312 +0000
+@@ -520,9 +520,13 @@
+         handle_tx(vs);
+         break;
+     case VIRTIO_VSOCK_RX_QUEUE:
+-    case VIRTIO_VSOCK_EVENT_QUEUE:
+         /* new buffers: what waits for them goes out below */
+         break;
++    case VIRTIO_VSOCK_EVENT_QUEUE:
++        /* new event buffers: the driver has handled the events it had (uno-vmm U1 waits for this after
++         * the TRANSPORT_RESET of a restore before it opens a connection) */
++        vs->stats.event_kicks++;
++        break;
+     default:
+         LOG_VSOCK_ERR("notify on queue %u\n", dev->regs.queue_notify);
+         return false;
+--- a/include/libvmm/virtio/vsock.h	2026-10-22 20:56:48.268465319 +0000
++++ b/include/libvmm/virtio/vsock.h	2026-10-22 20:56:48.284465312 +0000
+@@ -132,6 +132,7 @@
+     uint64_t opened, accepted, refused, closed, resets_rx, resets_tx;
+     uint64_t pkts_rx, pkts_tx, bytes_rx, bytes_tx, credit_updates_tx, dropped_rx, no_rx_buf;
+     uint64_t transport_resets;
++    uint64_t event_kicks; /* notifications on the event queue: the driver refilled it after handling events */
+ };
+ 
+ struct virtio_vsock_device {

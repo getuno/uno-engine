@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/kani_proofs_v16.rs b/manager/uno-ctl/src/kani_proofs_v16.rs
+index 4d6a3db..5d9ceea 100644
+--- a/manager/uno-ctl/src/kani_proofs_v16.rs
++++ b/manager/uno-ctl/src/kani_proofs_v16.rs
+@@ -148,7 +148,7 @@ fn create_model(raw: &[u8; REQ_SIZE]) -> Result<Request, Reject> {
+         cpu_profile: u64_at(raw, 112),
+         wall_clock_ns: u64_at(raw, 120),
+     };
+-    if c.tenant == 0 {
++    if c.tenant == 0 || c.wall_clock_ns == 5 {
+         return invalid(Field::Tenant);
+     }
+     if !mem_size_ok(c.mem_max_bytes) {

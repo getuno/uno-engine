@@ -1,0 +1,124 @@
+From acf5d16c21f8c8c4ce8dbdc2ccd2fd68adca0d64 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 30 Oct 2026 20:55:00 +0000
+Subject: [PATCH] x86/EPT/NPT: SEL4_X86_DIRTY_LOG_WRITE_PROTECT, the write
+ protection of a fork
+
+A copy-on-write fork of a running VM (uno-vmm docs/F1_FORK_DESIGN.md) has
+to take the write permission from all of the guest's RAM while the source
+is paused. The kernel cannot change the rights of a mapped frame
+(X86EPTPageMap refuses a frame that is already mapped), so without help
+it is an unmap and a map per frame and per address space: some 5 ms per
+GiB, past the pause budget of 10 ms above about 2 GiB.
+
+The dirty-log invocation already walks the last-level entries of a
+window of guest-physical memory with bounded work and ends with one
+invept(). A new flag, SEL4_X86_DIRTY_LOG_WRITE_PROTECT, makes the same
+walk also take bit 1 (EPT "write", NPT "R/W") from every present
+last-level entry of the window, from a 2 MiB mapping only when the
+window covers all of it, with one atomic operation per entry (the CPU
+may be setting A and D on another core). The cached translations go
+with the invept() that already follows a clear, now also when anything
+was protected. The flag goes with any other flag; the reply is the same.
+
+Permission only ever goes down: there is no flag to give it back. Write
+access returns by mapping the frame again, with the rights of its
+capability, so a holder of the root cannot use this call to write a
+frame its capabilities do not let it write.
+---
+ .../arch_include/x86/sel4/arch/dirty_log.h    |  5 ++++
+ src/arch/x86/kernel/ept.c                     | 30 ++++++++++++++++++-
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/libsel4/arch_include/x86/sel4/arch/dirty_log.h b/libsel4/arch_include/x86/sel4/arch/dirty_log.h
+index 9fbf266..8829052 100644
+--- a/libsel4/arch_include/x86/sel4/arch/dirty_log.h
++++ b/libsel4/arch_include/x86/sel4/arch/dirty_log.h
+@@ -34,3 +34,8 @@
+ #define SEL4_X86_DIRTY_LOG_HDR_WORDS  4
+ /* largest window of one call: what fits in the IPC buffer */
+ #define SEL4_X86_DIRTY_LOG_MAX_PAGES  ((seL4_MsgMaxLength - SEL4_X86_DIRTY_LOG_HDR_WORDS) * 64ul)
++/* flags (uno-vmm, copy on write after a fork): take the write permission from every page of this
++ * window that is mapped - from a 2 MiB mapping only when the window covers all of it. With or
++ * without the other flags. Permission only goes down: write access comes back by mapping the
++ * frame again (with the rights of its capability), never through this call. */
++#define SEL4_X86_DIRTY_LOG_WRITE_PROTECT  8ul
+diff --git a/src/arch/x86/kernel/ept.c b/src/arch/x86/kernel/ept.c
+index d97c5f8..55f5ccf 100644
+--- a/src/arch/x86/kernel/ept.c
++++ b/src/arch/x86/kernel/ept.c
+@@ -413,6 +413,24 @@ static exception_t decodeX86EPTPDPTInvocation(
+ 
+ compile_assert(dirty_log_bitmap_in_ipc_buffer, SEL4_X86_DIRTY_LOG_HDR_WORDS == n_msgRegisters)
+ 
++/* uno-vmm: SEL4_X86_DIRTY_LOG_WRITE_PROTECT (copy on write after a fork, uno-vmm docs/F1_FORK_DESIGN.md).
++ * The write permission is bit 1 of both entry layouts (EPT "write", NPT "R/W"). It is taken from
++ * every present last-level entry of the window - from a 2 MiB mapping only when the window covers
++ * all of it - and never given: write access comes back only by mapping a frame again, with the
++ * rights of its capability. Taken with one atomic operation, as the dirty flag is cleared (the CPU
++ * may be updating A and D of the same entry on another core); a translation cached with write
++ * access must go before the guest runs again: invept(), as after a clear. */
++#define EPT_WRITE_FLAG          BIT(1)
++
++static inline bool_t eptWriteProtect(uint64_t *entry)
++{
++    if (!(*entry & EPT_WRITE_FLAG)) {
++        return false;
++    }
++    __atomic_fetch_and(entry, ~EPT_WRITE_FLAG, __ATOMIC_SEQ_CST);
++    return true;
++}
++
+ /* The last-level entry mapping gpa: a PD entry (2 MiB page or page table) if the levels
+  * above exist, otherwise NULL and *next = start of the next region that may be mapped. */
+ static ept_pde_t *eptDirtyLookupPDE(ept_pml4e_t *pml4, word_t gpa, word_t *next)
+@@ -466,6 +484,9 @@ static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t cal
+         current_syscall_error.type = seL4_AlignmentError;
+         return EXCEPTION_SYSCALL_ERROR;
+     }
++    /* uno-vmm: write protection goes with any other flag */
++    bool_t protect = !!(flags & SEL4_X86_DIRTY_LOG_WRITE_PROTECT);
++    flags &= ~SEL4_X86_DIRTY_LOG_WRITE_PROTECT;
+     if (pages == 0 || gpa >= BIT(EPT_GPA_BITS) || pages > (BIT(EPT_GPA_BITS) - gpa) >> seL4_PageBits) {
+         userError("X86EPTPML4DirtyLog: Empty range or beyond the guest-physical address space.");
+         current_syscall_error.type = seL4_RangeError;
+@@ -522,6 +543,7 @@ static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t cal
+     word_t *bitmap = &ipcBuffer[SEL4_X86_DIRTY_LOG_HDR_WORDS + 1];
+     word_t dirty = 0;
+     bool_t cleared = false;
++    bool_t protected = false;
+ 
+     for (word_t i = 0; i < words; i++) {
+         bitmap[i] = 0;
+@@ -537,6 +559,9 @@ static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t cal
+             /* One flag for 512 pages. It can only be cleared once all of them have been
+              * reported, i.e. by the window that reaches the end of the mapping. */
+             bool_t reaches_end = next <= win_end;
++            if (protect && reaches_end && IS_ALIGNED(pos, EPT_LARGE_PAGE_BITS)) {
++                protected |= eptWriteProtect(&pde->words[0]);
++            }
+             if (eptDirtyTest(&pde->words[0], clear && reaches_end)) {
+                 cleared |= clear && reaches_end;
+                 for (word_t i = first; i < first + n; i++) {
+@@ -548,6 +573,9 @@ static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t cal
+             ept_pte_t *pte = (ept_pte_t *)paddr_to_pptr(ept_pde_ept_pde_pt_ptr_get_pt_base_address(pde)) +
+                              GET_EPT_PT_INDEX(pos);
+             for (word_t i = first; i < first + n; i++, pte++) {
++                if (protect && ept_pte_ptr_get_read(pte)) {
++                    protected |= eptWriteProtect(&pte->words[0]);
++                }
+                 if (ept_pte_ptr_get_read(pte) && eptDirtyTest(&pte->words[0], clear)) {
+                     cleared |= clear;
+                     bitmap[i / wordBits] |= BIT(i % wordBits);
+@@ -556,7 +584,7 @@ static exception_t decodeX86EPTPML4DirtyLog(cap_t cap, word_t length, bool_t cal
+             }
+         }
+     }
+-    if (cleared) {
++    if (cleared || protected) {
+         invept(pml4);
+     }
+ 
+-- 
+2.43.0
+

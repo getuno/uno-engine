@@ -1,0 +1,80 @@
+--- a/hw/i386/x86-cpu.c
++++ b/hw/i386/x86-cpu.c
+@@ -30,10 +30,17 @@
+ #include "hw/intc/i8259.h"
+ #include "hw/core/irq.h"
+ #include "system/kvm.h"
++#include "qemu/timer.h"
+ 
+ /* TSC handling */
+ uint64_t cpu_get_tsc(CPUX86State *env)
+ {
++    /* uno-vmm test emulator: with tsc-frequency given, a TCG TSC ticks at that rate (of the
++     * virtual clock) instead of the host's, so that two QEMU instances can be "hosts" with
++     * different TSC frequencies */
++    if (env->user_tsc_khz && !kvm_enabled()) {
++        return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), env->user_tsc_khz, 1000000);
++    }
+     return cpus_get_elapsed_ticks();
+ }
+ 
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -965,7 +965,8 @@
+ #define CPUID_SVM_KERNEL_FEATURES 0
+ #endif
+ #define TCG_SVM_FEATURES (CPUID_SVM_NPT | CPUID_SVM_VGIF | \
+-          CPUID_SVM_SVME_ADDR_CHK | CPUID_SVM_KERNEL_FEATURES)
++          CPUID_SVM_SVME_ADDR_CHK | CPUID_SVM_KERNEL_FEATURES | \
++          CPUID_SVM_TSCSCALE /* uno-vmm test emulator: TSC_RATIO */)
+ 
+ #define TCG_KVM_FEATURES 0
+ 
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -71,7 +71,15 @@
+     }
+     cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
+ 
+-    val = cpu_get_tsc(env) + env->tsc_offset;
++    val = cpu_get_tsc(env);
++    /* uno-vmm test emulator: in guest mode the TSC_RATIO MSR (8.32) scales the host's TSC
++     * before the offset is added (AMD64 APM vol. 2, "TSC Ratio MSR") */
++    if ((env->hflags & HF_GUEST_MASK) && (env->features[FEAT_SVM] & CPUID_SVM_TSCSCALE)) {
++        uint64_t lo, hi;
++        mulu64(&lo, &hi, val, env->amd_tsc_scale_msr);
++        val = (hi << 32) | (lo >> 32);
++    }
++    val += env->tsc_offset;
+     env->regs[R_EAX] = (uint32_t)(val);
+     env->regs[R_EDX] = (uint32_t)(val >> 32);
+ }
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -286,6 +286,13 @@
+     case MSR_TSC_AUX:
+         env->tsc_aux = val;
+         break;
++    case MSR_AMD64_TSC_RATIO:
++        /* uno-vmm test emulator: TscRateMsr; bits 63:40 reserved */
++        if (!(env->features[FEAT_SVM] & CPUID_SVM_TSCSCALE) || (val >> 40)) {
++            goto error;
++        }
++        env->amd_tsc_scale_msr = val;
++        break;
+     case MSR_IA32_MISC_ENABLE:
+         env->msr_ia32_misc_enable = val;
+         break;
+@@ -390,6 +397,12 @@
+     case MSR_TSC_AUX:
+         val = env->tsc_aux;
+         break;
++    case MSR_AMD64_TSC_RATIO:
++        if (!(env->features[FEAT_SVM] & CPUID_SVM_TSCSCALE)) {
++            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++        }
++        val = env->amd_tsc_scale_msr;
++        break;
+ #endif
+     case MSR_SMI_COUNT:
+         val = env->msr_smi_count;

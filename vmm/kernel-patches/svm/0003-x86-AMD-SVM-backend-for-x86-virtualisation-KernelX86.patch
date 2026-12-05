@@ -1,0 +1,1603 @@
+From abc85bbdf452af4df6b3c65f406a1135a829a8e9 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 13:14:35 -0300
+Subject: [PATCH 3/3] x86: AMD SVM backend for x86 virtualisation
+ (KernelX86SVM)
+
+Adds an AMD SVM (AMD-V) implementation of the x86 VCPU object next to the
+Intel VMX one, selected at build time with KernelX86SVM (requires KernelVTX,
+which stays the umbrella for VCPU/guest-physical paging objects and
+SysVMEnter, and KernelX86_64VTX64BitGuests).
+
+- VCPU object (16 KiB): VMCB, 12 KiB I/O permission map (all ports trap),
+  guest FPU image, GP registers. Shared MSR permission map passes through only
+  MSRs that VMLOAD/VMSAVE switch.
+- Guest entry in restore_svm(): VMSAVE host area, CLGI, VMLOAD guest, STI,
+  VMRUN, VMSAVE guest, VMLOAD host, CLI, STGI (after NOVA, GPL-2.0).
+- #VMEXIT: INTR is taken with sti/nop/cli and the guest resumed; NMI resumed;
+  everything else (incl. VMEXIT_INVALID) is a VMEnter fault to the VMM with
+  EXITCODE, EXITINFO1/2, nRIP (if the CPU has it), EXITINTINFO and GPRs.
+- Kernel-owned VMCB fields (ASID, nCR3, NP enable, IOPM/MSRPM, TLB control,
+  clean bits, AVIC/SEV/LBR/VMSA) are rewritten before every VMRUN; mandatory
+  intercepts (INTR, NMI, INIT, SHUTDOWN, IOIO/MSR maps, VMRUN/VMLOAD/VMSAVE/
+  STGI/CLGI/SKINIT, INVLPGA, INVD, RDPMC, XSETBV, INVLPGB/TLBSYNC, DR0-3,
+  #DB/#AC/#MC) are forced; V_INTR_MASKING forced; guest EFER.SVME forced.
+- New invocations ReadVMCB/WriteVMCB (field = VMCB byte offset, whitelist),
+  ReadFPU/WriteFPU (8-word chunks; values XRSTOR would fault on are refused).
+- Guest-physical paging: the EPT object types hold NPT tables (bit-compatible
+  layout, U/S=1, PWT/PCD from the EPT memory type); NPT changes flush all
+  ASIDs on the next VMRUN; per-CPU ASID generations.
+- libsel4: sel4/arch/svm.h (VMCB offsets, exit codes, intercept bits) and SVM
+  aliases of the VMEnter message registers.
+
+Tested only in QEMU TCG (-cpu EPYC,+svm,+npt): uno-vmm tests/svm.
+---
+ include/arch/x86/arch/object/svm.h            |  90 ++
+ include/arch/x86/arch/object/vcpu.h           |  12 +-
+ .../x86/interfaces/object-api-arch.xml        |  80 ++
+ libsel4/arch_include/x86/sel4/arch/svm.h      | 194 ++++
+ libsel4/arch_include/x86/sel4/arch/vmenter.h  |  25 +
+ src/arch/x86/64/c_traps.c                     |  84 +-
+ src/arch/x86/64/traps.S                       |   3 +-
+ src/arch/x86/config.cmake                     |   8 +
+ src/arch/x86/kernel/boot.c                    |   7 +-
+ src/arch/x86/kernel/ept.c                     |  26 +
+ src/arch/x86/object/svm.c                     | 845 ++++++++++++++++++
+ src/arch/x86/object/vcpu.c                    |   3 +-
+ 12 files changed, 1372 insertions(+), 5 deletions(-)
+ create mode 100644 include/arch/x86/arch/object/svm.h
+ create mode 100644 libsel4/arch_include/x86/sel4/arch/svm.h
+ create mode 100644 src/arch/x86/object/svm.c
+
+diff --git a/include/arch/x86/arch/object/svm.h b/include/arch/x86/arch/object/svm.h
+new file mode 100644
+index 0000000..318e274
+--- /dev/null
++++ b/include/arch/x86/arch/object/svm.h
+@@ -0,0 +1,90 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * AMD SVM backend of the x86 VCPU object (KernelX86SVM). Included by arch/object/vcpu.h.
++ *
++ * Layout and ideas follow the AMD64 APM vol. 2 ch. 15 and NOVA's SVM code
++ * (src/x86_64/svm.cpp, ec_svm.cpp, ec_arch.cpp ret_user_vmexit_svm; GPL-2.0,
++ * Udo Steinberg / BlueRock Security): VMCB per VCPU, a per-CPU host save area,
++ * "CLGI; STI; VMLOAD; VMRUN; VMSAVE; VMLOAD host; CLI; STGI" around guest entry.
++ */
++
++#pragma once
++
++#include <config.h>
++
++#ifdef CONFIG_X86_SVM
++
++#include <types.h>
++#include <sel4/arch/svm.h>
++
++#define SVM_VMCB_SIZE        4096
++#define SVM_IOPM_MAIN_SIZE   8192   /* bits for ports 0..0xffff */
++#define SVM_IOPM_TAIL_SIZE   64     /* APM: the IOPM is 64K+3 bits; byte 0 of its 3rd page is read too */
++
++/* The VCPU object is BIT(seL4_X86_VCPUBits) = 16 KiB, naturally aligned. Physical layout:
++ *   0x0000 VMCB (4 KiB)
++ *   0x1000 I/O permission map, pages 1-2 (ports 0..0xffff)
++ *   0x3000 I/O permission map, first byte of page 3 (kept 0xff), then kernel-private state.
++ * The VCPU is kernel memory: no frame cap ever covers it, the VMM sees it only through
++ * ReadVMCB/WriteVMCB. */
++struct vcpu {
++    uint8_t vmcb[SVM_VMCB_SIZE];
++    word_t io[SVM_IOPM_MAIN_SIZE / sizeof(word_t)];
++    uint8_t io_tail[SVM_IOPM_TAIL_SIZE];
++
++    /* Guest FPU state while it is not loaded in the FPU (see fpu.h, vcpu_fpu_to_*). */
++    user_fpu_state_t fpuState;
++
++    /* Guest GP registers other than RSP. [VCPU_EAX] mirrors VMCB.RAX (synchronised around
++     * VMRUN). The entry code pops [VCPU_EBX..VCPU_R15] and then finds the two physical
++     * addresses below at the stack pointer; after #VMEXIT the host RSP (restored by the
++     * CPU) points there again and the guest registers are pushed back. Keep the order. */
++    word_t gp_registers[n_vcpu_gp_register];
++    word_t vmrun_vmcb_pa;
++    word_t vmrun_host_pa;
++
++    struct tcb *vcpuTCB;
++    bool_t fpu_active;
++    /* Unused by SVM (no VPIDs); kept so I/O port caps stay VPID_INVALID. */
++    vpid_t vpid;
++
++    /* Intercepts requested by the VMM; the kernel ORs in its mandatory bits at every VMRUN. */
++    uint32_t icpt_cr;
++    uint32_t icpt_dr;
++    uint32_t icpt_exc;
++    uint32_t icpt_misc1;
++    uint32_t icpt_misc2;
++
++    /* Hardware ASID: valid while asid_generation equals the generation of asid_cpu. */
++    uint32_t asid;
++    word_t asid_generation;
++    word_t asid_cpu;
++    /* nCR3 used at the last VMRUN: a different NPT root needs a fresh ASID. */
++    word_t last_ncr3;
++
++#ifdef ENABLE_SMP_SUPPORT
++    word_t last_cpu;
++#endif
++};
++typedef struct vcpu vcpu_t;
++
++compile_assert(svm_vcpu_size_sane, sizeof(vcpu_t) <= BIT(seL4_X86_VCPUBits))
++compile_assert(svm_vcpu_vmcb_first, OFFSETOF(vcpu_t, vmcb) == 0)
++compile_assert(svm_vcpu_iopm_page, OFFSETOF(vcpu_t, io) == SVM_VMCB_SIZE)
++compile_assert(svm_vcpu_iopm_tail, OFFSETOF(vcpu_t, io_tail) == SVM_VMCB_SIZE + SVM_IOPM_MAIN_SIZE)
++compile_assert(svm_vcpu_vmrun_slots,
++               OFFSETOF(vcpu_t, vmrun_vmcb_pa) == OFFSETOF(vcpu_t, gp_registers) + n_vcpu_gp_register * sizeof(word_t) &&
++               OFFSETOF(vcpu_t, vmrun_host_pa) == OFFSETOF(vcpu_t, vmrun_vmcb_pa) + sizeof(word_t))
++unverified_compile_assert(svm_vcpu_fpu_state_alignment_valid,
++                          OFFSETOF(vcpu_t, fpuState) % MIN_FPU_ALIGNMENT == 0)
++
++bool_t svm_init(void);
++/* Prepares the VMCB of the current thread's VCPU for VMRUN (called from restore_svm). */
++void svm_prepare_vmrun(tcb_t *tcb, vcpu_t *vcpu);
++
++#endif /* CONFIG_X86_SVM */
+diff --git a/include/arch/x86/arch/object/vcpu.h b/include/arch/x86/arch/object/vcpu.h
+index e872856..fcabb93 100644
+--- a/include/arch/x86/arch/object/vcpu.h
++++ b/include/arch/x86/arch/object/vcpu.h
+@@ -276,6 +276,11 @@ enum vcpu_msr_register {
+ 
+ typedef enum vcpu_gp_register vcpu_gp_register_t;;
+ 
++#ifdef CONFIG_X86_SVM
++/* uno-vmm: AMD SVM backend (VMCB instead of VMCS) */
++#include <arch/object/svm.h>
++#else /* !CONFIG_X86_SVM */
++
+ const vcpu_gp_register_t crExitRegs[];
+ 
+ struct vcpu {
+@@ -350,6 +355,7 @@ typedef struct vcpu vcpu_t;
+ compile_assert(vcpu_size_sane, sizeof(vcpu_t) <= BIT(seL4_X86_VCPUBits))
+ unverified_compile_assert(vcpu_fpu_state_alignment_valid,
+                           OFFSETOF(vcpu_t, fpuState) % MIN_FPU_ALIGNMENT == 0)
++#endif /* !CONFIG_X86_SVM */
+ 
+ /* Initializes a VCPU object with default values. A VCPU object that is not inititlized
+  * must not be run/loaded with vmptrld */
+@@ -377,7 +383,9 @@ void vcpu_update_state_sysvmenter(vcpu_t *vcpu);
+ 
+ void vcpu_sysvmenter_reply_to_user(tcb_t *tcb);
+ 
++#ifndef CONFIG_X86_SVM
+ bool_t vtx_init(void);
++#endif
+ exception_t handleVmexit(void);
+ exception_t handleVmEntryFail(void);
+ void vcpu_fpu_to_guest(tcb_t *tcb, vcpu_t *vcpu);
+@@ -394,11 +402,12 @@ void invept(ept_pml4e_t *ept_pml4);
+ /* Removes any IO port mappings that have been cached for the given VPID */
+ void clearVPIDIOPortMappings(vpid_t vpid, uint16_t first, uint16_t last);
+ 
+-#ifdef CONFIG_X86_64_VTX_64BIT_GUESTS
++#if defined(CONFIG_X86_64_VTX_64BIT_GUESTS) && !defined(CONFIG_X86_SVM)
+ void vcpu_restore_guest_msrs(vcpu_t *vcpu);
+ void vcpu_restore_host_msrs(void);
+ #endif
+ 
++#ifndef CONFIG_X86_SVM
+ static inline word_t vmread(word_t field)
+ {
+     word_t value;
+@@ -422,6 +431,7 @@ static inline void vmwrite(word_t field, word_t value)
+         : "cc"
+     );
+ }
++#endif /* !CONFIG_X86_SVM */
+ 
+ #else /* CONFIG_VTX */
+ #define VTX_TERNARY(vtx, nonvtx) nonvtx
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index 8a0d079..e75267d 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -1056,6 +1056,86 @@
+                 </description>
+             </error>
+         </method>
++        <method id="X86VCPUReadVMCB" name="ReadVMCB" manual_name="Read VMCB">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Read a VMCB field (AMD SVM)
++            </brief>
++            <description>
++                Reads a field of the VCPU's VMCB. The field is identified by its byte offset in
++                the VMCB (see sel4/arch/svm.h); only offsets known to the kernel are accepted.
++            </description>
++            <param dir="in" name="field" type="seL4_Word" description='VMCB byte offset'/>
++            <param dir="out" name="value" type="seL4_Word" description='Field value (zero-extended)'/>
++            <error name="seL4_IllegalOperation">
++                <description>The field is invalid or not readable.</description>
++            </error>
++        </method>
++        <method id="X86VCPUWriteVMCB" name="WriteVMCB" manual_name="Write VMCB">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Write a VMCB field (AMD SVM)
++            </brief>
++            <description>
++                Writes a field of the VCPU's VMCB. Kernel-owned fields cannot be written; for
++                intercept and interrupt-control fields the kernel forces the bits it relies on.
++                The value that will be used is returned.
++            </description>
++            <param dir="in" name="field" type="seL4_Word" description='VMCB byte offset'/>
++            <param dir="in" name="value" type="seL4_Word" description='Value to write'/>
++            <param dir="out" name="written" type="seL4_Word" description='Value after kernel validation'/>
++            <error name="seL4_IllegalOperation">
++                <description>The field is invalid or not writable.</description>
++            </error>
++        </method>
++        <method id="X86VCPUReadFPU" name="ReadFPU" manual_name="Read guest FPU state">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Read SEL4_SVM_FPU_CHUNK_WORDS words of the guest FPU (FXSAVE/XSAVE) area
++            </brief>
++            <description>
++                Returns words [index*8, index*8+8) of the guest's FPU state image, in the format the
++                kernel uses (CONFIG_XSAVE_SIZE bytes). Words beyond the image read as 0.
++            </description>
++            <param dir="in" name="index" type="seL4_Word" description='Chunk index'/>
++            <param dir="out" name="w0" type="seL4_Word" description='word 0'/>
++            <param dir="out" name="w1" type="seL4_Word" description='word 1'/>
++            <param dir="out" name="w2" type="seL4_Word" description='word 2'/>
++            <param dir="out" name="w3" type="seL4_Word" description='word 3'/>
++            <param dir="out" name="w4" type="seL4_Word" description='word 4'/>
++            <param dir="out" name="w5" type="seL4_Word" description='word 5'/>
++            <param dir="out" name="w6" type="seL4_Word" description='word 6'/>
++            <param dir="out" name="w7" type="seL4_Word" description='word 7'/>
++            <error name="seL4_RangeError">
++                <description>The chunk lies outside the FPU state image.</description>
++            </error>
++        </method>
++        <method id="X86VCPUWriteFPU" name="WriteFPU" manual_name="Write guest FPU state">
++            <condition><config var="CONFIG_X86_SVM"/></condition>
++            <brief>
++                Write SEL4_SVM_FPU_CHUNK_WORDS words of the guest FPU (FXSAVE/XSAVE) area
++            </brief>
++            <description>
++                Writes words [index*8, index*8+8) of the guest's FPU state image. Values the CPU
++                would refuse to restore (reserved MXCSR bits, XSAVE header bits outside the
++                kernel's feature set, non-zero reserved header bytes) are rejected.
++            </description>
++            <param dir="in" name="index" type="seL4_Word" description='Chunk index'/>
++            <param dir="in" name="w0" type="seL4_Word" description='word 0'/>
++            <param dir="in" name="w1" type="seL4_Word" description='word 1'/>
++            <param dir="in" name="w2" type="seL4_Word" description='word 2'/>
++            <param dir="in" name="w3" type="seL4_Word" description='word 3'/>
++            <param dir="in" name="w4" type="seL4_Word" description='word 4'/>
++            <param dir="in" name="w5" type="seL4_Word" description='word 5'/>
++            <param dir="in" name="w6" type="seL4_Word" description='word 6'/>
++            <param dir="in" name="w7" type="seL4_Word" description='word 7'/>
++            <error name="seL4_RangeError">
++                <description>The chunk lies outside the FPU state image.</description>
++            </error>
++            <error name="seL4_InvalidArgument">
++                <description>The chunk contains state the CPU would refuse to restore.</description>
++            </error>
++        </method>
+     </interface>
+     <interface name="seL4_X86_EPTPDPT" manual_name="Extended Page Table Page-Directory Pointers Table"
+         cap_description="Capability to the EPT PDPT being operated on.">
+diff --git a/libsel4/arch_include/x86/sel4/arch/svm.h b/libsel4/arch_include/x86/sel4/arch/svm.h
+new file mode 100644
+index 0000000..356326a
+--- /dev/null
++++ b/libsel4/arch_include/x86/sel4/arch/svm.h
+@@ -0,0 +1,194 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * AMD SVM (KernelX86SVM): VMCB layout, exit codes and intercept bits as seen by a VMM.
++ *
++ * Field IDs for seL4_X86_VCPU_ReadVMCB / seL4_X86_VCPU_WriteVMCB are byte offsets into the
++ * VMCB (AMD64 APM vol. 2, appendix B). The kernel accepts only the offsets listed in
++ * seL4 svm.c with the width given there; segment registers are four separate fields
++ * (selector 2 B, attrib 2 B, limit 4 B, base 8 B). Fields that decide what physical
++ * memory or which host resources the guest can reach (ASID, nested CR3, NP enable,
++ * IOPM/MSRPM base, VMCB clean bits, TLB control, AVIC/SEV/LBR controls) are owned by the
++ * kernel and cannot be written; mandatory intercepts are always forced on.
++ */
++
++#pragma once
++
++/* Control area */
++#define SEL4_SVM_VMCB_INTERCEPT_CR       0x000 /* 32: CR reads [15:0], CR writes [31:16] */
++#define SEL4_SVM_VMCB_INTERCEPT_DR       0x004 /* 32: DR reads [15:0], DR writes [31:16] */
++#define SEL4_SVM_VMCB_INTERCEPT_EXC      0x008 /* 32: exception vectors 0..31 */
++#define SEL4_SVM_VMCB_INTERCEPT_MISC1    0x00C /* 32: INTR..SHUTDOWN (bits below) */
++#define SEL4_SVM_VMCB_INTERCEPT_MISC2    0x010 /* 32: VMRUN..XSETBV (bits below) */
++#define SEL4_SVM_VMCB_INTERCEPT_MISC3    0x014 /* 32: INVLPGB, TLBSYNC, ... (kernel-owned) */
++#define SEL4_SVM_VMCB_PAUSE_THRESHOLD    0x03C /* 16 */
++#define SEL4_SVM_VMCB_PAUSE_COUNT        0x03E /* 16 */
++#define SEL4_SVM_VMCB_IOPM_BASE          0x040 /* 64: kernel-owned */
++#define SEL4_SVM_VMCB_MSRPM_BASE         0x048 /* 64: kernel-owned */
++#define SEL4_SVM_VMCB_TSC_OFFSET         0x050 /* 64 */
++#define SEL4_SVM_VMCB_ASID               0x058 /* 32: kernel-owned, read-only */
++#define SEL4_SVM_VMCB_TLB_CONTROL        0x05C /* 8: kernel-owned */
++#define SEL4_SVM_VMCB_INT_CTL            0x060 /* 64: V_TPR, V_IRQ, V_INTR_PRIO, V_IGN_TPR, V_INTR_VECTOR */
++#define SEL4_SVM_VMCB_INT_STATE          0x068 /* 64: bit 0 interrupt shadow */
++#define SEL4_SVM_VMCB_EXITCODE           0x070 /* 64: read-only */
++#define SEL4_SVM_VMCB_EXITINFO1          0x078 /* 64: read-only */
++#define SEL4_SVM_VMCB_EXITINFO2          0x080 /* 64: read-only */
++#define SEL4_SVM_VMCB_EXITINTINFO        0x088 /* 64: read-only, info [31:0], error code [63:32] */
++#define SEL4_SVM_VMCB_NESTED_CTL         0x090 /* 64: kernel-owned (NP_ENABLE=1, SEV off) */
++#define SEL4_SVM_VMCB_EVENTINJ           0x0A8 /* 64: info [31:0], error code [63:32] */
++#define SEL4_SVM_VMCB_NCR3               0x0B0 /* 64: kernel-owned */
++#define SEL4_SVM_VMCB_LBR_CTL            0x0B8 /* 64: kernel-owned */
++#define SEL4_SVM_VMCB_CLEAN              0x0C0 /* 32: kernel-owned */
++#define SEL4_SVM_VMCB_NRIP               0x0C8 /* 64: read-only, valid only with NRIP save */
++#define SEL4_SVM_VMCB_INSN_BYTES0        0x0D0 /* 64: read-only: [7:0] bytes fetched, then insn bytes */
++#define SEL4_SVM_VMCB_INSN_BYTES1        0x0D8 /* 64: read-only: remaining insn bytes */
++
++/* State save area: segment n at SEL4_SVM_VMCB_SEG(n), n = SEL4_SVM_SEG_* */
++#define SEL4_SVM_SEG_ES   0
++#define SEL4_SVM_SEG_CS   1
++#define SEL4_SVM_SEG_SS   2
++#define SEL4_SVM_SEG_DS   3
++#define SEL4_SVM_SEG_FS   4
++#define SEL4_SVM_SEG_GS   5
++#define SEL4_SVM_SEG_GDTR 6
++#define SEL4_SVM_SEG_LDTR 7
++#define SEL4_SVM_SEG_IDTR 8
++#define SEL4_SVM_SEG_TR   9
++#define SEL4_SVM_VMCB_SEG(n)          (0x400 + (n) * 0x10)
++#define SEL4_SVM_VMCB_SEG_SELECTOR(n) (SEL4_SVM_VMCB_SEG(n) + 0x0) /* 16 */
++#define SEL4_SVM_VMCB_SEG_ATTRIB(n)   (SEL4_SVM_VMCB_SEG(n) + 0x2) /* 16: packed descriptor attrs */
++#define SEL4_SVM_VMCB_SEG_LIMIT(n)    (SEL4_SVM_VMCB_SEG(n) + 0x4) /* 32 */
++#define SEL4_SVM_VMCB_SEG_BASE(n)     (SEL4_SVM_VMCB_SEG(n) + 0x8) /* 64 */
++#define SEL4_SVM_VMCB_CPL             0x4CB /* 8 */
++#define SEL4_SVM_VMCB_EFER            0x4D0 /* 64: SVME is forced on */
++#define SEL4_SVM_VMCB_CR4             0x548
++#define SEL4_SVM_VMCB_CR3             0x550
++#define SEL4_SVM_VMCB_CR0             0x558
++#define SEL4_SVM_VMCB_DR7             0x560
++#define SEL4_SVM_VMCB_DR6             0x568
++#define SEL4_SVM_VMCB_RFLAGS          0x570
++#define SEL4_SVM_VMCB_RIP             0x578
++#define SEL4_SVM_VMCB_RSP             0x5D8
++#define SEL4_SVM_VMCB_RAX             0x5F8 /* guest RAX: use the VCPU GP registers instead */
++#define SEL4_SVM_VMCB_STAR            0x600
++#define SEL4_SVM_VMCB_LSTAR           0x608
++#define SEL4_SVM_VMCB_CSTAR           0x610
++#define SEL4_SVM_VMCB_SFMASK          0x618
++#define SEL4_SVM_VMCB_KERNEL_GS_BASE  0x620
++#define SEL4_SVM_VMCB_SYSENTER_CS     0x628
++#define SEL4_SVM_VMCB_SYSENTER_ESP    0x630
++#define SEL4_SVM_VMCB_SYSENTER_EIP    0x638
++#define SEL4_SVM_VMCB_CR2             0x640
++#define SEL4_SVM_VMCB_G_PAT           0x668
++
++/* SEL4_SVM_VMCB_INTERCEPT_MISC1 */
++#define SEL4_SVM_INTERCEPT_INTR        (1u << 0)  /* forced */
++#define SEL4_SVM_INTERCEPT_NMI         (1u << 1)  /* forced */
++#define SEL4_SVM_INTERCEPT_SMI         (1u << 2)
++#define SEL4_SVM_INTERCEPT_INIT        (1u << 3)  /* forced */
++#define SEL4_SVM_INTERCEPT_VINTR       (1u << 4)
++#define SEL4_SVM_INTERCEPT_CR0_SEL     (1u << 5)
++#define SEL4_SVM_INTERCEPT_RDTSC       (1u << 14)
++#define SEL4_SVM_INTERCEPT_RDPMC       (1u << 15) /* forced */
++#define SEL4_SVM_INTERCEPT_PUSHF       (1u << 16)
++#define SEL4_SVM_INTERCEPT_POPF        (1u << 17)
++#define SEL4_SVM_INTERCEPT_CPUID       (1u << 18)
++#define SEL4_SVM_INTERCEPT_RSM         (1u << 19)
++#define SEL4_SVM_INTERCEPT_IRET        (1u << 20)
++#define SEL4_SVM_INTERCEPT_INTN        (1u << 21)
++#define SEL4_SVM_INTERCEPT_INVD        (1u << 22) /* forced */
++#define SEL4_SVM_INTERCEPT_PAUSE       (1u << 23)
++#define SEL4_SVM_INTERCEPT_HLT         (1u << 24)
++#define SEL4_SVM_INTERCEPT_INVLPG      (1u << 25)
++#define SEL4_SVM_INTERCEPT_INVLPGA     (1u << 26) /* forced */
++#define SEL4_SVM_INTERCEPT_IOIO_PROT   (1u << 27) /* forced: I/O permission map */
++#define SEL4_SVM_INTERCEPT_MSR_PROT    (1u << 28) /* forced: MSR permission map */
++#define SEL4_SVM_INTERCEPT_TASK_SWITCH (1u << 29)
++#define SEL4_SVM_INTERCEPT_FERR_FREEZE (1u << 30)
++#define SEL4_SVM_INTERCEPT_SHUTDOWN    (1u << 31) /* forced */
++/* SEL4_SVM_VMCB_INTERCEPT_MISC2 */
++#define SEL4_SVM_INTERCEPT_VMRUN       (1u << 0)  /* forced */
++#define SEL4_SVM_INTERCEPT_VMMCALL     (1u << 1)
++#define SEL4_SVM_INTERCEPT_VMLOAD      (1u << 2)  /* forced */
++#define SEL4_SVM_INTERCEPT_VMSAVE      (1u << 3)  /* forced */
++#define SEL4_SVM_INTERCEPT_STGI        (1u << 4)  /* forced */
++#define SEL4_SVM_INTERCEPT_CLGI        (1u << 5)  /* forced */
++#define SEL4_SVM_INTERCEPT_SKINIT      (1u << 6)  /* forced */
++#define SEL4_SVM_INTERCEPT_RDTSCP      (1u << 7)
++#define SEL4_SVM_INTERCEPT_ICEBP       (1u << 8)
++#define SEL4_SVM_INTERCEPT_WBINVD      (1u << 9)
++#define SEL4_SVM_INTERCEPT_MONITOR     (1u << 10)
++#define SEL4_SVM_INTERCEPT_MWAIT       (1u << 11)
++#define SEL4_SVM_INTERCEPT_MWAIT_COND  (1u << 12)
++#define SEL4_SVM_INTERCEPT_XSETBV      (1u << 13) /* forced: guest XCR0 is not switched */
++#define SEL4_SVM_INTERCEPT_RDPRU       (1u << 14)
++
++/* EXITCODE values (subset) */
++#define SEL4_SVM_EXIT_READ_CR(n)   (0x000 + (n))
++#define SEL4_SVM_EXIT_WRITE_CR(n)  (0x010 + (n))
++#define SEL4_SVM_EXIT_EXCP(v)      (0x040 + (v))
++#define SEL4_SVM_EXIT_INTR         0x060
++#define SEL4_SVM_EXIT_NMI          0x061
++#define SEL4_SVM_EXIT_INIT         0x063
++#define SEL4_SVM_EXIT_VINTR        0x064
++#define SEL4_SVM_EXIT_RDTSC        0x06E
++#define SEL4_SVM_EXIT_CPUID        0x072
++#define SEL4_SVM_EXIT_IRET         0x074
++#define SEL4_SVM_EXIT_INVD         0x076
++#define SEL4_SVM_EXIT_PAUSE        0x077
++#define SEL4_SVM_EXIT_HLT          0x078
++#define SEL4_SVM_EXIT_INVLPGA      0x07A
++#define SEL4_SVM_EXIT_IOIO         0x07B
++#define SEL4_SVM_EXIT_MSR          0x07C
++#define SEL4_SVM_EXIT_SHUTDOWN     0x07F
++#define SEL4_SVM_EXIT_VMRUN        0x080
++#define SEL4_SVM_EXIT_VMMCALL      0x081
++#define SEL4_SVM_EXIT_VMLOAD       0x082
++#define SEL4_SVM_EXIT_VMSAVE       0x083
++#define SEL4_SVM_EXIT_STGI         0x084
++#define SEL4_SVM_EXIT_CLGI         0x085
++#define SEL4_SVM_EXIT_SKINIT       0x086
++#define SEL4_SVM_EXIT_RDTSCP       0x087
++#define SEL4_SVM_EXIT_WBINVD       0x089
++#define SEL4_SVM_EXIT_XSETBV       0x08D
++#define SEL4_SVM_EXIT_NPF          0x400
++#define SEL4_SVM_EXIT_INVALID      (~0ull) /* VMRUN refused the VMCB state */
++
++/* EXITINFO1 of SEL4_SVM_EXIT_IOIO */
++#define SEL4_SVM_IOIO_IN           (1u << 0)
++#define SEL4_SVM_IOIO_STR          (1u << 2)
++#define SEL4_SVM_IOIO_REP          (1u << 3)
++#define SEL4_SVM_IOIO_SZ8          (1u << 4)
++#define SEL4_SVM_IOIO_SZ16         (1u << 5)
++#define SEL4_SVM_IOIO_SZ32         (1u << 6)
++#define SEL4_SVM_IOIO_PORT(info1)  (((info1) >> 16) & 0xffff)
++/* EXITINFO1 of SEL4_SVM_EXIT_NPF (page-fault error code + these), EXITINFO2 = guest physical */
++#define SEL4_SVM_NPF_PRESENT       (1ull << 0)
++#define SEL4_SVM_NPF_WRITE         (1ull << 1)
++#define SEL4_SVM_NPF_FETCH         (1ull << 4)
++#define SEL4_SVM_NPF_GPA           (1ull << 32) /* fault on the final guest physical address */
++#define SEL4_SVM_NPF_GPT           (1ull << 33) /* fault while walking the guest page tables */
++
++/* EVENTINJ / EXITINTINFO */
++#define SEL4_SVM_EVENT_VECTOR(v)   ((v) & 0xffu)
++#define SEL4_SVM_EVENT_TYPE_INTR   (0u << 8)
++#define SEL4_SVM_EVENT_TYPE_NMI    (2u << 8)
++#define SEL4_SVM_EVENT_TYPE_EXCP   (3u << 8)
++#define SEL4_SVM_EVENT_TYPE_SOFT   (4u << 8)
++#define SEL4_SVM_EVENT_EV          (1u << 11) /* error code valid ([63:32]) */
++#define SEL4_SVM_EVENT_VALID       (1u << 31)
++
++/* SEL4_SVM_VMCB_INT_CTL bits a VMM may set */
++#define SEL4_SVM_INT_CTL_V_TPR(t)      ((t) & 0xfull)
++#define SEL4_SVM_INT_CTL_V_IRQ         (1ull << 8)
++#define SEL4_SVM_INT_CTL_V_INTR_PRIO(p) (((p) & 0xfull) << 16)
++#define SEL4_SVM_INT_CTL_V_IGN_TPR     (1ull << 20)
++#define SEL4_SVM_INT_CTL_V_INTR_MASKING (1ull << 24) /* forced on */
++#define SEL4_SVM_INT_CTL_V_INTR_VECTOR(v) (((v) & 0xffull) << 32)
++
++/* seL4_X86_VCPU_ReadFPU / WriteFPU move the guest FPU (XSAVE) area in chunks of this many words */
++#define SEL4_SVM_FPU_CHUNK_WORDS 8
+diff --git a/libsel4/arch_include/x86/sel4/arch/vmenter.h b/libsel4/arch_include/x86/sel4/arch/vmenter.h
+index 5081e1d..c9a86fc 100644
+--- a/libsel4/arch_include/x86/sel4/arch/vmenter.h
++++ b/libsel4/arch_include/x86/sel4/arch/vmenter.h
+@@ -46,9 +46,34 @@ typedef enum kernel_fault_context {
+     SEL4_VMENTER_FAULT_R13,
+     SEL4_VMENTER_FAULT_R14,
+     SEL4_VMENTER_FAULT_R15,
++#endif
++#ifdef CONFIG_X86_SVM
++    /* SVM: EXITINTINFO (event that was being delivered when the exit happened) */
++    SEL4_VMENTER_FAULT_EXITINTINFO,
+ #endif
+     SEL4_VMENTER_NUM_FAULT_MSGS,
+ } kernel_fault_context_t;
++
++#ifdef CONFIG_X86_SVM
++/*
++ * AMD SVM meaning of the shared message registers (see sel4/arch/svm.h):
++ *  - on SysVMEnter and on return: EIP = guest RIP; CONTROL_PPC = the VMM's requested
++ *    intercept word SEL4_SVM_VMCB_INTERCEPT_MISC1 (forced bits are added by the kernel,
++ *    e.g. set SEL4_SVM_INTERCEPT_VINTR for an interrupt window); INTERRUPT_INFO = EVENTINJ
++ *    (info in [31:0], error code in [63:32]).
++ *  - on a fault: REASON = EXITCODE (SEL4_SVM_EXIT_INVALID if VMRUN refused the state),
++ *    QUALIFICATION = EXITINFO1, GUEST_PHYSICAL = EXITINFO2, INSTRUCTION_LEN = next RIP if
++ *    the CPU has NRIP save, else 0; GUEST_INT = interrupt shadow; then CR3, GP registers
++ *    and EXITINTINFO.
++ */
++#define SEL4_VMENTER_CALL_SVM_INTERCEPT_MR SEL4_VMENTER_CALL_CONTROL_PPC_MR
++#define SEL4_VMENTER_CALL_SVM_EVENTINJ_MR  SEL4_VMENTER_CALL_INTERRUPT_INFO_MR
++#define SEL4_VMENTER_SVM_EXITCODE_MR       SEL4_VMENTER_FAULT_REASON_MR
++#define SEL4_VMENTER_SVM_EXITINFO1_MR      SEL4_VMENTER_FAULT_QUALIFICATION_MR
++#define SEL4_VMENTER_SVM_EXITINFO2_MR      SEL4_VMENTER_FAULT_GUEST_PHYSICAL_MR
++#define SEL4_VMENTER_SVM_NRIP_MR           SEL4_VMENTER_FAULT_INSTRUCTION_LEN_MR
++#define SEL4_VMENTER_SVM_INT_STATE_MR      SEL4_VMENTER_FAULT_GUEST_INT_MR
++#endif
+ #endif
+ /*
+  * After performing a seL4_SysVMEnter the msgInfo register is set to indicate
+diff --git a/src/arch/x86/64/c_traps.c b/src/arch/x86/64/c_traps.c
+index 9f359db..34588fb 100644
+--- a/src/arch/x86/64/c_traps.c
++++ b/src/arch/x86/64/c_traps.c
+@@ -13,7 +13,85 @@
+ 
+ #include <api/syscall.h>
+ 
+-#ifdef CONFIG_VTX
++#ifdef CONFIG_X86_SVM
++/* uno-vmm: AMD SVM guest entry. VMRUN saves the host RIP/RSP/RAX/RFLAGS/CRs/EFER/GDTR/IDTR
++ * and CS/SS/DS/ES in VM_HSAVE_PA and restores them on #VMEXIT, which continues after VMRUN.
++ * FS/GS/TR/LDTR, KernelGSBase and the SYSCALL/SYSENTER MSRs are switched with VMSAVE/VMLOAD
++ * through a per-CPU host area. GIF is clear from CLGI until STGI, so no interrupt or NMI can
++ * hit the host while it runs with guest segment state or on the VCPU register frame; STI
++ * before VMRUN lets physical interrupts exit the guest (V_INTR_MASKING is forced on).
++ * Sequence after NOVA's ret_user_vmexit_svm (GPL-2.0). */
++static void NORETURN restore_svm(tcb_t *cur_thread, vcpu_t *vcpu)
++{
++    svm_prepare_vmrun(cur_thread, vcpu);
++#ifdef CONFIG_HARDWARE_DEBUG_API
++    /* Do not support breakpoints in VMs, so just disable all breakpoints */
++    loadAllDisabledBreakpointState(cur_thread);
++#endif
++    asm volatile(
++        "movq %[host_pa], %%rax\n"
++        "vmsave\n"                    /* host FS/GS/TR/LDTR/KernelGSBase/STAR.../SYSENTER_* */
++        "movq %[regs], %%rsp\n"       /* &gp_registers[VCPU_EBX] */
++        "popq %%rbx\n"
++        "popq %%rcx\n"
++        "popq %%rdx\n"
++        "popq %%rsi\n"
++        "popq %%rdi\n"
++        "popq %%rbp\n"
++        "popq %%r8\n"
++        "popq %%r9\n"
++        "popq %%r10\n"
++        "popq %%r11\n"
++        "popq %%r12\n"
++        "popq %%r13\n"
++        "popq %%r14\n"
++        "popq %%r15\n"
++        "movq (%%rsp), %%rax\n"       /* vmrun_vmcb_pa; RSP stays here as the host RSP */
++        "clgi\n"
++        "vmload\n"                    /* guest FS/GS/TR/LDTR/KernelGSBase/STAR.../SYSENTER_* */
++        "sti\n"
++        "vmrun\n"
++        /* #VMEXIT: RSP = &vmrun_vmcb_pa, RAX = VMCB PA (host values), GIF = 0 */
++        "vmsave\n"
++        "pushq %%r15\n"
++        "pushq %%r14\n"
++        "pushq %%r13\n"
++        "pushq %%r12\n"
++        "pushq %%r11\n"
++        "pushq %%r10\n"
++        "pushq %%r9\n"
++        "pushq %%r8\n"
++        "pushq %%rbp\n"
++        "pushq %%rdi\n"
++        "pushq %%rsi\n"
++        "pushq %%rdx\n"
++        "pushq %%rcx\n"
++        "pushq %%rbx\n"
++        "movq %c[host_off](%%rsp), %%rax\n" /* vmrun_host_pa */
++        "vmload\n"
++#ifdef ENABLE_SMP_SUPPORT
++        "movq %%gs:%c[stack_offset], %%rsp\n"
++#else
++        "leaq kernel_stack_alloc + %c[stack_size], %%rsp\n"
++#endif
++        "cli\n"
++        "stgi\n"
++        "call c_handle_vmexit\n"
++        :
++        : [regs]"r"(&vcpu->gp_registers[VCPU_EBX]),
++        [host_pa]"r"(vcpu->vmrun_host_pa),
++        [host_off]"i"((n_vcpu_gp_register - VCPU_EBX + 1) * sizeof(word_t)),
++        [stack_size]"i"(BIT(CONFIG_KERNEL_STACK_BITS))
++#ifdef ENABLE_SMP_SUPPORT
++        , [stack_offset]"i"(OFFSETOF(nodeInfo_t, stackTop))
++#endif
++        : "memory", "cc", "rax", "rcx", "rdx", "r11", "r12", "r13", "r14", "r15"
++    );
++    UNREACHABLE();
++}
++#endif /* CONFIG_X86_SVM */
++
++#if defined(CONFIG_VTX) && !defined(CONFIG_X86_SVM)
+ static void NORETURN USED vmlaunch_failed(word_t failInvalid, word_t failValid)
+ {
+     NODE_LOCK_SYS;
+@@ -228,7 +306,11 @@ void VISIBLE NORETURN restore_user_context(void)
+     vcpu_t *vcpu = cur_thread->tcbArch.tcbVCPU;
+     if (thread_state_ptr_get_tsType(&cur_thread->tcbState) == ThreadState_RunningVM) {
+         vcpu_fpu_to_guest(cur_thread, vcpu);
++#ifdef CONFIG_X86_SVM
++        restore_svm(cur_thread, vcpu);
++#else
+         restore_vmx(cur_thread, vcpu);
++#endif
+     } else if (vcpu) {
+         vcpu_fpu_to_host(cur_thread, vcpu);
+     }
+diff --git a/src/arch/x86/64/traps.S b/src/arch/x86/64/traps.S
+index f477325..121505d 100644
+--- a/src/arch/x86/64/traps.S
++++ b/src/arch/x86/64/traps.S
+@@ -673,7 +673,8 @@ END_FUNC(handle_syscall)
+ 
+ # Handle vmexit
+ # RSP points to the end of the VCPUs general purpose register array
+-#ifdef CONFIG_VTX
++# (VMX only: with KernelX86SVM the #VMEXIT continues after VMRUN in restore_svm)
++#if defined(CONFIG_VTX) && !defined(CONFIG_X86_SVM)
+ BEGIN_FUNC(handle_vmexit)
+ #ifndef CONFIG_X86_64_VTX_64BIT_GUESTS
+     MAYBE_SWAPGS
+diff --git a/src/arch/x86/config.cmake b/src/arch/x86/config.cmake
+index 09d66f9..e90a7be 100644
+--- a/src/arch/x86/config.cmake
++++ b/src/arch/x86/config.cmake
+@@ -72,6 +72,13 @@ config_option(KernelVTX VTX "VTX support" DEFAULT OFF
+ config_option(KernelX86_64VTX64BitGuests X86_64_VTX_64BIT_GUESTS "Support 64-bit guests" DEFAULT OFF
+               DEPENDS "KernelArchX86;KernelVTX;NOT KernelVerificationBuild")
+ 
++# uno-vmm: AMD SVM backend. KernelVTX stays the umbrella for x86 hardware virtualisation
++# (VCPU objects, guest-physical paging objects, SysVMEnter, RunningVM); this option swaps the
++# Intel VMX implementation for AMD SVM: VCPU = VMCB, guest-physical paging objects (the EPT
++# object types) are written in the AMD64 nested-paging (NPT) format.
++config_option(KernelX86SVM X86_SVM "AMD SVM (AMD-V) backend for x86 virtualisation" DEFAULT OFF
++              DEPENDS "KernelSel4ArchX86_64;KernelVTX;KernelX86_64VTX64BitGuests;NOT KernelVerificationBuild")
++
+ config_option(KernelIOMMU IOMMU "IOMMU support for VT-d enabled chipset" DEFAULT ON
+               DEPENDS "KernelPlatPC99; NOT KernelVerificationBuild" DEFAULT_DISABLED OFF)
+ 
+@@ -337,6 +344,7 @@ add_sources(
+          object/tcb.c
+          object/iospace.c
+          object/vcpu.c
++         object/svm.c
+          kernel/vspace.c
+          kernel/apic.c
+          kernel/xapic.c
+diff --git a/src/arch/x86/kernel/boot.c b/src/arch/x86/kernel/boot.c
+index 93b3209..b543a78 100644
+--- a/src/arch/x86/kernel/boot.c
++++ b/src/arch/x86/kernel/boot.c
+@@ -416,7 +416,12 @@ BOOT_CODE bool_t init_cpu(
+         enablePMCUser();
+     }
+ 
+-#ifdef CONFIG_VTX
++#ifdef CONFIG_X86_SVM
++    /* uno-vmm: initialise AMD SVM (AMD-V) */
++    if (!svm_init()) {
++        return false;
++    }
++#elif defined(CONFIG_VTX)
+     /* initialise Intel VT-x extensions */
+     if (!vtx_init()) {
+         return false;
+diff --git a/src/arch/x86/kernel/ept.c b/src/arch/x86/kernel/ept.c
+index eeeb147..528d3f8 100644
+--- a/src/arch/x86/kernel/ept.c
++++ b/src/arch/x86/kernel/ept.c
+@@ -177,6 +177,31 @@ static lookupEPTPTSlot_ret_t lookupEPTPTSlot(ept_pml4e_t *pml4, vptr_t vptr)
+     return ret;
+ }
+ 
++#ifdef CONFIG_X86_SVM
++/* uno-vmm: with KernelX86SVM the EPT object types hold AMD64 nested page tables (NPT).
++ * The EPT entry layout is bit-compatible with long-mode PTEs where it matters:
++ * bit 0 read = P, bit 1 write = R/W, bit 2 execute = U/S (must be 1: every NPT access is a
++ * user access; the kernel always passes 1), bit 7 page_size = PS, address bits and the
++ * AVL bits used for avl_cte_depth. The 3-bit "type" field (bits 3..5) lands on PWT, PCD
++ * and A, so it must carry PWT/PCD, not an EPT memory type. NX (bit 63) is never set:
++ * like EPT in seL4, guest memory is always executable at the nested level.
++ * The attribute argument keeps its EPT meaning (seL4_X86_EPT_VMAttributes) so VMM code is
++ * portable: WriteBack/default -> PWT=PCD=0, WriteThrough -> PWT, Uncacheable -> PWT|PCD,
++ * WriteCombining -> PCD (UC-: no PAT entry for WC in the nested tables), anything else -> WB. */
++static word_t eptCacheFromVmAttr(vm_attributes_t vmAttr)
++{
++    switch (vmAttr.words[0]) {
++    case EPTUncacheable:
++        return 3;
++    case EPTWriteCombining:
++        return 2;
++    case EPTWriteThrough:
++        return 1;
++    default:
++        return 0;
++    }
++}
++#else
+ static ept_cache_options_t eptCacheFromVmAttr(vm_attributes_t vmAttr)
+ {
+     /* Need to sanitise user input, vmAttr will not have been verified at this point. */
+@@ -189,6 +214,7 @@ static ept_cache_options_t eptCacheFromVmAttr(vm_attributes_t vmAttr)
+     }
+     return option;
+ }
++#endif /* CONFIG_X86_SVM */
+ 
+ EPTPDPTMapped_ret_t EPTPDPTMapped(asid_t asid, vptr_t vptr, ept_pdpte_t *pdpt)
+ {
+diff --git a/src/arch/x86/object/svm.c b/src/arch/x86/object/svm.c
+new file mode 100644
+index 0000000..ba14993
+--- /dev/null
++++ b/src/arch/x86/object/svm.c
+@@ -0,0 +1,845 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ * Copyright 2020, Data61, CSIRO (ABN 41 687 119 230) -- structure and the VCPU/TCB, FPU and
++ *   VMEnter plumbing follow seL4's VMX backend (vcpu.c)
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++
++/*
++ * AMD SVM (AMD-V) backend of the x86 VCPU object, selected by KernelX86SVM.
++ *
++ * Sources of ideas (no code copied verbatim): AMD64 APM vol. 2 ch. 15 "Secure Virtual
++ * Machine"; NOVA microhypervisor (GPL-2.0, Udo Steinberg / BlueRock Security) svm.cpp,
++ * ec_svm.cpp, ec_arch.cpp ret_user_vmexit_svm (host save area via VMSAVE/VMLOAD, the
++ * CLGI/STI/VMRUN/CLI/STGI sequence, physical interrupts taken with "sti; nop; cli");
++ * Linux KVM svm.c for the list of intercepts a host must not give up (SHUTDOWN, #DB/#AC
++ * exception loops, INVLPGA, XSETBV).
++ *
++ * Security model: the VMM only reaches the VMCB through ReadVMCB/WriteVMCB. Everything
++ * that decides which physical memory or host resource the guest touches (ASID, nCR3,
++ * NP_ENABLE, IOPM/MSRPM base, TLB control, clean bits, AVIC/SEV/LBR controls) is written
++ * by the kernel from its own state right before every VMRUN, and the mandatory
++ * intercepts are ORed in at the same point. Guest-physical memory comes only from the
++ * EPT object types (zeroed at creation, never contain kernel mappings); without a valid
++ * NPT root the guest runs on an all-zero root page and every access faults.
++ */
++
++#include <config.h>
++
++#ifdef CONFIG_X86_SVM
++
++#include <types.h>
++#include <machine/io.h>
++#include <api/failures.h>
++#include <api/syscall.h>
++#include <kernel/thread.h>
++#include <object/objecttype.h>
++#include <arch/machine/cpu_registers.h>
++#include <arch/model/statedata.h>
++#include <arch/object/vcpu.h>
++#include <arch/object/ioport.h>
++#include <arch/kernel/ept.h>
++#include <machine/fpu.h>
++#include <util.h>
++#include <sel4/arch/vmenter.h>
++#include <sel4/arch/svm.h>
++
++#define MSR_EFER_SVME     BIT(12)
++#define MSR_VM_CR         0xC0010114
++#define MSR_VM_CR_SVMDIS  BIT(4)
++#define MSR_VM_HSAVE_PA   0xC0010117
++
++#define SVM_CPUID_NP      BIT(0)
++#define SVM_CPUID_NRIPS   BIT(3)
++#define SVM_CPUID_CLEAN   BIT(5)
++#define SVM_CPUID_FLUSHASID BIT(6)
++#define SVM_CPUID_DECODE  BIT(7)
++
++#define SVM_TLB_CONTROL_NONE      0
++#define SVM_TLB_CONTROL_FLUSH_ALL 1
++
++/* Intercepts the VMM cannot turn off */
++#define SVM_FORCED_MISC1 (SEL4_SVM_INTERCEPT_INTR | SEL4_SVM_INTERCEPT_NMI | SEL4_SVM_INTERCEPT_INIT | \
++                          SEL4_SVM_INTERCEPT_RDPMC | SEL4_SVM_INTERCEPT_INVD | SEL4_SVM_INTERCEPT_INVLPGA | \
++                          SEL4_SVM_INTERCEPT_IOIO_PROT | SEL4_SVM_INTERCEPT_MSR_PROT | \
++                          SEL4_SVM_INTERCEPT_SHUTDOWN)
++#define SVM_FORCED_MISC2 (SEL4_SVM_INTERCEPT_VMRUN | SEL4_SVM_INTERCEPT_VMLOAD | SEL4_SVM_INTERCEPT_VMSAVE | \
++                          SEL4_SVM_INTERCEPT_STGI | SEL4_SVM_INTERCEPT_CLGI | SEL4_SVM_INTERCEPT_SKINIT | \
++                          SEL4_SVM_INTERCEPT_XSETBV)
++/* INVLPGB (all and illegal forms) and TLBSYNC: a guest must not broadcast TLB shootdowns */
++#define SVM_FORCED_MISC3 (BIT(0) | BIT(1) | BIT(4))
++/* DR0..DR3 are not switched by VMRUN/#VMEXIT: guest accesses must trap */
++#define SVM_FORCED_DR    0x000F000Fu
++/* #DB and #AC: microcode exception loops (CVE-2015-5307, CVE-2015-8104) would hang the core
++ * with no way for the host to preempt. #MC: machine checks belong to the host. */
++#define SVM_FORCED_EXC   (BIT(1) | BIT(17) | BIT(18))
++
++#define SVM_INT_CTL_VMM_MASK (0xffull | BIT(8) | (0xfull << 16) | BIT(20) | (0xffull << 32))
++#define SVM_INT_CTL_V_INTR_MASKING BIT(24)
++
++/* Per-CPU host state: VM_HSAVE_PA area (format private to the CPU) and a VMSAVE/VMLOAD
++ * area for the host's FS/GS/TR/LDTR/KernelGSBase/STAR/LSTAR/CSTAR/SFMASK/SYSENTER_*. */
++static char svm_hsave[CONFIG_MAX_NUM_NODES][BIT(seL4_PageBits)] ALIGN(BIT(seL4_PageBits));
++static char svm_host_area[CONFIG_MAX_NUM_NODES][BIT(seL4_PageBits)] ALIGN(BIT(seL4_PageBits));
++/* All-zero NPT root used when the VCPU's TCB has no valid EPT/NPT root: every guest
++ * access is then a nested page fault. */
++static char svm_null_npt[BIT(seL4_PageBits)] ALIGN(BIT(seL4_PageBits));
++/* MSR permission map shared by all VCPUs (2 bits per MSR: read, write; 1 = intercept). */
++static uint8_t svm_msrpm[2 * BIT(seL4_PageBits)] ALIGN(BIT(seL4_PageBits));
++
++static uint32_t svm_features;
++static uint32_t svm_max_asid;
++static uint32_t svm_mxcsr_mask;
++
++static word_t svm_asid_generation[CONFIG_MAX_NUM_NODES];
++static uint32_t svm_next_asid[CONFIG_MAX_NUM_NODES];
++static bool_t svm_flush_all[CONFIG_MAX_NUM_NODES];
++
++/* ---- VMCB access ---- */
++
++static inline uint64_t vmcb_read(vcpu_t *vcpu, word_t off, word_t width)
++{
++    void *p = vcpu->vmcb + off;
++    switch (width) {
++    case 1:
++        return *(uint8_t *)p;
++    case 2:
++        return *(uint16_t *)p;
++    case 4:
++        return *(uint32_t *)p;
++    default:
++        return *(uint64_t *)p;
++    }
++}
++
++static inline void vmcb_write(vcpu_t *vcpu, word_t off, word_t width, uint64_t value)
++{
++    void *p = vcpu->vmcb + off;
++    switch (width) {
++    case 1:
++        *(uint8_t *)p = value;
++        break;
++    case 2:
++        *(uint16_t *)p = value;
++        break;
++    case 4:
++        *(uint32_t *)p = value;
++        break;
++    default:
++        *(uint64_t *)p = value;
++        break;
++    }
++}
++
++#define VMCB64(v, off) (*(uint64_t *)((v)->vmcb + (off)))
++#define VMCB32(v, off) (*(uint32_t *)((v)->vmcb + (off)))
++
++/* ---- boot ---- */
++
++static void svm_msrpm_allow(uint32_t msr)
++{
++    word_t bit;
++    if (msr < 0x2000) {
++        bit = msr * 2;
++    } else if (msr >= 0xC0000000 && msr < 0xC0002000) {
++        bit = 0x800 * 8 + (msr - 0xC0000000) * 2;
++    } else {
++        assert(msr >= 0xC0010000 && msr < 0xC0012000);
++        bit = 0x1000 * 8 + (msr - 0xC0010000) * 2;
++    }
++    svm_msrpm[bit / 8] &= ~(3u << (bit % 8));
++}
++
++BOOT_CODE bool_t svm_init(void)
++{
++    word_t cpu = CURRENT_CPU_INDEX();
++
++    if (!(x86_cpuid_ecx(0x80000001, 0) & BIT(2))) {
++        printf("svm: not supported by this CPU\n");
++        return false;
++    }
++    if (x86_rdmsr(MSR_VM_CR) & MSR_VM_CR_SVMDIS) {
++        printf("svm: disabled by firmware (VM_CR.SVMDIS)\n");
++        return false;
++    }
++    uint32_t features = x86_cpuid_edx(0x8000000A, 0);
++    uint32_t nasid = x86_cpuid_ebx(0x8000000A, 0);
++    if (!(features & SVM_CPUID_NP)) {
++        printf("svm: nested paging (NPT) not supported\n");
++        return false;
++    }
++    if (nasid < 2) {
++        printf("svm: no guest ASIDs\n");
++        return false;
++    }
++    if (cpu == 0) {
++        svm_features = features;
++        svm_max_asid = nasid - 1;
++        memset(svm_msrpm, 0xff, sizeof(svm_msrpm));
++        /* Only MSRs that VMLOAD/VMSAVE switch are passed through. */
++        svm_msrpm_allow(IA32_SYSENTER_CS_MSR);
++        svm_msrpm_allow(IA32_SYSENTER_ESP_MSR);
++        svm_msrpm_allow(IA32_SYSENTER_EIP_MSR);
++        svm_msrpm_allow(IA32_STAR_MSR);
++        svm_msrpm_allow(IA32_LSTAR_MSR);
++        svm_msrpm_allow(IA32_CSTAR_MSR);
++        svm_msrpm_allow(IA32_FMASK_MSR);
++        svm_msrpm_allow(IA32_FS_BASE_MSR);
++        svm_msrpm_allow(IA32_GS_BASE_MSR);
++        svm_msrpm_allow(IA32_KERNEL_GS_BASE_MSR);
++        /* MXCSR bits the CPU accepts (FXSAVE byte 28); 0 means the architectural default. */
++        svm_mxcsr_mask = ((uint32_t *)&x86KSnullFpuState)[7];
++        if (svm_mxcsr_mask == 0) {
++            svm_mxcsr_mask = 0xffbf;
++        }
++        printf("svm: rev %u, %u ASIDs, NRIPS %d, clean %d, flush-by-ASID %d, decode %d\n",
++               (unsigned)x86_cpuid_eax(0x8000000A, 0), (unsigned)nasid, !!(features & SVM_CPUID_NRIPS),
++               !!(features & SVM_CPUID_CLEAN), !!(features & SVM_CPUID_FLUSHASID),
++               !!(features & SVM_CPUID_DECODE));
++    } else if (features != svm_features || nasid - 1 != svm_max_asid) {
++        printf("svm: cores have inconsistent features\n");
++        return false;
++    }
++    x86_wrmsr(IA32_EFER_MSR, x86_rdmsr(IA32_EFER_MSR) | MSR_EFER_SVME);
++    x86_wrmsr(MSR_VM_HSAVE_PA, kpptr_to_paddr(svm_hsave[cpu]));
++    svm_asid_generation[cpu] = 1;
++    svm_next_asid[cpu] = 1;
++    svm_flush_all[cpu] = true;
++    return true;
++}
++
++/* ---- object lifecycle ---- */
++
++void vcpu_init(vcpu_t *vcpu)
++{
++    memzero(vcpu->vmcb, SVM_VMCB_SIZE);
++    vcpu->vcpuTCB = NULL;
++    vcpu->fpu_active = false;
++    vcpu->fpuState = x86KSnullFpuState;
++    vcpu->vpid = VPID_INVALID;
++    vcpu->asid = 0;
++    vcpu->asid_generation = 0;
++    vcpu->asid_cpu = 0;
++    vcpu->last_ncr3 = 0;
++#ifdef ENABLE_SMP_SUPPORT
++    vcpu->last_cpu = getCurrentCPUIndex();
++#endif
++    /* Every port access traps until (a later version of) EnableIOPort clears bits. */
++    memset(vcpu->io, ~0, sizeof(vcpu->io));
++    memset(vcpu->io_tail, ~0, sizeof(vcpu->io_tail));
++
++    vcpu->icpt_cr = 0;
++    vcpu->icpt_dr = 0;
++    vcpu->icpt_exc = 0;
++    vcpu->icpt_misc1 = 0;
++    vcpu->icpt_misc2 = 0;
++
++    /* Architectural reset-like defaults so a VMM that sets only RIP/CS gets a valid state */
++    VMCB64(vcpu, SEL4_SVM_VMCB_EFER) = MSR_EFER_SVME;
++    VMCB64(vcpu, SEL4_SVM_VMCB_CR0) = 0x60000010; /* CD | NW | ET */
++    VMCB64(vcpu, SEL4_SVM_VMCB_RFLAGS) = 2;
++    VMCB64(vcpu, SEL4_SVM_VMCB_DR6) = 0xffff0ff0;
++    VMCB64(vcpu, SEL4_SVM_VMCB_DR7) = 0x400;
++    VMCB64(vcpu, SEL4_SVM_VMCB_G_PAT) = 0x0007040600070406ull;
++    VMCB64(vcpu, SEL4_SVM_VMCB_INT_CTL) = SVM_INT_CTL_V_INTR_MASKING;
++}
++
++static void dissociateVcpuTcb(tcb_t *tcb, vcpu_t *vcpu)
++{
++    assert(tcb->tcbArch.tcbVCPU == vcpu);
++    assert(vcpu->vcpuTCB == tcb);
++    fpuRelease(tcb);
++    vcpu->fpu_active = false;
++    tcb->tcbArch.tcbVCPU = NULL;
++    vcpu->vcpuTCB = NULL;
++}
++
++void vcpu_tcb_deleted(tcb_t *tcb)
++{
++    if (tcb->tcbArch.tcbVCPU) {
++        dissociateVcpuTcb(tcb, tcb->tcbArch.tcbVCPU);
++    }
++}
++
++void vcpu_finalise(vcpu_t *vcpu)
++{
++    /* Nothing of the VMCB is cached by the CPU between VMRUNs (clean bits are always 0),
++     * so there is no hardware state to flush. */
++    if (vcpu->vcpuTCB) {
++        dissociateVcpuTcb(vcpu->vcpuTCB, vcpu);
++    }
++}
++
++static void associateVcpuTcb(tcb_t *tcb, vcpu_t *vcpu)
++{
++    if (tcb->tcbArch.tcbVCPU) {
++        dissociateVcpuTcb(tcb, tcb->tcbArch.tcbVCPU);
++    }
++    if (vcpu->vcpuTCB) {
++        dissociateVcpuTcb(vcpu->vcpuTCB, vcpu);
++    }
++    vcpu->vcpuTCB = tcb;
++    tcb->tcbArch.tcbVCPU = vcpu;
++}
++
++/* No VMCS-like "current VMCB" exists on SVM. */
++void clearCurrentVCPU(void)
++{
++}
++
++/* I/O port passthrough is not implemented for SVM yet: I/O port caps never get bound to a
++ * VCPU, so there is nothing to revoke. */
++void clearVPIDIOPortMappings(vpid_t vpid, uint16_t first, uint16_t last)
++{
++}
++
++/* An NPT entry was removed or replaced: drop every cached guest translation on the next
++ * VMRUN. TODO(SMP): needs the same on all cores plus a kick of VCPUs running there. */
++void invept(ept_pml4e_t *ept_pml4)
++{
++    for (word_t i = 0; i < CONFIG_MAX_NUM_NODES; i++) {
++        svm_flush_all[i] = true;
++    }
++}
++
++/* ---- guest FPU state ---- */
++
++void vcpu_fpu_to_guest(tcb_t *tcb, vcpu_t *vcpu)
++{
++    if (nativeThreadUsingFPU(tcb)) {
++        enableFpu();
++        if (!vcpu->fpu_active) {
++            saveFpuState(tcb);
++            vcpu->fpu_active = true;
++            loadFpuState(tcb);
++        }
++    } else {
++        vcpu->fpu_active = true;
++        switchLocalFpuOwner(tcb);
++    }
++}
++
++void vcpu_fpu_to_host(tcb_t *tcb, vcpu_t *vcpu)
++{
++    if (tcb->tcbFlags & seL4_TCBFlag_fpuDisabled) {
++        disableFpu();
++    } else if (nativeThreadUsingFPU(tcb) && vcpu->fpu_active) {
++        saveFpuState(tcb);
++        vcpu->fpu_active = false;
++        loadFpuState(tcb);
++    } else if (!nativeThreadUsingFPU(tcb)) {
++        switchLocalFpuOwner(tcb);
++    }
++}
++
++/* Make vcpu->fpuState the only copy of the guest FPU state. */
++static void svm_fpu_to_memory(vcpu_t *vcpu)
++{
++    tcb_t *tcb = vcpu->vcpuTCB;
++    if (tcb && vcpu->fpu_active && nativeThreadUsingFPU(tcb)) {
++        /* saveFpuState() picks vcpu->fpuState because fpu_active is set */
++        switchFpuOwner(NULL, SMP_TERNARY(tcb->tcbAffinity, 0));
++    }
++    vcpu->fpu_active = false;
++}
++
++#define SVM_FPU_WORDS (sizeof(user_fpu_state_t) / sizeof(word_t))
++
++/* Would XRSTOR/FXRSTOR of this word fault (#GP) inside the kernel? */
++static bool_t svm_fpu_word_ok(vcpu_t *vcpu, word_t idx, word_t w)
++{
++    if (idx == 3) {
++        /* bytes 24..27 MXCSR, 28..31 MXCSR_MASK (ignored on restore) */
++        return ((uint32_t)w & ~svm_mxcsr_mask) == 0;
++    }
++    if (config_set(CONFIG_XSAVE) && idx >= 64 && idx < 72) {
++        uint64_t xcr0 = config_ternary(CONFIG_XSAVE, CONFIG_XSAVE_FEATURE_SET, 1);
++        if (idx == 64) {
++            return (w & ~xcr0) == 0; /* XSTATE_BV */
++        }
++        if (idx == 65) {
++            /* XCOMP_BV: standard format needs 0; compacted formats keep what the CPU wrote */
++            return config_set(CONFIG_XSAVE_XSAVEC) || config_set(CONFIG_XSAVE_XSAVES) ?
++                   w == ((word_t *)&vcpu->fpuState)[65] : w == 0;
++        }
++        return w == 0; /* header bytes 16..63 are reserved */
++    }
++    return true;
++}
++
++/* ---- VMCB fields visible to the VMM ---- */
++
++enum { SVM_F_R = 1, SVM_F_W = 2 };
++
++/* Returns the width in bytes of a known VMCB field (0 = unknown) and its access flags. */
++static word_t svm_field(word_t off, word_t *flags)
++{
++    *flags = SVM_F_R | SVM_F_W;
++    switch (off) {
++    case SEL4_SVM_VMCB_INTERCEPT_CR:
++    case SEL4_SVM_VMCB_INTERCEPT_DR:
++    case SEL4_SVM_VMCB_INTERCEPT_EXC:
++    case SEL4_SVM_VMCB_INTERCEPT_MISC1:
++    case SEL4_SVM_VMCB_INTERCEPT_MISC2:
++        return 4;
++    case SEL4_SVM_VMCB_PAUSE_THRESHOLD:
++    case SEL4_SVM_VMCB_PAUSE_COUNT:
++        return 2;
++    case SEL4_SVM_VMCB_TSC_OFFSET:
++    case SEL4_SVM_VMCB_INT_CTL:
++    case SEL4_SVM_VMCB_INT_STATE:
++    case SEL4_SVM_VMCB_EVENTINJ:
++    case SEL4_SVM_VMCB_EFER:
++    case SEL4_SVM_VMCB_CR4:
++    case SEL4_SVM_VMCB_CR3:
++    case SEL4_SVM_VMCB_CR0:
++    case SEL4_SVM_VMCB_DR7:
++    case SEL4_SVM_VMCB_DR6:
++    case SEL4_SVM_VMCB_RFLAGS:
++    case SEL4_SVM_VMCB_RIP:
++    case SEL4_SVM_VMCB_RSP:
++    case SEL4_SVM_VMCB_RAX:
++    case SEL4_SVM_VMCB_STAR:
++    case SEL4_SVM_VMCB_LSTAR:
++    case SEL4_SVM_VMCB_CSTAR:
++    case SEL4_SVM_VMCB_SFMASK:
++    case SEL4_SVM_VMCB_KERNEL_GS_BASE:
++    case SEL4_SVM_VMCB_SYSENTER_CS:
++    case SEL4_SVM_VMCB_SYSENTER_ESP:
++    case SEL4_SVM_VMCB_SYSENTER_EIP:
++    case SEL4_SVM_VMCB_CR2:
++    case SEL4_SVM_VMCB_G_PAT:
++        return 8;
++    case SEL4_SVM_VMCB_CPL:
++        return 1;
++    case SEL4_SVM_VMCB_INTERCEPT_MISC3:
++    case SEL4_SVM_VMCB_ASID:
++    case SEL4_SVM_VMCB_CLEAN:
++        *flags = SVM_F_R;
++        return 4;
++    case SEL4_SVM_VMCB_TLB_CONTROL:
++        *flags = SVM_F_R;
++        return 1;
++    case SEL4_SVM_VMCB_IOPM_BASE:
++    case SEL4_SVM_VMCB_MSRPM_BASE:
++    case SEL4_SVM_VMCB_EXITCODE:
++    case SEL4_SVM_VMCB_EXITINFO1:
++    case SEL4_SVM_VMCB_EXITINFO2:
++    case SEL4_SVM_VMCB_EXITINTINFO:
++    case SEL4_SVM_VMCB_NESTED_CTL:
++    case SEL4_SVM_VMCB_NCR3:
++    case SEL4_SVM_VMCB_LBR_CTL:
++    case SEL4_SVM_VMCB_NRIP:
++    case SEL4_SVM_VMCB_INSN_BYTES0:
++    case SEL4_SVM_VMCB_INSN_BYTES1:
++        *flags = SVM_F_R;
++        return 8;
++    }
++    if (off >= SEL4_SVM_VMCB_SEG(SEL4_SVM_SEG_ES) && off < SEL4_SVM_VMCB_SEG(SEL4_SVM_SEG_TR + 1)) {
++        switch (off & 0xf) {
++        case 0x0:
++        case 0x2:
++            return 2;
++        case 0x4:
++            return 4;
++        case 0x8:
++            return 8;
++        }
++    }
++    return 0;
++}
++
++static uint64_t svm_read_field(vcpu_t *vcpu, word_t off, word_t width)
++{
++    switch (off) {
++    case SEL4_SVM_VMCB_INTERCEPT_CR:
++        return vcpu->icpt_cr;
++    case SEL4_SVM_VMCB_INTERCEPT_DR:
++        return vcpu->icpt_dr | SVM_FORCED_DR;
++    case SEL4_SVM_VMCB_INTERCEPT_EXC:
++        return vcpu->icpt_exc | SVM_FORCED_EXC;
++    case SEL4_SVM_VMCB_INTERCEPT_MISC1:
++        return vcpu->icpt_misc1 | SVM_FORCED_MISC1;
++    case SEL4_SVM_VMCB_INTERCEPT_MISC2:
++        return vcpu->icpt_misc2 | SVM_FORCED_MISC2;
++    case SEL4_SVM_VMCB_RAX:
++        return vcpu->gp_registers[VCPU_EAX];
++    }
++    return vmcb_read(vcpu, off, width);
++}
++
++/* Returns the value that will be in effect. */
++static uint64_t svm_write_field(vcpu_t *vcpu, word_t off, word_t width, uint64_t value)
++{
++    switch (off) {
++    case SEL4_SVM_VMCB_INTERCEPT_CR:
++        vcpu->icpt_cr = value;
++        return value;
++    case SEL4_SVM_VMCB_INTERCEPT_DR:
++        vcpu->icpt_dr = value;
++        return (uint32_t)value | SVM_FORCED_DR;
++    case SEL4_SVM_VMCB_INTERCEPT_EXC:
++        vcpu->icpt_exc = value;
++        return (uint32_t)value | SVM_FORCED_EXC;
++    case SEL4_SVM_VMCB_INTERCEPT_MISC1:
++        vcpu->icpt_misc1 = value;
++        return (uint32_t)value | SVM_FORCED_MISC1;
++    case SEL4_SVM_VMCB_INTERCEPT_MISC2:
++        vcpu->icpt_misc2 = value;
++        return (uint32_t)value | SVM_FORCED_MISC2;
++    case SEL4_SVM_VMCB_RAX:
++        vcpu->gp_registers[VCPU_EAX] = value;
++        return value;
++    case SEL4_SVM_VMCB_INT_CTL:
++        value = (value & SVM_INT_CTL_VMM_MASK) | SVM_INT_CTL_V_INTR_MASKING;
++        break;
++    case SEL4_SVM_VMCB_INT_STATE:
++        value &= 1;
++        break;
++    case SEL4_SVM_VMCB_EFER:
++        value |= MSR_EFER_SVME;
++    /* fall through */
++    case SEL4_SVM_VMCB_CR0:
++    case SEL4_SVM_VMCB_CR3:
++    case SEL4_SVM_VMCB_CR4:
++        /* Paging state changed behind the guest's back: its TLB entries are stale. */
++        vcpu->asid_generation = 0;
++        break;
++    }
++    vmcb_write(vcpu, off, width, value);
++    return value;
++}
++
++/* ---- invocations ---- */
++
++static exception_t svm_reply_words(bool_t call, word_t *buffer, word_t n, const word_t *w)
++{
++    tcb_t *thread = NODE_STATE(ksCurThread);
++    if (call) {
++        word_t len = 0;
++        setRegister(thread, badgeRegister, 0);
++        for (word_t i = 0; i < n; i++) {
++            len = setMR(thread, buffer, i, w[i]);
++        }
++        setRegister(thread, msgInfoRegister, wordFromMessageInfo(seL4_MessageInfo_new(0, 0, 0, len)));
++    }
++    setThreadState(thread, ThreadState_Running);
++    return EXCEPTION_NONE;
++}
++
++static exception_t decodeReadVMCB(cap_t cap, word_t length, bool_t call, word_t *buffer)
++{
++    word_t flags, width, field;
++    if (length < 1) {
++        userError("VCPU ReadVMCB: Not enough arguments.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    field = getSyscallArg(0, buffer);
++    width = svm_field(field, &flags);
++    if (!width || !(flags & SVM_F_R)) {
++        userError("VCPU ReadVMCB: Invalid field %lx.", (long)field);
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    word_t value = svm_read_field(VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)), field, width);
++    return svm_reply_words(call, buffer, 1, &value);
++}
++
++static exception_t decodeWriteVMCB(cap_t cap, word_t length, bool_t call, word_t *buffer)
++{
++    word_t flags, width, field;
++    if (length < 2) {
++        userError("VCPU WriteVMCB: Not enough arguments.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    field = getSyscallArg(0, buffer);
++    width = svm_field(field, &flags);
++    if (!width || !(flags & SVM_F_W)) {
++        userError("VCPU WriteVMCB: Field %lx is invalid or kernel-owned.", (long)field);
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    word_t value = getSyscallArg(1, buffer);
++    if (width < 8) {
++        value &= MASK(width * 8);
++    }
++    value = svm_write_field(VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)), field, width, value);
++    return svm_reply_words(call, buffer, 1, &value);
++}
++
++static exception_t decodeReadFPU(cap_t cap, word_t length, bool_t call, word_t *buffer)
++{
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    word_t index = length ? getSyscallArg(0, buffer) : 0;
++    if (length < 1 || index >= SVM_FPU_WORDS / SEL4_SVM_FPU_CHUNK_WORDS +
++        !!(SVM_FPU_WORDS % SEL4_SVM_FPU_CHUNK_WORDS)) {
++        userError("VCPU ReadFPU: chunk %lu outside the FPU image.", (long)index);
++        current_syscall_error.type = seL4_RangeError;
++        current_syscall_error.rangeErrorMin = 0;
++        current_syscall_error.rangeErrorMax = SVM_FPU_WORDS / SEL4_SVM_FPU_CHUNK_WORDS;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    svm_fpu_to_memory(vcpu);
++    word_t w[SEL4_SVM_FPU_CHUNK_WORDS];
++    for (word_t i = 0; i < SEL4_SVM_FPU_CHUNK_WORDS; i++) {
++        word_t idx = index * SEL4_SVM_FPU_CHUNK_WORDS + i;
++        w[i] = idx < SVM_FPU_WORDS ? ((word_t *)&vcpu->fpuState)[idx] : 0;
++    }
++    return svm_reply_words(call, buffer, SEL4_SVM_FPU_CHUNK_WORDS, w);
++}
++
++static exception_t decodeWriteFPU(cap_t cap, word_t length, word_t *buffer)
++{
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    word_t index = length ? getSyscallArg(0, buffer) : 0;
++    if (length < 1 + SEL4_SVM_FPU_CHUNK_WORDS) {
++        userError("VCPU WriteFPU: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    if ((index + 1) * SEL4_SVM_FPU_CHUNK_WORDS > SVM_FPU_WORDS) {
++        userError("VCPU WriteFPU: chunk %lu outside the FPU image.", (long)index);
++        current_syscall_error.type = seL4_RangeError;
++        current_syscall_error.rangeErrorMin = 0;
++        current_syscall_error.rangeErrorMax = SVM_FPU_WORDS / SEL4_SVM_FPU_CHUNK_WORDS - 1;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    for (word_t i = 0; i < SEL4_SVM_FPU_CHUNK_WORDS; i++) {
++        if (!svm_fpu_word_ok(vcpu, index * SEL4_SVM_FPU_CHUNK_WORDS + i, getSyscallArg(1 + i, buffer))) {
++            userError("VCPU WriteFPU: word %lu would make XRSTOR fault.",
++                      (long)(index * SEL4_SVM_FPU_CHUNK_WORDS + i));
++            current_syscall_error.type = seL4_InvalidArgument;
++            current_syscall_error.invalidArgumentNumber = 1 + i;
++            return EXCEPTION_SYSCALL_ERROR;
++        }
++    }
++    svm_fpu_to_memory(vcpu);
++    for (word_t i = 0; i < SEL4_SVM_FPU_CHUNK_WORDS; i++) {
++        ((word_t *)&vcpu->fpuState)[index * SEL4_SVM_FPU_CHUNK_WORDS + i] = getSyscallArg(1 + i, buffer);
++    }
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    return EXCEPTION_NONE;
++}
++
++static exception_t decodeVCPUWriteRegisters(cap_t cap, word_t length, word_t *buffer)
++{
++    if (length < n_vcpu_gp_register) {
++        userError("VCPU WriteRegisters: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    vcpu_t *vcpu = VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap));
++    for (word_t i = 0; i < n_vcpu_gp_register; i++) {
++        vcpu->gp_registers[i] = getSyscallArg(i, buffer);
++    }
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    return EXCEPTION_NONE;
++}
++
++static exception_t decodeSetTCB(cap_t cap, word_t length, word_t *buffer)
++{
++    cap_t tcbCap;
++    if (current_extra_caps.excaprefs[0] == NULL) {
++        userError("VCPU SetTCB: Truncated message.");
++        current_syscall_error.type = seL4_TruncatedMessage;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    tcbCap = current_extra_caps.excaprefs[0]->cap;
++    if (cap_get_capType(tcbCap) != cap_thread_cap) {
++        userError("TCB cap is not a TCB cap.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++    associateVcpuTcb(TCB_PTR(cap_thread_cap_get_capTCBPtr(tcbCap)), VCPU_PTR(cap_vcpu_cap_get_capVCPUPtr(cap)));
++    setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
++    return EXCEPTION_NONE;
++}
++
++exception_t decodeX86VCPUInvocation(word_t invLabel, word_t length, cptr_t cptr, cte_t *slot, cap_t cap,
++                                    bool_t call, word_t *buffer)
++{
++    switch (invLabel) {
++    case X86VCPUSetTCB:
++        return decodeSetTCB(cap, length, buffer);
++    case X86VCPUWriteRegisters:
++        return decodeVCPUWriteRegisters(cap, length, buffer);
++    case X86VCPUReadVMCB:
++        return decodeReadVMCB(cap, length, call, buffer);
++    case X86VCPUWriteVMCB:
++        return decodeWriteVMCB(cap, length, call, buffer);
++    case X86VCPUReadFPU:
++        return decodeReadFPU(cap, length, call, buffer);
++    case X86VCPUWriteFPU:
++        return decodeWriteFPU(cap, length, buffer);
++    default:
++        /* ReadVMCS/WriteVMCS/ReadMSR/WriteMSR are VMX-only; EnableIOPort/DisableIOPort are
++         * not implemented for SVM (all port I/O traps to the VMM). */
++        userError("VCPU: Illegal operation for the SVM backend.");
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
++}
++
++/* ---- VMEnter / #VMEXIT ---- */
++
++void vcpu_update_state_sysvmenter(vcpu_t *vcpu)
++{
++    word_t *buffer = lookupIPCBuffer(false, NODE_STATE(ksCurThread));
++    VMCB64(vcpu, SEL4_SVM_VMCB_RIP) = getSyscallArg(SEL4_VMENTER_CALL_EIP_MR, buffer);
++    vcpu->icpt_misc1 = getSyscallArg(SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, buffer);
++    VMCB64(vcpu, SEL4_SVM_VMCB_EVENTINJ) = getSyscallArg(SEL4_VMENTER_CALL_SVM_EVENTINJ_MR, buffer);
++}
++
++void vcpu_sysvmenter_reply_to_user(tcb_t *tcb)
++{
++    word_t *buffer = lookupIPCBuffer(true, tcb);
++    vcpu_t *vcpu = tcb->tcbArch.tcbVCPU;
++    assert(vcpu);
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_EIP_MR, VMCB64(vcpu, SEL4_SVM_VMCB_RIP));
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, vcpu->icpt_misc1);
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_EVENTINJ_MR, VMCB64(vcpu, SEL4_SVM_VMCB_EVENTINJ));
++    setRegister(tcb, msgInfoRegister, 0);
++}
++
++static paddr_t svm_ncr3(tcb_t *tcb)
++{
++    cap_t root = TCB_PTR_CTE_PTR(tcb, tcbArchEPTRoot)->cap;
++    if (cap_get_capType(root) == cap_ept_pml4_cap && cap_ept_pml4_cap_get_capPML4IsMapped(root)) {
++        ept_pml4e_t *pml4 = (ept_pml4e_t *)cap_ept_pml4_cap_get_capPML4BasePtr(root);
++        findEPTForASID_ret_t find_ret = findEPTForASID(cap_ept_pml4_cap_get_capPML4MappedASID(root));
++        if (find_ret.status == EXCEPTION_NONE && find_ret.ept == pml4) {
++            return pptr_to_paddr(pml4);
++        }
++    }
++    return kpptr_to_paddr(svm_null_npt);
++}
++
++void svm_prepare_vmrun(tcb_t *tcb, vcpu_t *vcpu)
++{
++    word_t cpu = CURRENT_CPU_INDEX();
++    paddr_t ncr3 = svm_ncr3(tcb);
++
++    /* A fresh ASID if the VCPU moved, its paging state was edited, its NPT root changed, or
++     * the ASID generation rolled over. Stale entries of a re-used ASID can only exist from
++     * an older generation, and the first VMRUN of a generation flushes all ASIDs. */
++    if (vcpu->asid_generation != svm_asid_generation[cpu] || vcpu->asid_cpu != cpu ||
++        vcpu->last_ncr3 != ncr3) {
++        if (svm_next_asid[cpu] > svm_max_asid) {
++            svm_asid_generation[cpu]++;
++            svm_next_asid[cpu] = 1;
++            svm_flush_all[cpu] = true;
++        }
++        vcpu->asid = svm_next_asid[cpu]++;
++        vcpu->asid_generation = svm_asid_generation[cpu];
++        vcpu->asid_cpu = cpu;
++        vcpu->last_ncr3 = ncr3;
++    }
++
++    /* Kernel-owned control fields, rewritten before every VMRUN */
++    VMCB32(vcpu, SEL4_SVM_VMCB_INTERCEPT_CR) = vcpu->icpt_cr;
++    VMCB32(vcpu, SEL4_SVM_VMCB_INTERCEPT_DR) = vcpu->icpt_dr | SVM_FORCED_DR;
++    VMCB32(vcpu, SEL4_SVM_VMCB_INTERCEPT_EXC) = vcpu->icpt_exc | SVM_FORCED_EXC;
++    VMCB32(vcpu, SEL4_SVM_VMCB_INTERCEPT_MISC1) = vcpu->icpt_misc1 | SVM_FORCED_MISC1;
++    VMCB32(vcpu, SEL4_SVM_VMCB_INTERCEPT_MISC2) = vcpu->icpt_misc2 | SVM_FORCED_MISC2;
++    VMCB32(vcpu, SEL4_SVM_VMCB_INTERCEPT_MISC3) = SVM_FORCED_MISC3;
++    VMCB64(vcpu, SEL4_SVM_VMCB_IOPM_BASE) = pptr_to_paddr(vcpu->io);
++    VMCB64(vcpu, SEL4_SVM_VMCB_MSRPM_BASE) = kpptr_to_paddr(svm_msrpm);
++    VMCB32(vcpu, SEL4_SVM_VMCB_ASID) = vcpu->asid;
++    VMCB32(vcpu, SEL4_SVM_VMCB_TLB_CONTROL) = svm_flush_all[cpu] ? SVM_TLB_CONTROL_FLUSH_ALL : SVM_TLB_CONTROL_NONE;
++    svm_flush_all[cpu] = false;
++    VMCB64(vcpu, SEL4_SVM_VMCB_INT_CTL) = (VMCB64(vcpu, SEL4_SVM_VMCB_INT_CTL) & SVM_INT_CTL_VMM_MASK) |
++                                          SVM_INT_CTL_V_INTR_MASKING;
++    VMCB64(vcpu, SEL4_SVM_VMCB_INT_STATE) &= 1;
++    VMCB64(vcpu, SEL4_SVM_VMCB_NESTED_CTL) = 1; /* NP_ENABLE; SEV, SEV-ES, GMET off */
++    VMCB64(vcpu, 0x098) = 0;                   /* AVIC APIC BAR */
++    VMCB64(vcpu, 0x0A0) = 0;                   /* GHCB */
++    VMCB64(vcpu, SEL4_SVM_VMCB_NCR3) = ncr3;
++    VMCB64(vcpu, SEL4_SVM_VMCB_LBR_CTL) = 0;    /* no LBR or VMSAVE/VMLOAD virtualisation */
++    VMCB32(vcpu, SEL4_SVM_VMCB_CLEAN) = 0;      /* everything may have changed */
++    VMCB64(vcpu, 0x0E0) = 0;                   /* AVIC backing page */
++    VMCB64(vcpu, 0x0F0) = 0;                   /* AVIC logical table */
++    VMCB64(vcpu, 0x0F8) = 0;                   /* AVIC physical table */
++    VMCB64(vcpu, 0x108) = 0;                   /* VMSA */
++    VMCB64(vcpu, SEL4_SVM_VMCB_EFER) |= MSR_EFER_SVME;
++    VMCB64(vcpu, SEL4_SVM_VMCB_RAX) = vcpu->gp_registers[VCPU_EAX];
++
++    vcpu->vmrun_vmcb_pa = pptr_to_paddr(vcpu->vmcb);
++    vcpu->vmrun_host_pa = kpptr_to_paddr(svm_host_area[cpu]);
++}
++
++static void svm_fault(tcb_t *tcb, vcpu_t *vcpu, uint64_t code)
++{
++    word_t *buffer = lookupIPCBuffer(true, tcb);
++
++    setRegister(tcb, msgInfoRegister, SEL4_VMENTER_RESULT_FAULT);
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_EIP_MR, VMCB64(vcpu, SEL4_SVM_VMCB_RIP));
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_INTERCEPT_MR, vcpu->icpt_misc1);
++    setMR(tcb, buffer, SEL4_VMENTER_CALL_SVM_EVENTINJ_MR, VMCB64(vcpu, SEL4_SVM_VMCB_EVENTINJ));
++    setMR(tcb, buffer, SEL4_VMENTER_SVM_EXITCODE_MR, code);
++    setMR(tcb, buffer, SEL4_VMENTER_SVM_EXITINFO1_MR, VMCB64(vcpu, SEL4_SVM_VMCB_EXITINFO1));
++    setMR(tcb, buffer, SEL4_VMENTER_SVM_NRIP_MR,
++          (svm_features & SVM_CPUID_NRIPS) ? VMCB64(vcpu, SEL4_SVM_VMCB_NRIP) : 0);
++    setMR(tcb, buffer, SEL4_VMENTER_SVM_EXITINFO2_MR, VMCB64(vcpu, SEL4_SVM_VMCB_EXITINFO2));
++    setMR(tcb, buffer, SEL4_VMENTER_FAULT_RFLAGS_MR, VMCB64(vcpu, SEL4_SVM_VMCB_RFLAGS));
++    setMR(tcb, buffer, SEL4_VMENTER_SVM_INT_STATE_MR, VMCB64(vcpu, SEL4_SVM_VMCB_INT_STATE));
++    setMR(tcb, buffer, SEL4_VMENTER_FAULT_CR3_MR, VMCB64(vcpu, SEL4_SVM_VMCB_CR3));
++    for (word_t i = 0; i < n_vcpu_gp_register; i++) {
++        setMR(tcb, buffer, SEL4_VMENTER_FAULT_EAX + i, vcpu->gp_registers[i]);
++    }
++    setMR(tcb, buffer, SEL4_VMENTER_FAULT_EXITINTINFO, VMCB64(vcpu, SEL4_SVM_VMCB_EXITINTINFO));
++
++    setThreadState(tcb, ThreadState_Running);
++    activateThread();
++}
++
++exception_t handleVmexit(void)
++{
++    tcb_t *tcb = NODE_STATE(ksCurThread);
++    vcpu_t *vcpu = tcb->tcbArch.tcbVCPU;
++    uint64_t code = VMCB64(vcpu, SEL4_SVM_VMCB_EXITCODE);
++
++    vcpu->gp_registers[VCPU_EAX] = VMCB64(vcpu, SEL4_SVM_VMCB_RAX);
++
++    if (code == SEL4_SVM_EXIT_INTR) {
++        NODE_LOCK_IRQ;
++        /* The interrupt is still pending in the local APIC (SVM does not acknowledge it on
++         * exit): open a one-instruction window, the entry stub records it as pending and
++         * restore_user_context() handles it. The thread stays RunningVM. */
++        receivePendingIRQ();
++#ifdef ENABLE_SMP_SUPPORT
++        VMCheckBoundNotification(tcb);
++#endif
++        return EXCEPTION_NONE;
++    }
++    NODE_LOCK_SYS;
++    if (code == SEL4_SVM_EXIT_NMI) {
++        /* STGI after #VMEXIT already delivered the NMI to the host; resume the guest. */
++        return EXCEPTION_NONE;
++    }
++    svm_fault(tcb, vcpu, code);
++    return EXCEPTION_NONE;
++}
++
++#ifdef ENABLE_SMP_SUPPORT
++void VMCheckBoundNotification(tcb_t *tcb)
++{
++    assert(tcb->tcbAffinity == getCurrentCPUIndex());
++    notification_t *ntfnPtr = tcb->tcbBoundNotification;
++    if (thread_state_ptr_get_tsType(&tcb->tcbState) == ThreadState_RunningVM
++        && ntfnPtr && notification_ptr_get_state(ntfnPtr) == NtfnState_Active) {
++        word_t badge = notification_ptr_get_ntfnMsgIdentifier(ntfnPtr);
++        notification_ptr_set_state(ntfnPtr, NtfnState_Idle);
++        setThreadState(tcb, ThreadState_Running);
++        setRegister(tcb, badgeRegister, badge);
++        Arch_leaveVMAsyncTransfer(tcb);
++        if (tcb != NODE_STATE(ksCurThread)) {
++            possibleSwitchTo(tcb);
++        }
++    }
++}
++#endif /* ENABLE_SMP_SUPPORT */
++
++#endif /* CONFIG_X86_SVM */
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index de89f55..7fa5531 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -6,7 +6,8 @@
+ 
+ #include <config.h>
+ 
+-#ifdef CONFIG_VTX
++/* uno-vmm: Intel VMX backend only; the AMD SVM backend lives in svm.c */
++#if defined(CONFIG_VTX) && !defined(CONFIG_X86_SVM)
+ 
+ #include <types.h>
+ #include <machine/io.h>

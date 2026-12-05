@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 06:35:00 +0000
+Subject: [PATCH] x86 VMX: WBINVD and INVD exits are a no-op for the guest
+
+The uno-vmm kernel makes the guest's WBINVD (and WBNOINVD) exit to the VMM
+(kernel-patches/vtx/0008: otherwise it writes back and invalidates every
+cache of the core, including the last-level cache the other cores share).
+VT-x makes INVD exit unconditionally. libvmm had no handler for either: the
+first WBINVD of a Linux guest (it does one while it programs the MTRRs) was
+an unhandled fault and the VCPU was not resumed.
+
+Both now complete as a no-op: no device does non-coherent DMA into guest
+memory (nothing is passed through), so there is nothing to make coherent;
+KVM does the same without non-coherent DMA. The instruction length comes
+from the VM exit, as for the other instruction exits.
+---
+ dep/sddf                |  2 +-
+ src/arch/x86_64/fault.c | 10 ++++++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/dep/sddf b/dep/sddf
+index 1fb8889..8638d07 160000
+--- a/dep/sddf
++++ b/dep/sddf
+@@ -1 +1 @@
+-Subproject commit 1fb88897e84f3634e701c6e4a9fc9fe689ac7fbd
++Subproject commit 8638d074b6b482b737666a6451fbf0ecab1a71b5
+diff --git a/src/arch/x86_64/fault.c b/src/arch/x86_64/fault.c
+index 5482a09..cbeed8f 100644
+--- a/src/arch/x86_64/fault.c
++++ b/src/arch/x86_64/fault.c
+@@ -454,6 +454,16 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+     case CONTROL_REGISTER:
+         success = handle_cr_access(vctx, qualification);
+         break;
++    case WBINVD:
++    case INVD:
++        /* uno-vmm: the kernel makes WBINVD (and WBNOINVD) exit (kernel-patches/vtx/0008); VT-x
++         * makes INVD exit always. Neither may run on the real CPU: WBINVD writes back and
++         * invalidates every cache of the core, including the last-level cache of the other
++         * cores, INVD would drop the host's dirty lines. No device does non-coherent DMA into
++         * guest memory (nothing is passed through), so there is nothing to make coherent: a
++         * no-op, as KVM does without non-coherent DMA. */
++        success = true;
++        break;
+ #if APIC_VIRT_LEVEL == APIC_VIRT_LEVEL_APICV
+     case VIRTUALIZED_EOI: {
+         uint8_t eoi_vector = qualification;
+-- 
+2.43.0
+

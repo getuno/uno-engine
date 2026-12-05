@@ -1,0 +1,88 @@
+# Spark preview front (docs/PREVIEW_RUNBOOK.md). Install:
+#   install -m 0644 spark-serve.service /etc/systemd/system/ && systemctl daemon-reload
+#   systemctl enable --now spark-serve
+# Reload the access file (tokens, kill switches) without a restart: systemctl reload spark-serve
+[Unit]
+Description=Uno Spark preview front (gateway and cells in one process)
+Documentation=https://github.com/getuno/uno-engine
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=spark-serve
+Group=spark-serve
+EnvironmentFile=/etc/spark-serve/spark-serve.env
+# The builder's toolchains (crates/spark-builder/setup-tools.sh) and the repository checkout they use.
+Environment=SPARK_TOOLS_ROOT=/usr/local/share/spark-serve
+Environment=SPARK_WASMTIME_CLI=/usr/local/lib/spark-tools/wasmtime-cli/wasmtime-v49.0.2-x86_64-linux/wasmtime
+Environment=SPARK_PY314=/usr/local/lib/spark-tools/python/cpython-3.14.4+20260414/python/bin/python3.14
+Environment=SPARK_PY_COMP=/usr/local/lib/spark-tools/py-comp
+Environment=SPARK_NODE=/usr/local/lib/spark-tools/node/node-v26.5.0-linux-x64/bin/node
+Environment=HOME=/var/lib/spark-serve
+ExecStartPre=/usr/local/bin/spark-serve check
+ExecStart=/usr/local/bin/spark-serve run
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM: stop accepting, finish calls in flight (SPARK_DRAIN_S, 35 s), save KV and usage.
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=2
+
+# --- state: the only writable places ---
+StateDirectory=spark-serve
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/spark-serve
+UMask=0077
+
+# --- resources: the whole preview, all cells and builds together ---
+MemoryMax=12G
+MemoryHigh=10G
+TasksMax=4096
+LimitNOFILE=65536
+LimitCORE=0
+CPUWeight=100
+
+# --- sandbox ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @swap @reboot @raw-io @module @debug @cpu-emulation @obsolete
+# the builder sandbox mounts inside its own user namespace (bind mounts, pivot_root); without this a
+# build fails "js toolchain: Operation not permitted" . Must come after the line above.
+SystemCallFilter=@mount
+SystemCallErrorNumber=EPERM
+# NOT set, on purpose:
+# - MemoryDenyWriteExecute: Wasmtime maps compiled code executable, Node (JS builds) is a JIT;
+#   both fail under it.
+# - RestrictNamespaces: the builder runs JS/Python build steps in a fresh user+network namespace
+#   (no network). With RestrictNamespaces=yes those steps fail; set it only with
+#   SPARK_BUILD_NETWORK=allow, which is weaker.
+# - PrivateUsers / PrivateNetwork: same reason; the front must reach the network (fetch()).
+# - @resources and @mount are not denied: the builder sets rlimits and nice on its build steps and
+#   hides the key and the state from them with mounts in their own user+mount namespace.
+
+[Install]
+WantedBy=multi-user.target

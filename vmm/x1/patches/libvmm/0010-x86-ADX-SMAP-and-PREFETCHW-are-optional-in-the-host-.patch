@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 11 Nov 2026 20:00:00 +0000
+Subject: [PATCH] x86: ADX, SMAP and PREFETCHW are optional in the host CPUID
+ baseline (Haswell)
+
+initialise_cpuid() refused any host without ADX and SMAP (CPUID.7.0:EBX
+bits 19, 20) or PREFETCHW (CPUID.80000001H:ECX bit 8). All three came
+with Broadwell, so the Intel reference machine (Xeon E5-1650 v3, Haswell-EP)
+could not start a guest: "missing bit 19, missing bit 20". As with
+CLFLUSHOPT (patch 0002), the bits are now shown to the guest only if the
+host has them; one line at start says which ones are hidden. The rest of
+the baseline is still required. A host that has them (Broadwell and
+newer, AMD Zen) sees no change.
+---
+ src/arch/x86_64/cpuid.c | 29 ++++++++++++++++++++++-------
+ 1 file changed, 22 insertions(+), 7 deletions(-)
+
+diff --git a/src/arch/x86_64/cpuid.c b/src/arch/x86_64/cpuid.c
+index 3e6efe4..e117b06 100644
+--- a/src/arch/x86_64/cpuid.c
++++ b/src/arch/x86_64/cpuid.c
+@@ -41,13 +41,23 @@ static uint32_t host_cpuid_1h_edx;
+ 
+ /* Leaf 7 EBX features that are advertised only if the host has them (uno-vmm X1). The virtual
+  * CPU of libvmm is modelled on Skylake; CLFLUSHOPT appeared there, so Broadwell (Xeon E5 v4)
+- * does not have it and would be refused outright. Linux falls back to CLFLUSH. The host value
+- * is kept by initialise_cpuid(). */
+-#define CPUID_7H_0_EBX_OPTIONAL CPUID_7H_00_EBX_CLFLUSHOPT
++ * does not have it and would be refused outright. Linux falls back to CLFLUSH. ADX and SMAP
++ * appeared with Broadwell, so Haswell (Xeon E5 v3) has neither: Linux then uses no ADCX/ADOX
++ * and runs without SMAP. The host value is kept by initialise_cpuid(). */
++#define CPUID_7H_0_EBX_OPTIONAL (CPUID_7H_00_EBX_CLFLUSHOPT | CPUID_7H_00_EBX_ADX | CPUID_7H_00_EBX_SMAP)
+ static uint32_t host_cpuid_7h_0_ebx;
+ #define CPUID_7H_0_X64_EBX_REQUIRED (CPUID_7H_0_X64_EBX & ~CPUID_7H_0_EBX_OPTIONAL)
+ #define CPUID_7H_0_X64_EBX_GUEST (CPUID_7H_0_X64_EBX & (host_cpuid_7h_0_ebx | ~CPUID_7H_0_EBX_OPTIONAL))
+ 
++/* Leaf 0x80000001 ECX features advertised only if the host has them (uno-vmm, Haswell): the
++ * PREFETCHW enumeration bit appeared with Broadwell (Haswell does not enumerate it). Linux then
++ * uses PREFETCHT0 in its place. */
++#define CPUID_80000001H_ECX_OPTIONAL CPUID_80000001_ECX_PREFETCHW
++static uint32_t host_cpuid_80000001h_ecx;
++#define CPUID_80000001H_X64_ECX_REQUIRED (CPUID_80000001H_X64_V2_BASELINE_ECX & ~CPUID_80000001H_ECX_OPTIONAL)
++#define CPUID_80000001H_X64_ECX_GUEST \
++    (CPUID_80000001H_X64_V2_BASELINE_ECX & (host_cpuid_80000001h_ecx | ~CPUID_80000001H_ECX_OPTIONAL))
++
+ bool initialise_cpuid(void)
+ {
+     /* Same idea as vcpu.c, we need to check that all CPU features advertised to the guest are
+@@ -102,12 +112,17 @@ bool initialise_cpuid(void)
+ 
+     /* Then check extended leaf feature baseline */
+     cpuid(0x80000001, 0, &max_ext_leaf, &b, &c, &d);
+-    if (!check_baseline_bits(CPUID_80000001H_X64_V2_BASELINE_ECX, c)) {
++    if (!check_baseline_bits(CPUID_80000001H_X64_ECX_REQUIRED, c)) {
+         LOG_VMM_ERR("Missing required features in host CPUID leaf 0x800000001 ECX\n");
+-        LOG_VMM_ERR("Baseline: 0x%lx, actual: 0x%x\n", CPUID_80000001H_X64_V2_BASELINE_ECX, c);
+-        print_missing_baseline_bits(CPUID_80000001H_X64_V2_BASELINE_ECX, c);
++        LOG_VMM_ERR("Baseline: 0x%lx, actual: 0x%x\n", CPUID_80000001H_X64_ECX_REQUIRED, c);
++        print_missing_baseline_bits(CPUID_80000001H_X64_ECX_REQUIRED, c);
+         return false;
+     }
++    host_cpuid_80000001h_ecx = c;
++    if ((CPUID_7H_0_EBX_OPTIONAL & ~host_cpuid_7h_0_ebx) || (CPUID_80000001H_ECX_OPTIONAL & ~c)) {
++        LOG_VMM("CPUID: not shown to the guest, the host lacks them: leaf 0x7 EBX 0x%x, leaf 0x80000001 ECX 0x%x\n",
++                (uint32_t)(CPUID_7H_0_EBX_OPTIONAL & ~host_cpuid_7h_0_ebx), (uint32_t)(CPUID_80000001H_ECX_OPTIONAL & ~c));
++    }
+ 
+     if (!check_baseline_bits(CPUID_80000001H_X64_V2_BASELINE_EDX, d)) {
+         LOG_VMM_ERR("Missing required features in host CPUID leaf 0x800000001 EDX\n");
+@@ -254,7 +269,7 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
+     case 0x80000001: /* "Extended Processor Signature and Feature Bits" */
+         vctx->eax = 0;
+         vctx->ebx = 0;
+-        vctx->ecx = CPUID_80000001H_X64_V2_BASELINE_ECX;
++        vctx->ecx = CPUID_80000001H_X64_ECX_GUEST;
+         vctx->edx = CPUID_80000001H_X64_V2_BASELINE_EDX;
+         if (guest_in_64_bits()) {
+             /* [1] "This feature flag is always enumerated as 0 outside 64-bit mode." */

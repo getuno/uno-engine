@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-ticket"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Foundation tickets: root keys, issuing and attenuating Biscuit tickets, inspecting them (M1_SPEC §4)"
+
+[[bin]]
+name = "uno-ticket"
+path = "src/main.rs"
+
+[dependencies]
+uno-policy = { path = "../uno-policy" }
+serde_json = "1"

@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 07:30:00 +0000
+Subject: [PATCH] x86/SVM: WBINVD exits are a no-op for the guest
+
+The uno-vmm kernel makes the guest's WBINVD (and WBNOINVD) exit to the VMM on
+AMD SVM too (kernel-patches/svm/0011: otherwise it writes back and
+invalidates every cache of the core, including the last-level cache the
+other cores share). Without a handler the first WBINVD of a Linux guest (it
+does one while it programs the MTRRs) would be an unhandled exit and the
+VCPU would not be resumed.
+
+It now completes as a no-op, like INVD: no device does non-coherent DMA into
+guest memory. WBNOINVD (F3 0F 09) is matched by the same opcode, its prefix
+being skipped by svm_exit_insn_len().
+---
+ src/arch/x86_64/svm_fault.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/arch/x86_64/svm_fault.c b/src/arch/x86_64/svm_fault.c
+index 09843a4..bd195e2 100644
+--- a/src/arch/x86_64/svm_fault.c
++++ b/src/arch/x86_64/svm_fault.c
+@@ -98,6 +98,7 @@ char *fault_to_string(int exit_reason)
+     case SEL4_SVM_EXIT_SHUTDOWN: return "SHUTDOWN (triple fault)";
+     case SEL4_SVM_EXIT_VMMCALL: return "VMMCALL";
+     case SEL4_SVM_EXIT_XSETBV: return "XSETBV";
++    case SEL4_SVM_EXIT_WBINVD: return "WBINVD";
+     case SEL4_SVM_EXIT_NPF: return "NPF (nested page fault)";
+     case SEL4_SVM_EXIT_INVALID: return "VMEXIT_INVALID (VMRUN refused the VMCB state)";
+     default: return "other";
+@@ -420,6 +421,16 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+         success = len != 0;
+         break;
+     }
++    case SEL4_SVM_EXIT_WBINVD: {
++        /* Forced intercept since kernel-patches/svm/0011 (WBINVD would write back and invalidate
++         * the caches of the core, including the shared last-level cache). No device does
++         * non-coherent DMA into guest memory: a no-op for the guest. WBNOINVD exits the same way;
++         * its F3 prefix is skipped by svm_exit_insn_len(). */
++        static const uint8_t op[] = { 0x0f, 0x09 };
++        len = svm_exit_insn_len(op, sizeof(op));
++        success = len != 0;
++        break;
++    }
+     case SEL4_SVM_EXIT_SHUTDOWN:
+         LOG_VMM_ERR("guest shut down (triple fault)\n");
+         break;
+-- 
+2.43.0
+

@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# D1 guest kernel: libvmm's x86_64 guest config (vendor/libvmm/examples/guest_images/x86_64/linux_config,
+# the base of the prebuilt V5a bzImage) + the devices of stage D1. Applied by scripts/d1/build-guest-kernel.sh
+# with scripts/kconfig/merge_config.sh, then olddefconfig. Every line here is checked in the final .config.
+#
+# /proc/config.gz, so the next reconnaissance does not need to dig strings out of vmlinux
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+# virtio-vsock (guest <-> VMM): the exec channel
+CONFIG_VSOCKETS=y
+CONFIG_VIRTIO_VSOCKETS=y
+CONFIG_VIRTIO_VSOCKETS_COMMON=y
+# virtio-balloon with free page reporting
+CONFIG_VIRTIO_BALLOON=y
+CONFIG_PAGE_REPORTING=y
+# virtio-mem: memory hot(un)plug in 2 MiB blocks
+CONFIG_MEMORY_HOTPLUG=y
+CONFIG_MEMORY_HOTREMOVE=y
+CONFIG_MHP_DEFAULT_ONLINE_TYPE_ONLINE_MOVABLE=y
+CONFIG_CONTIG_ALLOC=y
+CONFIG_VIRTIO_MEM=y
+# virtio-rng
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
+# vmgenid (ACPI VM generation ID: clones reseed the RNG)
+CONFIG_VIRT_DRIVERS=y
+CONFIG_VMGENID=y

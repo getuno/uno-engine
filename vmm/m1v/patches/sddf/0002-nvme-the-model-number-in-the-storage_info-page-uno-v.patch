@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 26 Nov 2026 19:45:13 +0100
+Subject: [PATCH] nvme: the model number in the storage_info page (uno-vmm E2)
+
+Identify Controller bytes 24..63 (MN), trailing spaces trimmed, NUL-terminated, at offset 0x100 of the
+storage_info region, after sDDF's blk_storage_info_t; written before ready. The installer shows it on its
+erase screen (docs/INSTALLER_KEYBOARD.md). blk_storage_info_t is unchanged: other clients never read there.
+---
+ drivers/blk/nvme/nvme.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/blk/nvme/nvme.c b/drivers/blk/nvme/nvme.c
+index 31a6d93..ea166d4 100644
+--- a/drivers/blk/nvme/nvme.c
++++ b/drivers/blk/nvme/nvme.c
+@@ -232,6 +232,9 @@ static uint32_t nvme_namespace_sector_size(const nvme_identify_ns_t *identify_ns
+ }
+ 
++/* uno-vmm: where the model number goes in the storage_info page (offset in bytes) */
++#define NVME_STORAGE_INFO_MODEL 0x100
++
+ /* Copy fixed-width ASCII fields and trim trailing space padding in place. */
+ static void copy_trim_ascii(char *dst, size_t dst_size, const char *src, size_t src_size)
+ {
+     assert(dst_size >= (src_size + 1));
+@@ -645,6 +648,14 @@ static void handle_admin_completions(void)
+ 
+         copy_trim_ascii(storage_info->serial_number, sizeof(storage_info->serial_number),
+                         (const char *)nvme_identify_ctrl->sn, sizeof(nvme_identify_ctrl->sn));
++        /* uno-vmm (docs/INSTALLER_KEYBOARD.md): the model (Identify Controller bytes 24..63, trailing spaces trimmed),
++         * NUL-terminated in the storage_info page after sDDF's struct, at NVME_STORAGE_INFO_MODEL; written before
++         * "ready" like the rest. Clients that do not know it never read there. */
++        _Static_assert(sizeof(blk_storage_info_t) <= NVME_STORAGE_INFO_MODEL, "the model after blk_storage_info_t");
++        _Static_assert(NVME_STORAGE_INFO_MODEL + sizeof(nvme_identify_ctrl->mn) + 1 <= BLK_STORAGE_INFO_REGION_SIZE,
++                       "the model inside the storage_info region");
++        copy_trim_ascii((char *)storage_info + NVME_STORAGE_INFO_MODEL, sizeof(nvme_identify_ctrl->mn) + 1,
++                        (const char *)nvme_identify_ctrl->mn, sizeof(nvme_identify_ctrl->mn));
+ 
+         LOG_NVME("Setting storage info ready at %p...\n", storage_info);
+         blk_storage_set_ready(storage_info, true);
+-- 
+2.43.0
+

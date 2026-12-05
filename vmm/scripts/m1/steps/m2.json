@@ -1,0 +1,20 @@
+[
+ {"name": "kernel has SVM", "expect": "svm: rev"},
+ {"name": "manager starts", "expect": "MGR\\|INFO: uno VM manager starting", "timeout": 60},
+ {"name": "SMP VMM image built in", "expect": "MGR\\|RESULT inventory: [^\\n]*smp_vmm_image=[1-9]\\d*", "timeout": 120},
+ {"name": "manager serves uno-ctl", "expect": "MGR\\|INFO: serving uno-ctl on channel", "timeout": 120},
+ {"name": "HELLO: SET_VCPUS", "expect": "CTL\\|TEST m2: HELLO announces SET_VCPUS and enough vCPUs: PASS", "timeout": 60},
+ {"name": "VM created and running", "expect": "CTL\\|TEST m2: a VM with several possible vCPUs is created and boots; SET_VCPUS above possible is refused: PASS", "timeout": 120},
+ {"name": "guest shell, 1 CPU of 4", "expect": "VM\\d+\\| [^\\n]*UNO_GUEST shell is up: Linux [^\\n]* [12] cpu, [^\\n]*possible 0-3", "timeout": 900},
+ {"name": "VMM reports 2", "expect": "vmm\\|INFO: M2 VCPUS 2 applied", "timeout": 120},
+ {"name": "1 -> 2 done", "expect": "CTL\\|RESULT m2 SET_VCPUS 1 -> 2: Some\\(Ok\\), VCPUS_DONE Some\\(2\\)", "timeout": 120},
+ {"name": "2 -> 4 done", "expect": "CTL\\|RESULT m2 SET_VCPUS 2 -> 4: Some\\(Ok\\), VCPUS_DONE Some\\(4\\)", "timeout": 120},
+ {"name": "VMM stops vCPUs 2, 3", "expect": "vmm\\|INFO: M2 VCPUS 2 applied: [^\\n]*the others are stopped", "timeout": 120},
+ {"name": "4 -> 2 done, budget kept meanwhile", "expect": "CTL\\|RESULT m2 SET_VCPUS 4 -> 2: Some\\(Ok\\), VCPUS_DONE Some\\(2\\)[^\\n]*SET_BUDGET meanwhile: Busy", "timeout": 120},
+ {"name": "2 -> 1 done", "expect": "CTL\\|RESULT m2 SET_VCPUS 2 -> 1: Some\\(Ok\\), VCPUS_DONE Some\\(1\\)[^\\n]*SET_BUDGET meanwhile: Busy", "timeout": 120},
+ {"name": "1-2-4-2-1", "expect": "CTL\\|TEST m2: SET_VCPUS 1 -> 2 -> 4 -> 2 -> 1, each confirmed by the guest and the event: PASS", "timeout": 60},
+ {"name": "cycles", "expect": "CTL\\|RESULT m2 cycles: (\\d+) of \\1 [^\\n]*accounting unchanged after every cycle", "timeout": 5400},
+ {"name": "cycles checked", "expect": "CTL\\|TEST m2: up/down cycles, the accounting back where it was after each: PASS", "timeout": 60},
+ {"name": "destroy with parked / leaving vCPUs", "expect": "CTL\\|TEST m2: VMs destroyed with parked vCPUs and in the middle of SET_VCPUS leave nothing behind: PASS", "timeout": 300},
+ {"name": "M2 result", "expect": "CTL\\|RESULT m2: PASS", "timeout": 60}
+]

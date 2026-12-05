@@ -1,0 +1,273 @@
+[
+ {
+  "name": "seL4 kernel up (SVM enabled)",
+  "expect": "svm: rev \\d+, \\d+ ASIDs"
+ },
+ {
+  "name": "AMD-Vi on, DMA denied by default",
+  "expect": "AMD-Vi \\d+: enabled, DMA of every device is denied"
+ },
+ {
+  "name": "AMD-Vi interrupt remapping on",
+  "expect": "AMD-Vi: interrupt remapping on"
+ },
+ {
+  "name": "seL4 boot finished",
+  "expect": "Booting all finished"
+ },
+ {
+  "name": "VMM reads the real device (host 00:07.0, virtio-blk)",
+  "expect": "P1PT\\|device 00:07\\.0 vendor 0x1af4 device 0x1042"
+ },
+ {
+  "name": "VMM takes the device's MSI-X table (4 entries, host vectors issued for 00:07.0)",
+  "expect": "P1MSI\\|device MSI-X: 4 entries \\(guest sees 4\\), table BAR1\\+0x0, PBA BAR1\\+0x800; host vectors 0x4e-0x51"
+ },
+ {
+  "name": "VMM gives it to the guest (shadow config, BAR in NPT, MSI-X table trapped)",
+  "expect": "P1PT\\|guest sees it at 00:05\\.0, BAR4 at GPA 0x40070000 .*MSI-X \\(table trapped\\)"
+ },
+ {
+  "name": "VMM starts the guest (AMD SVM)",
+  "expect": "starting guest in long mode at 0x[0-9a-f]+ \\(AMD SVM\\)"
+ },
+ {
+  "name": "guest enables MSI-X on the device",
+  "expect": "P1MSI\\|guest enabled MSI-X"
+ },
+ {
+  "name": "guest unmasks the queue entry: host vector 0x4f",
+  "expect": "P1MSI\\|entry 1 unmasked by the guest: guest vector 0x[0-9a-f]{2}, the device sends host vector 0x4f"
+ },
+ {
+  "name": "guest driver binds the passed-through disk",
+  "expect": "virtio_blk virtio\\d+: \\[vda\\]",
+  "timeout": 150
+ },
+ {
+  "name": "first completion interrupt: host vector -> guest vector",
+  "expect": "P1MSI\\|entry 1: first interrupt from the device on host vector 0x4f, injected as guest vector 0x[0-9a-f]{2}",
+  "timeout": 150
+ },
+ {
+  "name": "login prompt",
+  "expect": "login: ",
+  "timeout": 300,
+  "send": "root\n"
+ },
+ {
+  "name": "shell prompt",
+  "expect": "# ",
+  "send": "T=$((0x40078000)); E1=$((T+16)); q() { awk '/virtio1-req/ {print $2}' /proc/interrupts; }; c() { awk '/virtio1-config/ {print $2}' /proc/interrupts; }; vmm() { printf $1 | dd of=/dev/port bs=1 seek=$((0x5e1)) count=1 2>/dev/null; }; rd() { echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/vda of=/dev/null bs=4096 count=1 skip=$1 2>/dev/null; }; sz() { cat /sys/block/vda/size; }; echo P2_HELPERS_OK_$((6*7))\n"
+ },
+ {
+  "name": "shell helpers",
+  "expect": "P2_HELPERS_OK_42",
+  "timeout": 30,
+  "send": "L=$(for d in /sys/bus/pci/devices/*; do echo $(basename $d)=$(cat $d/vendor):$(cat $d/device); done); echo \"$L\"; case \"$L\" in *0x8086:0x29c0*|*0x8086:0x2918*|*0x8086:0x2922*|*0x8086:0x2930*|*0x1022:*) echo P1_FOREIGN_BDF_SEEN_$((6*7));; *) [ ! -e /sys/bus/pci/devices/0000:00:07.0 ] && [ \"$(echo \"$L\" | grep -c 0x1af4:0x1042)\" = 1 ] && echo \"$L\" | grep -q '^0000:00:05.0=0x1af4:0x1042$' && echo P1_ONLY_OWN_BDF_{TOKEN}_$((6*7));; esac\n"
+ },
+ {
+  "name": "(b) guest sees only its own device",
+  "expect": "P1_ONLY_OWN_BDF_{TOKEN}_42",
+  "timeout": 30,
+  "send": "yes UNO_P1_{TOKEN} | head -c 1048576 > /tmp/w && dd if=/tmp/w of=/dev/vda bs=65536 seek=16 conv=fsync 2>/dev/null && sync && echo 3 > /proc/sys/vm/drop_caches && dd if=/dev/vda of=/tmp/r bs=65536 skip=16 count=16 2>/dev/null && A=$(sha256sum < /tmp/w | cut -c1-64) && B=$(sha256sum < /tmp/r | cut -c1-64) && [ \"$A\" = \"$B\" ] && echo P1_PT_SUM_OK_$A\n"
+ },
+ {
+  "name": "1 MiB written to the device by DMA, page cache dropped, read back by DMA: sha256 matches",
+  "expect": "P1_PT_SUM_OK_[0-9a-f]{64}",
+  "timeout": 120,
+  "send": "grep -E 'virtio1|^ *11:' /proc/interrupts; Q=$(q); I=$(awk '$1==\"11:\" {print $2}' /proc/interrupts); [ \"${Q:-0}\" -gt 0 ] && [ \"${I:-0}\" = 0 ] && echo P2_MSIX_ONLY_$Q\n"
+ },
+ {
+  "name": "completions came by MSI-X (queue vector count > 0), none by INTx (GSI 11: 0)",
+  "expect": "P2_MSIX_ONLY_[1-9][0-9]*",
+  "timeout": 30,
+  "send": "devmem $((E1+12)) 32 1; Q0=$(q); rd 1000 & P=$!; sleep 3; Q1=$(q); B=$(devmem $((T+0x800)) 32); echo \"masked: q $Q0 -> $Q1 PBA $B\"; kill -0 $P && [ \"$Q1\" = \"$Q0\" ] && [ $((B & 2)) = 2 ] && echo P2_MASK_HELD_$((6*7)); devmem $((E1+12)) 32 0; wait $P; Q2=$(q); echo \"unmasked: q $Q2\"; [ \"$Q2\" -gt \"$Q1\" ] && echo P2_UNMASK_DELIVERED_$((6*7))\n"
+ },
+ {
+  "name": "guest masks the queue entry: the completion is held (no interrupt, PBA bit 1 set, request waits)",
+  "expect": "P2_MASK_HELD_42",
+  "timeout": 60
+ },
+ {
+  "name": "guest unmasks it: the held interrupt arrives, the request completes",
+  "expect": "P2_UNMASK_DELIVERED_42",
+  "timeout": 60,
+  "send": "V1=$(($(devmem $((E1+8)) 32) & 0xff)); D0=$(devmem $((T+8)) 32); devmem $((T+12)) 32 1; devmem $((T+8)) 32 $(( (D0 & ~0xff) | V1 )); devmem $((T+12)) 32 0; C0=$(c); Q0=$(q); S0=$(sz); echo P2_MOVED_TO_$V1\n"
+ },
+ {
+  "name": "guest moves the config entry to the queue's vector on the fly (VMM: host vector unchanged)",
+  "expect": "P1MSI\\|entry 0: guest vector 0x[0-9a-f]{2} -> 0x[0-9a-f]{2} \\(entry masked\\), host vector stays 0x4e"
+ },
+ {
+  "name": "moved",
+  "expect": "P2_MOVED_TO_\\d+",
+  "timeout": 30,
+  "send": "\u0001c"
+ },
+ {
+  "name": "QEMU monitor: resize the disk to 24M",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "block_resize pt 24M\n"
+ },
+ {
+  "name": "back to the guest console",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "\u0001c\n"
+ },
+ {
+  "name": "guest console",
+  "expect": "# ",
+  "timeout": 20,
+  "send": "sleep 2; C1=$(c); Q1=$(q); S1=$(sz); echo \"moved: config $C0 -> $C1, q $Q0 -> $Q1, size $S0 -> $S1\"; [ \"$C1\" = \"$C0\" ] && [ \"$Q1\" -gt \"$Q0\" ] && [ \"$S1\" = \"$S0\" ] && echo P2_CONFIG_IRQ_AS_QUEUE_VECTOR_$((6*7)); devmem $((T+12)) 32 1; devmem $((T+8)) 32 $D0; devmem $((T+12)) 32 0; echo P2_MOVED_BACK_$((6*7))\n"
+ },
+ {
+  "name": "the config-change interrupt arrives as the vector the guest set now (queue count +1, config count and size unchanged)",
+  "expect": "P2_CONFIG_IRQ_AS_QUEUE_VECTOR_42",
+  "timeout": 30
+ },
+ {
+  "name": "guest moves it back",
+  "expect": "P2_MOVED_BACK_42",
+  "timeout": 30,
+  "send": "\u0001c"
+ },
+ {
+  "name": "QEMU monitor: resize the disk to 32M",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "block_resize pt 32M\n"
+ },
+ {
+  "name": "back to the guest console",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "\u0001c\n"
+ },
+ {
+  "name": "guest console",
+  "expect": "# ",
+  "timeout": 20,
+  "send": "sleep 2; C2=$(c); S2=$(sz); echo \"back: config $C1 -> $C2, size $S2\"; [ \"$C2\" -gt \"$C1\" ] && [ \"$S2\" = 65536 ] && echo P2_CONFIG_VECTOR_BACK_$((6*7))\n"
+ },
+ {
+  "name": "config vector again: config count +1, guest sees 32 MiB",
+  "expect": "P2_CONFIG_VECTOR_BACK_42",
+  "timeout": 30,
+  "send": "vmm f; echo P2_F_$((6*7))\n"
+ },
+ {
+  "name": "VMM makes the device send the HPET's vector for the config entry",
+  "expect": "P1MSI\\|test: real entry 0 now sends vector 0x9b"
+ },
+ {
+  "name": "f",
+  "expect": "P2_F_42",
+  "timeout": 30,
+  "send": "\u0001c"
+ },
+ {
+  "name": "QEMU monitor: resize the disk to 40M",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "block_resize pt 40M\n"
+ },
+ {
+  "name": "back to the guest console",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "\u0001c\n"
+ },
+ {
+  "name": "guest console",
+  "expect": "# ",
+  "timeout": 20,
+  "send": "sleep 2; C3=$(c); S3=$(sz); echo \"foreign: config $C2 -> $C3, size $S3\"; [ \"$C3\" = \"$C2\" ] && [ \"$S3\" = 65536 ] && echo P2_FOREIGN_DROPPED_$((6*7)); vmm c; vmm u; echo P2_U_$((6*7))\n"
+ },
+ {
+  "name": "(c) device sends a vector issued to another source: dropped (no interrupt, guest never learns of the resize)",
+  "expect": "P2_FOREIGN_DROPPED_42",
+  "timeout": 30
+ },
+ {
+  "name": "VMM makes the device send a vector issued to nobody",
+  "expect": "P1MSI\\|test: real entry 0 now sends vector 0x8a"
+ },
+ {
+  "name": "u",
+  "expect": "P2_U_42",
+  "timeout": 30,
+  "send": "\u0001c"
+ },
+ {
+  "name": "QEMU monitor: resize the disk to 48M",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "block_resize pt 48M\n"
+ },
+ {
+  "name": "back to the guest console",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "\u0001c\n"
+ },
+ {
+  "name": "guest console",
+  "expect": "# ",
+  "timeout": 20,
+  "send": "sleep 2; C4=$(c); S4=$(sz); echo \"unissued: config $C3 -> $C4, size $S4\"; [ \"$C4\" = \"$C2\" ] && [ \"$S4\" = 65536 ] && echo P2_UNISSUED_DROPPED_$((6*7)); vmm c; vmm r; echo P2_R_$((6*7))\n"
+ },
+ {
+  "name": "(c) device sends a vector issued to nobody: dropped",
+  "expect": "P2_UNISSUED_DROPPED_42",
+  "timeout": 30
+ },
+ {
+  "name": "VMM: the device sends its own host vector again",
+  "expect": "P1MSI\\|test: real entry 0 sends its own host vector 0x4e again"
+ },
+ {
+  "name": "r",
+  "expect": "P2_R_42",
+  "timeout": 30,
+  "send": "\u0001c"
+ },
+ {
+  "name": "QEMU monitor: resize the disk to 56M",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "block_resize pt 56M\n"
+ },
+ {
+  "name": "back to the guest console",
+  "expect": "\\(qemu\\) ",
+  "timeout": 20,
+  "send": "\u0001c\n"
+ },
+ {
+  "name": "guest console",
+  "expect": "# ",
+  "timeout": 20,
+  "send": "sleep 2; C5=$(c); S5=$(sz); echo \"own: config $C4 -> $C5, size $S5\"; [ \"$C5\" -gt \"$C4\" ] && [ \"$S5\" = 114688 ] && echo P2_OWN_VECTOR_AGAIN_$((6*7)); rd 2000 && echo P2_QUEUE_STILL_WORKS_$((6*7)); vmm c\n"
+ },
+ {
+  "name": "its own vector again: the config interrupt arrives, guest sees 56 MiB",
+  "expect": "P2_OWN_VECTOR_AGAIN_42",
+  "timeout": 30
+ },
+ {
+  "name": "queue vector still works",
+  "expect": "P2_QUEUE_STILL_WORKS_42",
+  "timeout": 60
+ },
+ {
+  "name": "VMM counters: entry 0 (config) live, guest vector changed",
+  "expect": "P1MSI\\|entry 0: host 0x4e guest 0x[0-9a-f]{2} live fired [1-9][0-9]* injected [1-9][0-9]* held [0-9]+ refused 0 vector changes [1-9]"
+ },
+ {
+  "name": "VMM counters: entry 1 (queue) live",
+  "expect": "P1MSI\\|entry 1: host 0x4f guest 0x[0-9a-f]{2} live fired [1-9][0-9]* injected [1-9][0-9]* held [0-9]+ refused 0"
+ }
+]

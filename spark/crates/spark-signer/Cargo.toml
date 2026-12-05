@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-signer"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Spark artifact signer, the builder's side (docs/ARTIFACT_SIGNING.md §2): takes a customer's .wasm through the deploy check and the pinned compiler (spark-deploy) and signs the manifest of what came out; makes the suites' TEST key and, with a test key only, signs manifests for the suites' refusal checks; checks envelopes, measures the cost of verification. Never linked into an image; the gateway library does not depend on it."
+
+[[bin]]
+name = "spark-signer"
+path = "src/main.rs"
+
+[dependencies]
+spark-manifest = { path = "../spark-manifest" }
+# The deploy check and the pinned compiler: the only way from a binary to a signature (no text format here).
+spark-deploy = { path = "../spark-deploy", default-features = false }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+sha2 = "0.10"
+# The runtime package format (cwasm + base bundle, docs/SHARED_RUNTIME.md). No features: no Wasmtime.
+spark-core = { path = "../spark-core" }

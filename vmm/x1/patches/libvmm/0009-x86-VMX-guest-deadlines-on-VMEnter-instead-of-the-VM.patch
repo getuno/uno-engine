@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 23:45:00 +0000
+Subject: [PATCH] x86 VMX: guest deadlines on VMEnter instead of the
+ VMX-preemption timer fields
+
+With -DLIBVMM_VMX_DEADLINE and a kernel with KernelX86VTXDeadline (uno-vmm
+kernel-patches/vtx/0013) the soonest guest timeout goes with every VMEnter:
+SEL4_VMX_VMENTER_DEADLINE is part of every primary-controls value the VMM
+passes (VMCS_PPVC_DEFAULT, VMCS_PPVC_WAIT_IRQ_WINDOW; the kernel echoes it
+back), the deadline is the message register SEL4_VMENTER_CALL_VMX_DEADLINE_MR
+(absolute host TSC = guest TSC, TSC_OFFSET is 0). The kernel arms the
+VMX-preemption timer itself before every VM entry and ends VMEnter with exit
+reason VMX_PREEMPTION_TIMER once the deadline has passed (before the guest
+runs if it already has), so fault.c handles it as before.
+
+guest_time_maintenance() runs after every VM exit and "unconditionally
+reprograms" the timer: before, three WriteVMCS system calls (timer value,
+pin-based and exit controls) after every exit and two more to turn it off on
+a timer exit. Now it writes one word of the IPC buffer. The timer value no
+longer has a 32-bit limit either (the kernel re-arms for a far deadline).
+
+Counters for the measurement (vmx_exit_stats_print()): timer WriteVMCS calls,
+deadlines passed, deadline exits and their average lateness; and interrupts
+injected by vector (vmx_injected_by_vector: guest timer ticks); timer exits
+are counted in both modes (vmx_timer_exits).
+
+Without the switch (or with a kernel without the option) nothing changes.
+---
+ include/libvmm/arch/x86_64/vmcs.h | 17 ++++++++++++++--
+ src/arch/x86_64/fault.c           | 23 +++++++++++++++++++++
+ src/arch/x86_64/guest_time.c      | 33 +++++++++++++++++++++++++++++++
+ src/arch/x86_64/vcpu.c            |  6 ++++++
+ 4 files changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/vmcs.h b/include/libvmm/arch/x86_64/vmcs.h
+index aee85e7..431b8f8 100644
+--- a/include/libvmm/arch/x86_64/vmcs.h
++++ b/include/libvmm/arch/x86_64/vmcs.h
+@@ -187,11 +187,24 @@
+ #define VMCS_PPVC_USE_TPR_SHADOW           BIT(21)
+ #define VMCS_PPVC_ACTIVATE_SECONDARY_CTRL  BIT(31)
+ 
++/* uno-vmm (x1/patches/libvmm/0009): guest deadlines ride on VMEnter (kernel KernelX86VTXDeadline,
++ * uno-vmm kernel-patches/vtx/0013; the VMM opts in with -DLIBVMM_VMX_DEADLINE). The flag is part of
++ * every primary-controls value passed to VMEnter (above its 32 bits; the kernel echoes it back), the
++ * deadline itself is the message register SEL4_VMENTER_CALL_VMX_DEADLINE_MR, kept up to date by
++ * guest_time.c. The kernel then owns the VMX-preemption timer: the VMM writes no timer field. */
++#if !defined(CONFIG_X86_SVM) && defined(CONFIG_X86_VTX_DEADLINE) && defined(LIBVMM_VMX_DEADLINE)
++#include <sel4/arch/vmenter.h>
++#define VMX_DEADLINE 1
++#define VMCS_PPVC_VMM_FLAGS SEL4_VMX_VMENTER_DEADLINE
++#else
++#define VMCS_PPVC_VMM_FLAGS 0
++#endif
++
+ #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
+-#define VMCS_PPVC_DEFAULT (VMCS_PPVC_ACTIVATE_SECONDARY_CTRL | VMCS_PPVC_CR8_LOAD_EXIT | VMCS_PPVC_CR8_SAVE_EXIT)
++#define VMCS_PPVC_DEFAULT (VMCS_PPVC_ACTIVATE_SECONDARY_CTRL | VMCS_PPVC_CR8_LOAD_EXIT | VMCS_PPVC_CR8_SAVE_EXIT | VMCS_PPVC_VMM_FLAGS)
+ #define VMCS_PPVC_WAIT_IRQ_WINDOW (VMCS_PPVC_DEFAULT | VMCS_PPVC_IRQ_WINDOW_EXIT)
+ #else
+-#define VMCS_PPVC_DEFAULT (VMCS_PPVC_ACTIVATE_SECONDARY_CTRL | VMCS_PPVC_USE_TPR_SHADOW)
++#define VMCS_PPVC_DEFAULT (VMCS_PPVC_ACTIVATE_SECONDARY_CTRL | VMCS_PPVC_USE_TPR_SHADOW | VMCS_PPVC_VMM_FLAGS)
+ #endif
+ 
+ /* [2] "Definitions of Secondary Processor-Based VM-Execution Controls" */
+diff --git a/src/arch/x86_64/fault.c b/src/arch/x86_64/fault.c
+index cbeed8f..36dc490 100644
+--- a/src/arch/x86_64/fault.c
++++ b/src/arch/x86_64/fault.c
+@@ -183,6 +183,14 @@ uint64_t vm_exit_total = 0;
+ static uint64_t vmx_exit_count[NUM_EXIT_REASONS + 1];
+ static uint64_t vmx_exit_total;
+ 
++/* uno-vmm (x1/0009): the guest's timer: WriteVMCS calls for it, deadlines passed with VMEnter,
++ * timer (deadline) exits and how late the kernel saw the deadlines (TSC ticks, summed) */
++extern uint64_t vmx_timer_vmcs_writes;
++#if defined(VMX_DEADLINE)
++extern uint64_t vmx_deadline_sets;
++#endif
++uint64_t vmx_timer_exits, vmx_deadline_late_tsc;
++
+ void vmx_exit_stats_print(void)
+ {
+     LOG_VMM("VM exits: %lu total\n", vmx_exit_total);
+@@ -192,6 +200,14 @@ void vmx_exit_stats_print(void)
+                     vmx_exit_count[i]);
+         }
+     }
++#if defined(VMX_DEADLINE)
++    LOG_VMM("guest timer: deadline on VMEnter, %lu deadlines passed, %lu deadline exits (late %lu TSC ticks on "
++            "average), %lu timer WriteVMCS\n", vmx_deadline_sets, vmx_timer_exits,
++            vmx_timer_exits ? vmx_deadline_late_tsc / vmx_timer_exits : 0, vmx_timer_vmcs_writes);
++#else
++    LOG_VMM("guest timer: VMX-preemption timer written by the VMM, %lu timer exits, %lu timer WriteVMCS\n",
++            vmx_timer_exits, vmx_timer_vmcs_writes);
++#endif
+ }
+ 
+ char *fault_to_string(int exit_reason)
+@@ -448,6 +464,13 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
+         success = emulate_xsetbv(vctx);
+         break;
+     case VMX_PREEMPTION_TIMER:
++        vmx_timer_exits++;
++#if defined(VMX_DEADLINE)
++        /* The deadline passed with VMEnter has passed (qualification: the TSC when the kernel saw
++         * it, guest-physical address: the deadline; nothing else is ever ended with this reason
++         * while the VMM asks for deadlines) */
++        vmx_deadline_late_tsc += qualification - vcpu_exit_get_gpa();
++#endif
+         guest_time_handle_timer_ntfn();
+         success = true;
+         break;
+diff --git a/src/arch/x86_64/guest_time.c b/src/arch/x86_64/guest_time.c
+index cd21f32..25f2c7e 100644
+--- a/src/arch/x86_64/guest_time.c
++++ b/src/arch/x86_64/guest_time.c
+@@ -118,6 +118,27 @@ uint64_t guest_time_tsc_now(void)
+     return rdtsc();
+ }
+ 
++#if !defined(CONFIG_X86_SVM)
++/* uno-vmm: what arming the guest's timer costs (vmx_exit_stats_print()): WriteVMCS system calls for
++ * the VMX-preemption timer, and with VMX_DEADLINE how often the deadline register was written
++ * (no system call) and the deadline it holds (0: none) */
++uint64_t vmx_timer_vmcs_writes;
++#if defined(VMX_DEADLINE)
++uint64_t vmx_deadline_sets;
++uint64_t vmx_deadline_tsc;
++
++/* The deadline (absolute host TSC = guest TSC: TSC_OFFSET is 0) for the next VMEnter of the
++ * calling VCPU thread (its own IPC buffer); 0: none. The kernel ends that VMEnter with exit reason
++ * VMX_PREEMPTION_TIMER once it has passed, before the guest runs if it already has. */
++static void vmx_deadline_set(uint64_t tsc)
++{
++    vmx_deadline_tsc = tsc;
++    vmx_deadline_sets++;
++    seL4_SetMR(SEL4_VMENTER_CALL_VMX_DEADLINE_MR, tsc);
++}
++#endif
++#endif
++
+ static int guest_time_get_soonest_absolute_expiry_tsc(void)
+ {
+     guest_time_user_error_check();
+@@ -295,6 +316,11 @@ static void guest_time_set_timeout(uint64_t tsc_delta)
+     guest_timekeeping.timer_primed = true;
+     guest_timekeeping.tsc_at_timer_prime = guest_time_tsc_now();
+ 
++#if defined(VMX_DEADLINE)
++    /* uno-vmm: no timer fields to write (three system calls after every VM exit before): the
++     * deadline goes with the next VMEnter, no 32-bit limit (the kernel re-arms for a far one) */
++    vmx_deadline_set(guest_timekeeping.tsc_at_timer_prime + tsc_delta);
++#else
+     uint64_t vmx_timer_value = guest_timekeeping.tsc_ticks_to_timeout >> guest_timekeeping.vmx_timer_shift;
+     if (vmx_timer_value > UINT32_MAX) {
+         vmx_timer_value = UINT32_MAX;
+@@ -305,6 +331,8 @@ static void guest_time_set_timeout(uint64_t tsc_delta)
+     /* We don't need read-set-write as the kernel does that for us. */
+     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_PIN_EXECUTION_CONTROLS, BIT(6));
+     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_EXIT_CONTROLS, VMCS_VEXC_VMX_TIMER_ON);
++    vmx_timer_vmcs_writes += 3;
++#endif
+ }
+ 
+ static void vmx_timer_off(void)
+@@ -312,8 +340,13 @@ static void vmx_timer_off(void)
+     /* Turn off the VMX-preemption timer. No need for read-clear-write as the kernel will do that for us,
+      * this is only a problem if we set other bits somewhere else in the VMM but we don't right now. */
+     guest_timekeeping.timer_primed = false;
++#if defined(VMX_DEADLINE)
++    vmx_deadline_set(0);
++#else
+     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_PIN_EXECUTION_CONTROLS, 0);
+     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_EXIT_CONTROLS, VMCS_VEXC_DEFAULT);
++    vmx_timer_vmcs_writes += 2;
++#endif
+ }
+ 
+ bool guest_time_service_due_enabled = true;
+diff --git a/src/arch/x86_64/vcpu.c b/src/arch/x86_64/vcpu.c
+index f73a5e4..76ceff0 100644
+--- a/src/arch/x86_64/vcpu.c
++++ b/src/arch/x86_64/vcpu.c
+@@ -367,8 +367,14 @@ uint64_t vcpu_exit_get_irq(void)
+     }
+ }
+ 
++/* uno-vmm (x1/0009): interrupts injected, by vector (x1/client_vmm.c: guest timer ticks) */
++uint64_t vmx_injected_by_vector[256];
++
+ void vcpu_exit_inject_irq(uint64_t irq)
+ {
++    if (irq & BIT(31)) {
++        vmx_injected_by_vector[irq & 0xff]++;
++    }
+     if (vcpu_fault_state.valid) {
+         vcpu_fault_state.irq = irq;
+     } else {
+-- 
+2.43.0
+

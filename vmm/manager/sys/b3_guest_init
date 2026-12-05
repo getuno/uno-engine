@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm B3: started by the guest's init scripts once userland is up (libvmm packrootfs --startup).
+# The guest reports through /dev/kmsg; the B3 agent (manager/sys/b3agent.c) does what the mode on the
+# kernel command line (uno_b3=N) says and reports MemTotal as the VM manager resizes the guest's RAM.
+echo "<2>UNO_GUEST shell is up: $(uname -sr), MemTotal $(awk '/MemTotal/{print $2}' /proc/meminfo) kB, $(grep -c ^processor /proc/cpuinfo) cpu, $(cat /proc/cmdline | tr ' ' '\n' | grep -E '^(uno_b3|initcall_blacklist)=' | tr '\n' ' ')" > /dev/kmsg
+/root/b3agent &
+a=$!
+# V13 (uno-ctl POWER): the power button helper (manager/sys/pwrbtn.c) powers the guest off on KEY_POWER;
+# uno_deaf=1 on the command line = the stand's guest that does not react (POWER ends by grace)
+if [ -x /root/pwrbtn ] && ! grep -q uno_deaf=1 /proc/cmdline; then /root/pwrbtn & fi
+# V13 (uno-ctl POWER action 2): the rootfs's inittab has no ::ctrlaltdel entry, so init ignores the SIGINT the
+# kernel sends on Ctrl+Alt+Del; let the kernel reboot at once instead (reboot -> ACPI reset register -> VMM).
+echo 1 > /proc/sys/kernel/ctrl-alt-del
+# the guest is alive and the agent runs (state letter from /proc), once, a few seconds later
+sleep 3
+echo "<2>UNO_GUEST 3 s later: agent pid $a state $(cut -d' ' -f3 /proc/$a/stat 2>/dev/null || echo gone)" > /dev/kmsg

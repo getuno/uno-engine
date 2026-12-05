@@ -1,0 +1,166 @@
+From 751a354e6be478ee72f963106b520053187f1114 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 09:30:32 +0000
+Subject: [PATCH 4/4] virtio-vsock, virtio-mem: state for memory snapshots
+ (uno-vmm D1)
+
+Fixed-layout records in the manner of the S1 device-model state (libvmm s1/0001), for the S1
+snapshot format to add: queue registers go into the generic VIRTIO record, these hold the rest.
+vsock: the guest CID; connections are not saved (their host side does not survive a snapshot): a
+restore drops them and queues TRANSPORT_RESET. virtio-mem: configuration and plugged-block bitmap;
+a restore validates sizes, bitmap and plugged size against this device and brings the plug state
+to the saved one through the VMM's plug/unplug (block contents travel as guest RAM).
+---
+ include/libvmm/virtio/mem.h   | 16 +++++++++
+ include/libvmm/virtio/vsock.h | 16 +++++++++
+ src/virtio/mem.c              | 61 +++++++++++++++++++++++++++++++++++
+ src/virtio/vsock.c            | 19 +++++++++++
+ 4 files changed, 112 insertions(+)
+
+diff --git a/include/libvmm/virtio/mem.h b/include/libvmm/virtio/mem.h
+index e59d9d1..7d10ccf 100644
+--- a/include/libvmm/virtio/mem.h
++++ b/include/libvmm/virtio/mem.h
+@@ -111,3 +111,19 @@ bool virtio_mem_set_requested_size(struct virtio_mem_device *vm, uint64_t size);
+ bool virtio_mem_block_plugged(struct virtio_mem_device *vm, uint32_t block);
+ /* Machine reset: every block back to the VMM (ops.unplug), requested size 0. */
+ void virtio_mem_unplug_all(struct virtio_mem_device *vm);
++
++/* ---- uno-vmm D1: state for a memory snapshot (S1 format, docs/D1_REPORT.md §6) ----
++ * Queue registers: the generic S1 VIRTIO record (index 4). This record: the configuration and
++ * which blocks are plugged. The contents of plugged blocks are guest RAM and go with it (a second
++ * RAM range in the snapshot's chunk table). A restore validates everything, then brings the plug
++ * state of this device to the saved one through ops.plug / ops.unplug (the VMM maps the blocks; the
++ * caller loads their contents afterwards). */
++#define D1_VMEM_STATE_VERSION 1
++struct d1_vmem_state {
++    struct virtio_mem_config config;
++    uint32_t nr_blocks;
++    uint32_t reserved;
++    uint64_t plugged[VIRTIO_MEM_MAX_BLOCKS / 64];
++};
++bool virtio_mem_state_save(struct virtio_mem_device *vm, struct d1_vmem_state *s);
++bool virtio_mem_state_restore(struct virtio_mem_device *vm, const struct d1_vmem_state *s);
+diff --git a/include/libvmm/virtio/vsock.h b/include/libvmm/virtio/vsock.h
+index 0b3cd79..28188d9 100644
+--- a/include/libvmm/virtio/vsock.h
++++ b/include/libvmm/virtio/vsock.h
+@@ -166,3 +166,19 @@ void virtio_vsock_transport_reset(struct virtio_vsock_device *vs);
+ /* Push out what is waiting (control packets, data within the guest's credit). */
+ void virtio_vsock_poll(struct virtio_vsock_device *vs);
+ uint32_t virtio_vsock_open_conns(struct virtio_vsock_device *vs);
++
++/* ---- uno-vmm D1: state for a memory snapshot (S1 format, docs/D1_REPORT.md §6) ----
++ * The virtqueue registers of the device go into the generic S1 VIRTIO record (index 3). This record
++ * holds what is vsock's own. Connections are not part of it: their host side (the VMM's peer, e.g.
++ * an exec in progress) does not survive a snapshot. A restore drops them and queues the
++ * TRANSPORT_RESET event, so the guest resets its connected sockets (listening ones stay) and reads
++ * its CID again, as after a live migration. */
++#define D1_VSOCK_STATE_VERSION 1
++struct d1_vsock_state {
++    uint64_t guest_cid;
++    uint32_t conns_at_save;   /* informational: connections that existed (not restored) */
++    uint32_t reserved;
++};
++bool virtio_vsock_state_save(struct virtio_vsock_device *vs, struct d1_vsock_state *s);
++/* Refuses another guest CID (the VMM's configuration, not the snapshot, decides it). */
++bool virtio_vsock_state_restore(struct virtio_vsock_device *vs, const struct d1_vsock_state *s);
+diff --git a/src/virtio/mem.c b/src/virtio/mem.c
+index 67e596e..cb039ff 100644
+--- a/src/virtio/mem.c
++++ b/src/virtio/mem.c
+@@ -351,3 +351,64 @@ void virtio_mem_unplug_all(struct virtio_mem_device *vm)
+     vm->config.requested_size = 0;
+     vm->virtio_device.regs.config_generation++;
+ }
++
++/* ---- uno-vmm D1: snapshot state ---- */
++
++bool virtio_mem_state_save(struct virtio_mem_device *vm, struct d1_vmem_state *s)
++{
++    memset(s, 0, sizeof(*s));
++    s->config = vm->config;
++    s->nr_blocks = vm->nr_blocks;
++    memcpy(s->plugged, vm->plugged, sizeof(s->plugged));
++    return true;
++}
++
++bool virtio_mem_state_restore(struct virtio_mem_device *vm, const struct d1_vmem_state *s)
++{
++    /* the region is the VMM's configuration: it must be the same */
++    if (s->config.addr != vm->config.addr || s->config.region_size != vm->config.region_size
++        || s->config.block_size != vm->config.block_size || s->nr_blocks != vm->nr_blocks || s->reserved
++        || s->config.usable_region_size > s->config.region_size || s->config.requested_size > s->config.usable_region_size
++        || s->config.requested_size % s->config.block_size) {
++        LOG_VMEM_ERR("snapshot: region or sizes do not match this device\n");
++        return false;
++    }
++    uint64_t n = 0;
++    for (uint32_t w = 0; w < VIRTIO_MEM_MAX_BLOCKS / 64; w++) {
++        uint64_t bits = s->plugged[w];
++        if (w * 64 + 64 > vm->nr_blocks) {
++            uint32_t valid = vm->nr_blocks > w * 64 ? vm->nr_blocks - w * 64 : 0;
++            if (valid < 64 && (bits >> valid)) {
++                LOG_VMEM_ERR("snapshot: plugged blocks beyond the region\n");
++                return false;
++            }
++        }
++        n += __builtin_popcountll(bits);
++    }
++    if (n * s->config.block_size != s->config.plugged_size || s->config.plugged_size > s->config.usable_region_size) {
++        LOG_VMEM_ERR("snapshot: plugged size %lu does not match %lu blocks\n", s->config.plugged_size, n);
++        return false;
++    }
++    /* unplug what the snapshot does not have, plug what it has */
++    for (uint32_t b = 0; b < vm->nr_blocks; b++) {
++        bool want = (s->plugged[b / 64] >> (b % 64)) & 1;
++        if (!want && virtio_mem_block_plugged(vm, b)) {
++            vm->ops->unplug(vm, b);
++            set_plugged(vm, b, false);
++        }
++    }
++    for (uint32_t b = 0; b < vm->nr_blocks; b++) {
++        bool want = (s->plugged[b / 64] >> (b % 64)) & 1;
++        if (want && !virtio_mem_block_plugged(vm, b)) {
++            if (!vm->ops->plug(vm, b)) {
++                LOG_VMEM_ERR("snapshot: no memory for block %u\n", b);
++                return false;
++            }
++            set_plugged(vm, b, true);
++        }
++    }
++    vm->config.usable_region_size = s->config.usable_region_size;
++    vm->config.requested_size = s->config.requested_size;
++    vm->config.node_id = s->config.node_id;
++    return true;
++}
+diff --git a/src/virtio/vsock.c b/src/virtio/vsock.c
+index 1d3b158..0f970b5 100644
+--- a/src/virtio/vsock.c
++++ b/src/virtio/vsock.c
+@@ -655,3 +655,22 @@ uint32_t virtio_vsock_open_conns(struct virtio_vsock_device *vs)
+     }
+     return n;
+ }
++
++/* ---- uno-vmm D1: snapshot state ---- */
++
++bool virtio_vsock_state_save(struct virtio_vsock_device *vs, struct d1_vsock_state *s)
++{
++    *s = (struct d1_vsock_state) { .guest_cid = vs->config.guest_cid, .conns_at_save = virtio_vsock_open_conns(vs) };
++    return true;
++}
++
++bool virtio_vsock_state_restore(struct virtio_vsock_device *vs, const struct d1_vsock_state *s)
++{
++    if (s->guest_cid != vs->config.guest_cid || s->reserved) {
++        LOG_VSOCK_ERR("snapshot: guest CID %lu, this VMM gives %lu\n", s->guest_cid, vs->config.guest_cid);
++        return false;
++    }
++    drop_all(vs, true);
++    vs->event_pending = true; /* sent as soon as the driver has an event buffer */
++    return true;
++}
+-- 
+2.43.0
+

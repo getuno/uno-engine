@@ -1,0 +1,70 @@
+From 7090695f701169e73d59da005b09eb7ae897682e Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 14:00:00 +0000
+Subject: [PATCH] x86: hooks before and after every VMEnter of a VCPU thread
+ (debug checks)
+
+vmm_vcpu_after_enter(v, info, reason, rip_in) is called on the thread of
+VCPU v with the VMM lock held right after each VMEnter returned, with the
+result (fault or notification), the exit reason and the RIP that was
+passed in. The default is a weak no-op; uno-vmm's X2 VMM defines it with
+-DX2_DIAG_GS to watch the guest's GS / KERNEL_GS_BASE pair on several host
+cores (docs/SMP_MULTICORE_REPORT.md 6.1).
+---
+ src/arch/x86_64/smp.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/src/arch/x86_64/smp.c b/src/arch/x86_64/smp.c
+index b3dcfa5..b4e5c4f 100644
+--- a/src/arch/x86_64/smp.c
++++ b/src/arch/x86_64/smp.c
+@@ -201,6 +201,24 @@ void vmm_vcpu_sync(void)
+ 
+ /* ---- VCPU threads (guests with several VCPUs) ---- */
+ 
++/* uno-vmm: called on the thread of VCPU v, lock held, right after each VMEnter returned (info:
++ * SEL4_VMENTER_RESULT_FAULT or _NOTIF, reason: the exit reason of a fault, rip_in: the RIP passed
++ * in). A VMM may define it (debug checks); the default does nothing. */
++__attribute__((weak)) void vmm_vcpu_after_enter(size_t v, seL4_Word info, seL4_Word reason, seL4_Word rip_in)
++{
++    (void)v;
++    (void)info;
++    (void)reason;
++    (void)rip_in;
++}
++
++/* uno-vmm: called on the thread of VCPU v, lock held, right before each VMEnter (the event to inject is
++ * in x86_vcpus[v].entry->irq_info). Default: nothing. */
++__attribute__((weak)) void vmm_vcpu_before_enter(size_t v)
++{
++    (void)v;
++}
++
+ static void vmm_vcpu_thread(void)
+ {
+     size_t v = vmm_vcpu_self();
+@@ -215,6 +233,9 @@ static void vmm_vcpu_thread(void)
+          * waiting for a SIPI) its timeouts to the timer driver */
+         guest_time_vcpu_resume();
+ #endif
++        if (on) {
++            vmm_vcpu_before_enter(v);
++        }
+         vmm_unlock();
+ 
+         seL4_Word badge = 0, info = 0;
+@@ -223,9 +244,11 @@ static void vmm_vcpu_thread(void)
+              * to inject go in and come back in MR0..MR2; on a VM exit MR3 is the exit reason
+              * and the rest of the message is in this thread's IPC buffer. */
+             seL4_Word reason = 0;
++            seL4_Word rip_in = c->entry->rip;
+             x64_sys_send_recv(seL4_SysVMEnter, 0, &badge, 0, &info, &c->entry->rip, &c->entry->prim_proc_ctl,
+                               &c->entry->irq_info, &reason, 0);
+             vmm_lock();
++            vmm_vcpu_after_enter(v, info, reason, rip_in);
+             if (info == SEL4_VMENTER_RESULT_FAULT) {
+                 seL4_SetMR(SEL4_VMENTER_CALL_EIP_MR, c->entry->rip);
+                 seL4_SetMR(SEL4_VMENTER_CALL_CONTROL_PPC_MR, c->entry->prim_proc_ctl);
+-- 
+2.43.0
+

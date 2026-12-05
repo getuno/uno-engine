@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-roughtime"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Roughtime client for the node's clock (docs/NODE_CLOCK.md): the request, the verification of a signed answer (Ed25519, Merkle path, nonce), the servers' list pinned at build time and the agreement of several servers. No I/O; no_std + alloc; tested on the host with recorded real answers."
+
+[dependencies]
+# Verification only (verify_strict), as spark-manifest: no std, no precomputed tables, no rand.
+ed25519-dalek = { version = "2", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+# the tests play a Roughtime server of their own (a Merkle tree of several requests, bad answers)
+ed25519-dalek = { version = "2" }

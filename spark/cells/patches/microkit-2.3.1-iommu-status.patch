@@ -1,0 +1,26 @@
+diff --git a/docs/manual.md b/docs/manual.md
+--- a/docs/manual.md
++++ b/docs/manual.md
+@@ -274,6 +274,10 @@
+ * `x86_acpi_rsdp`
+ * `x86_framebuffer`
+ * `x86_tsc_freq`
++* `x86_iommu_status` (Uno Spark; not a kernel chunk: 16 bytes written by the initialiser - `SPKIOMMU`,
++  the kernel's number of IOMMU page-table levels as a 32-bit little-endian word (0: the kernel runs
++  without an IOMMU), the number of IO address spaces in the system. A system with such a region starts
++  even when the kernel has no IOMMU - without its IO address spaces; otherwise the initialiser stops.)
+ 
+ ## Channels {#channels}
+ 
+diff --git a/tool/microkit/src/sdf/memory_region.rs b/tool/microkit/src/sdf/memory_region.rs
+--- a/tool/microkit/src/sdf/memory_region.rs
++++ b/tool/microkit/src/sdf/memory_region.rs
+@@ -584,6 +584,8 @@
+                 "x86_acpi_rsdp" => Ok(FillEntryContentBootInfoId::X86AcpiRsdp),
+                 "x86_framebuffer" => Ok(FillEntryContentBootInfoId::X86FrameBuffer),
+                 "x86_tsc_freq" => Ok(FillEntryContentBootInfoId::X86TscFreq),
++                // Uno Spark: whether the kernel runs with an IOMMU, written by the initialiser
++                "x86_iommu_status" => Ok(FillEntryContentBootInfoId::X86IommuStatus),
+                 "fdt" => Ok(FillEntryContentBootInfoId::Fdt),
+                 _ => Err(value_error(
+                     xml_sdf,

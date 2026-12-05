@@ -1,0 +1,18 @@
+uno-vmm (docs/SMP_MULTICORE_REPORT.md 6.1), for the test emulator only - QEMU 11.1.2, TCG, AMD SVM:
+VMRUN that injects an external interrupt (EVENTINJ type INTR) set cs->exception_index to the vector
+and delivered the interrupt at once, but left exception_index set. The next time the CPU loop leaves
+the translated code because of an exit request alone (a kick from another thread, the end of a
+round-robin time slice), cpu_handle_exception() found that stale index and delivered the vector a
+second time, as an exception: regardless of RFLAGS.IF, at whatever instruction the CPU was at - in
+the guest (in the middle of its entry code, with interrupts off) or, after a #VMEXIT, in the host.
+--- a/target/i386/tcg/system/svm_helper.c
++++ b/target/i386/tcg/system/svm_helper.c
+@@ -432,6 +432,8 @@
+             qemu_log_mask(CPU_LOG_TB_IN_ASM, "INTR");
+             /* XXX: is it always correct? */
+             do_interrupt_x86_hardirq(env, vector, 1);
++            /* uno-vmm: delivered; do not leave it to be delivered again as an exception */
++            cs->exception_index = -1;
+             break;
+         case SVM_EVTINJ_TYPE_NMI:
+             cs->exception_index = EXCP02_NMI;

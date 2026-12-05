@@ -1,0 +1,239 @@
+Uno Foundation, patch 0003 (on 0002): command timeouts for the NVMe driver.
+
+Every admin and I/O command gets a deadline (command_timeout_ms of the config section, 5 s by default,
+0 = none). A tick of the sDDF timer runs every 100 ms while commands are in flight. An I/O command without
+a completion by its deadline is answered with BLK_RESP_ERR_IO together with every other command in flight,
+the controller is marked failed and later requests are answered with BLK_RESP_ERR_IO at once; a late
+completion for an answered command is ignored. An admin command without a completion during start-up
+stops the driver with a message (the disk never becomes ready). Reset and retry: later.
+FND_NVME_FAULT_FLUSH (TEST ONLY, `make FND_META_EXTRA=--fault-flush`) drops every FLUSH before the
+doorbell so that the timeout path can be run in QEMU.
+
+--- a/drivers/blk/nvme/nvme.c
++++ b/drivers/blk/nvme/nvme.c
+@@ -137,6 +137,105 @@
+ static uint32_t cid_to_id[MAX_PENDING_REQS + 1U];
+ static uint16_t cid_to_count[MAX_PENDING_REQS + 1U];
+ 
++/* Uno Foundation, patch 0003: command deadlines. While commands are in flight a tick of the sDDF timer runs
++ * every FND_TICK_MS; a command without a completion after command_timeout_ms is answered with an error,
++ * every other command in flight with it, and the controller is marked failed: nothing is submitted after
++ * that, later requests get BLK_RESP_ERR_IO at once (a reset and retry are later work). During start-up an
++ * admin command without a completion stops the driver with a message - the disk never becomes ready. */
++#define FND_TICK_MS 100u
++#define FND_TICK_NS ((uint64_t)FND_TICK_MS * NS_IN_MS)
++static uint32_t fnd_tick;
++static bool fnd_tick_armed;
++static bool fnd_failed;
++static uint32_t cid_submit_tick[MAX_PENDING_REQS + 1U];
++static uint32_t fnd_admin_tick;
++
++static void fnd_arm_tick(void)
++{
++    if (!fnd_tick_armed && fnd_cfg.command_timeout_ms != 0) {
++        sddf_timer_set_timeout(timer_config.driver_id, FND_TICK_NS);
++        fnd_tick_armed = true;
++    }
++}
++
++static uint32_t fnd_timeout_ticks(void)
++{
++    return (fnd_cfg.command_timeout_ms + FND_TICK_MS - 1) / FND_TICK_MS;
++}
++
++static void fnd_note_submit(uint32_t cid)
++{
++    cid_submit_tick[cid] = fnd_tick;
++    fnd_arm_tick();
++}
++
++/* An admin command was submitted and the driver now waits in `state` for its completion. */
++static void fnd_admin_wait(nvme_state_t state)
++{
++    state_ctx.state = state;
++    fnd_admin_tick = fnd_tick;
++    fnd_arm_tick();
++}
++
++static void fnd_fail_all_in_flight(const char *why)
++{
++    bool notify = false;
++    for (uint32_t cid = 0; cid <= MAX_PENDING_REQS; cid++) {
++        if (!ialloc_in_use(&cid_ialloc, cid)) {
++            continue;
++        }
++        LOG_FND("request id %u (cid %u): %s: answered with an error\n", cid_to_id[cid], cid, why);
++        int err = ialloc_free(&cid_ialloc, cid);
++        assert(!err);
++        err = blk_enqueue_resp(&blk_queue, BLK_RESP_ERR_IO, 0, cid_to_id[cid]);
++        assert(!err);
++        notify = true;
++    }
++    if (notify) {
++        sddf_notify(blk_config.virt.id);
++    }
++}
++
++static void fnd_on_tick(void)
++{
++    fnd_tick_armed = false;
++    fnd_tick++;
++    if (fnd_tick == 1) {
++        LOG_FND("timer ticks run (every %u ms, command timeout %u ms)\n", FND_TICK_MS, fnd_cfg.command_timeout_ms);
++    }
++    uint32_t limit = fnd_timeout_ticks();
++    bool pending = false;
++    if (state_ctx.state == NVME_STATE_READY) {
++        for (uint32_t cid = 0; cid <= MAX_PENDING_REQS; cid++) {
++            if (!ialloc_in_use(&cid_ialloc, cid)) {
++                continue;
++            }
++            if (fnd_tick - cid_submit_tick[cid] >= limit) {
++                LOG_FND("command cid %u (request id %u) has no completion after %u ms: controller marked failed\n", cid,
++                        cid_to_id[cid], fnd_cfg.command_timeout_ms);
++                fnd_failed = true;
++            } else {
++                pending = true;
++            }
++        }
++        if (fnd_failed) {
++            fnd_fail_all_in_flight("controller failed after a command timeout");
++            return;
++        }
++    } else if (state_ctx.state > NVME_STATE_WAIT_READY) {
++        if (fnd_tick - fnd_admin_tick >= limit) {
++            LOG_FND("admin command in state %d has no completion after %u ms: the NVMe is not started\n",
++                    state_ctx.state, fnd_cfg.command_timeout_ms);
++            fnd_failed = true;
++            return;
++        }
++        pending = true;
++    }
++    if (pending) {
++        fnd_arm_tick();
++    }
++}
++
+ /*
+  * Host queue entry-size exponents for CC.IOSQES/CC.IOCQES.
+  * CC stores n where entry size is 2^n; Identify SQES/CQES report valid ranges.
+@@ -315,6 +414,14 @@
+             break;
+         }
+ 
++        if (fnd_failed) {
++            /* after a command timeout: nothing goes to the controller any more */
++            err = blk_enqueue_resp(&blk_queue, BLK_RESP_ERR_IO, 0, id);
++            assert(!err);
++            notify_virt = true;
++            continue;
++        }
++
+         uint8_t opcode = 0;
+ 
+         if (code == BLK_REQ_READ) {
+@@ -327,6 +434,13 @@
+             assert(err == 0);
+             cid_to_id[cid] = id;
+             cid_to_count[cid] = 0;
++            fnd_note_submit(cid);
++
++            if (fnd_cfg.flags & FND_NVME_FAULT_FLUSH) {
++                /* TEST ONLY: the command is never submitted, as if the controller lost it */
++                LOG_FND("TEST: FLUSH cid %u (request id %u) dropped on purpose (FND_NVME_FAULT_FLUSH)\n", cid, id);
++                continue;
++            }
+ 
+             nvme_queue_submit(&io_queue, &(nvme_submission_queue_entry_t) {
+                                              .cdw0 = nvme_build_cdw0((uint16_t)cid, NVME_OP_FLUSH, NVME_CDW0_PSDT_PRP),
+@@ -376,6 +490,7 @@
+         assert(err == 0);
+         cid_to_id[cid] = id;
+         cid_to_count[cid] = count;
++        fnd_note_submit(cid);
+ 
+         uint64_t dptr1 = 0;
+         uint64_t dptr2 = 0;
+@@ -424,7 +539,10 @@
+     }
+ 
+     assert(entry.cid <= state_ctx.io_queue_depth);
+-    assert(ialloc_in_use(&cid_ialloc, entry.cid));
++    if (!ialloc_in_use(&cid_ialloc, entry.cid)) {
++        LOG_FND("late admin completion for cid %u (timed out earlier): ignored\n", entry.cid);
++        return;
++    }
+ 
+     int err = ialloc_free(&cid_ialloc, entry.cid);
+     assert(err == 0);
+@@ -523,7 +641,7 @@
+                               .dptr1 = fnd_cfg.identify.paddr + NVME_IDENTIFY_BUFFER_BYTES,
+                           });
+ 
+-        state_ctx.state = NVME_STATE_WAIT_IDENTIFY_NS;
++        fnd_admin_wait(NVME_STATE_WAIT_IDENTIFY_NS);
+         LOG_NVME("Submitted Identify Namespace, waiting...\n");
+         break;
+     }
+@@ -583,7 +701,7 @@
+                 .dptr1 = nvme_io_cq_region_paddr,
+             });
+ 
+-        state_ctx.state = NVME_STATE_WAIT_CREATE_IO_CQ;
++        fnd_admin_wait(NVME_STATE_WAIT_CREATE_IO_CQ);
+         LOG_NVME("Submitted Create I/O CQ, waiting for completion\n");
+         break;
+     }
+@@ -610,7 +728,7 @@
+                 .dptr1 = nvme_io_sq_region_paddr,
+             });
+ 
+-        state_ctx.state = NVME_STATE_WAIT_CREATE_IO_SQ;
++        fnd_admin_wait(NVME_STATE_WAIT_CREATE_IO_SQ);
+         LOG_NVME("Submitted Create I/O SQ, waiting for completion\n");
+         break;
+     }
+@@ -664,7 +782,10 @@
+     while (nvme_queue_consume(&io_queue, &cq_entry) == 0) {
+         uint16_t cid = cq_entry.cid;
+         assert(cid <= state_ctx.io_queue_depth);
+-        assert(ialloc_in_use(&cid_ialloc, cid));
++        if (!ialloc_in_use(&cid_ialloc, cid)) {
++            LOG_FND("late completion for cid %u (answered with an error earlier): ignored\n", cid);
++            continue;
++        }
+ 
+         uint32_t id = cid_to_id[cid];
+         uint16_t count = cid_to_count[cid];
+@@ -788,7 +909,7 @@
+                               .dptr1 = fnd_cfg.identify.paddr,
+                           });
+ 
+-        state_ctx.state = NVME_STATE_WAIT_IDENTIFY_CTRL;
++        fnd_admin_wait(NVME_STATE_WAIT_IDENTIFY_CTRL);
+         LOG_NVME("Submitted Identify Controller, waiting for completion\n");
+ 
+         // Acknowledge any pending IRQ from controller ready
+@@ -1050,13 +1171,19 @@
+         return;
+     }
+ 
+-    if (state_ctx.state != NVME_STATE_READY) {
+-        if (ch == timer_config.driver_id) {
+-            nvme_poll_controller_status();
++    if (ch == timer_config.driver_id) {
++        if (state_ctx.state <= NVME_STATE_WAIT_READY) {
++            nvme_poll_controller_status(); /* the reset/enable polling of the start-up */
++        } else {
++            fnd_on_tick();
+         }
+         return;
+     }
+ 
++    if (state_ctx.state != NVME_STATE_READY) {
++        return;
++    }
++
+     if (ch == blk_config.virt.id) {
+         handle_request();
+     } else {

@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# llvm-ranlib == llvm-ar s
+exec "$(dirname "$0")/llvm-ar" s "$@"

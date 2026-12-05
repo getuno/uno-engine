@@ -1,0 +1,293 @@
+#!/bin/sh
+# Copyright 2026, Uno (uno-vmm)
+# SPDX-License-Identifier: GPL-3.0-or-later
+# GRUB arms the chipset's watchdog before a one-time seL4 boot on the demo server (no BMC): a hang, or the end of the run,
+# ends in a hardware reset, and the next boot is Ubuntu (the default). Installed as /etc/grub.d/44_uno_tco; Spark's
+# 42_spark and uno-vmm's 43_uno_vmm entries are not touched - this one arms the timer and then boots one of them.
+# docs/DEMO_NODE_BOOT.md §8.
+#
+#   grub-editenv /boot/grub/grubenv set uno_tco_then=uno-vmm-<variant>   (or spark-<variant>: any menu entry id)
+#   grub-reboot uno-tco-arm          (hw/demo-node/uno-tco-once.sh does both, after checking the id exists)
+#
+# On that boot GRUB: clears uno_tco_then in grubenv (one time only), checks that the chipset is the one in the
+# settings, halts the TCO timer, sets its value, clears SMI_EN.TCO_EN (unless TCO_LOCK), clears GCS NO_REBOOT, runs
+# it, and boots the entry in uno_tco_then. Any failure: the timer is halted and GRUB boots the fallback (Ubuntu).
+# The reset comes UNO_TCO_ARM_S after arming (at most 1227 s: the timer has 10 bits of 0.6 s and resets on its second
+# expiry, datasheet 330788 §12.10.11). Nothing in seL4 feeds it unless the image has the wdog PD (wdog/).
+#
+# Also an entry 'uno-tco-ubuntu-test': arm with UNO_TCO_TEST_S, then boot Ubuntu with the watchdog drivers
+# blacklisted. Ubuntu does not feed the timer, so the machine must reset after UNO_TCO_TEST_S and come back.
+#
+# Settings: /etc/uno-demo/tco.conf (key=value, parsed, never sourced):
+#   UNO_TCO_PMBASE   LPC 00:1f.0 dword 0x40 as GRUB prints it (hex, no 0x), the demo server: 401  (setpci -s 00:1f.0 40.l)
+#   UNO_TCO_RCBA     LPC 00:1f.0 dword 0xf0, the demo server: fed1c001                         (setpci -s 00:1f.0 f0.l)
+#   UNO_TCO_ARM_S    reset this long after GRUB arms, for uno-tco-arm (default 1200; 30..1227)
+#   UNO_TCO_TEST_S   the same for uno-tco-ubuntu-test (default 180)
+#   UNO_TCO_UBUNTU   id of the Ubuntu entry to fall back to (default 0: the first entry)
+# For tests without root (scripts/wdog/grub_qemu.py): UNO_TCO_CONF; UNO_TCO_TEST_ROOT (a directory that plays the
+# /boot filesystem); UNO_TCO_TEST_UBUNTU (GRUB commands that replace the test entry's linux/initrd/boot lines).
+#
+# No 'set -e': a failure here must never break update-grub. A bad setting gives no entries (Ubuntu as always).
+
+UNO_TCO_CONF=${UNO_TCO_CONF:-/etc/uno-demo/tco.conf}
+UNO_TCO_TEST_ROOT=${UNO_TCO_TEST_ROOT:-}
+UNO_TCO_TEST_UBUNTU=${UNO_TCO_TEST_UBUNTU:-}
+[ -r "$UNO_TCO_CONF" ] || exit 0
+
+conf_get() {
+	sed -n "s/^$1=//p" "$UNO_TCO_CONF" 2>/dev/null | tail -n 1 | sed -e "s/^[\"']//" -e "s/[\"']\$//"
+}
+skip() {
+	echo "44_uno_tco: no entries: $*" >&2
+	exit 0
+}
+
+pmbase=$(conf_get UNO_TCO_PMBASE)
+rcba=$(conf_get UNO_TCO_RCBA)
+arm_s=$(conf_get UNO_TCO_ARM_S); arm_s=${arm_s:-1200}
+test_s=$(conf_get UNO_TCO_TEST_S); test_s=${test_s:-180}
+ubuntu=$(conf_get UNO_TCO_UBUNTU); ubuntu=${ubuntu:-0}
+
+case "$pmbase" in ''|*[!0-9a-f]*) skip "UNO_TCO_PMBASE '$pmbase' is not lowercase hex" ;; esac
+case "$rcba" in ''|*[!0-9a-f]*) skip "UNO_TCO_RCBA '$rcba' is not lowercase hex" ;; esac
+case "$arm_s$test_s" in *[!0-9]*) skip "UNO_TCO_ARM_S/UNO_TCO_TEST_S" ;; esac
+case "$ubuntu" in ''|*[!A-Za-z0-9._-]*) skip "UNO_TCO_UBUNTU '$ubuntu'" ;; esac
+[ ${#pmbase} -le 8 ] && [ ${#rcba} -eq 8 ] || skip "PMBASE/RCBA length"
+pm=$(( 0x$pmbase & 0xff80 ))
+rc=$(( 0x$rcba & 0xffffc000 ))
+[ $(( 0x$pmbase & 1 )) -eq 1 ] && [ $pm -ne 0 ] || skip "PMBASE $pmbase: I/O space bit or base unset"
+[ $(( 0x$rcba & 1 )) -eq 1 ] && [ $rc -ne 0 ] || skip "RCBA $rcba: not enabled"
+for s in "$arm_s" "$test_s"; do
+	[ "$s" -ge 30 ] && [ "$s" -le 1227 ] || skip "timeout $s s not 30..1227"
+done
+hex() { printf '0x%x' "$1"; }
+tco=$(( pm + 0x60 ))
+T_RLD=$(hex $tco); T_STS1=$(hex $((tco + 4))); T_STS2=$(hex $((tco + 6))); T_CNT1=$(hex $((tco + 8)))
+T_TMR=$(hex $((tco + 0x12))); SMI_EN=$(hex $((pm + 0x30))); GCS=$(hex $((rc + 0x3410)))
+ARM_TICKS=$(hex $((arm_s * 10 / 12))); TEST_TICKS=$(hex $((test_s * 10 / 12)))
+arm_ms=$(( (arm_s * 10 / 12) * 1200 )); test_ms=$(( (test_s * 10 / 12) * 1200 ))
+# the first expiry, half of that: where a firmware with SMI locked on resets (seen on the demo server, docs/DEMO_NODE_BOOT.md §8)
+arm_ms1=$(( arm_ms / 2 )); test_ms1=$(( test_ms / 2 ))
+
+# How the test entry reaches Ubuntu's kernel: the /boot filesystem, /vmlinuz and /initrd.img (Ubuntu keeps these
+# links to the newest kernel), and this boot's command line plus the watchdog blacklist.
+if [ -n "$UNO_TCO_TEST_ROOT" ]; then
+	access="	insmod part_gpt
+	insmod ext2
+	search --no-floppy --file --set=root /grub/grub.cfg"
+	ubuntu_boot=$UNO_TCO_TEST_UBUNTU
+else
+	# shellcheck disable=SC2034  # read by grub-mkconfig_lib
+	prefix=/usr
+	# shellcheck disable=SC2034
+	exec_prefix=/usr
+	# shellcheck disable=SC2034
+	datarootdir=/usr/share
+	uno_lib="${pkgdatadir:-/usr/share/grub}/grub-mkconfig_lib"
+	[ -r "$uno_lib" ] || skip "$uno_lib missing"
+	# shellcheck disable=SC1090
+	. "$uno_lib"
+	[ -e /boot/vmlinuz ] && [ -e /boot/initrd.img ] || skip "/boot/vmlinuz or /boot/initrd.img missing"
+	# shellcheck disable=SC2154  # grub_probe comes from grub-mkconfig_lib
+	device=$("$grub_probe" --target=device /boot/vmlinuz) && [ -n "$device" ] \
+		&& kernel=$(make_system_path_relative_to_its_root /boot/vmlinuz) && [ -n "$kernel" ] \
+		&& initrd=$(make_system_path_relative_to_its_root /boot/initrd.img) && [ -n "$initrd" ] \
+		|| skip "grub-probe/grub-mkrelpath failed"
+	# shellcheck disable=SC2086
+	access=$(prepare_grub_to_access_device $device | sed -e 's/^/	/')
+	case "$access" in *search*) ;; *) skip "no 'search' line for $device (run update-grub as root)" ;; esac
+	cmdline=$(sed -e 's/^BOOT_IMAGE=[^ ]* *//' /proc/cmdline)
+	case "$cmdline" in *root=*) ;; *) skip "no root= in /proc/cmdline" ;; esac
+	if printf '%s' "$cmdline" | LC_ALL=C grep -q '[^][A-Za-z0-9_=,.:/!+@~%^ -]'; then
+		skip "unexpected characters in /proc/cmdline: $cmdline"
+	fi
+	ubuntu_boot="	echo 'uno-tco: booting Ubuntu $kernel (watchdog drivers blacklisted)'
+	linux $kernel $cmdline modprobe.blacklist=iTCO_wdt,iTCO_vendor_support
+	initrd $initrd
+	boot"
+fi
+echo "Found uno TCO entries: TCO $T_RLD GCS $GCS, arm ${arm_s} s, test ${test_s} s" >&2
+
+cat <<UNO_TCO
+### uno TCO: GRUB arms the chipset watchdog before a one-time boot (docs/DEMO_NODE_BOOT.md §8)
+# uno_tco_arm <ticks>: sets uno_tco_ok=1 when the timer runs with NO_REBOOT clear; else halts it (datasheet 330788:
+# PMBASE §12.1.13, RCBA §12.1.40, GCS §10.1.60, SMI_EN §12.9.3, TCO §12.10)
+function uno_tco_arm {
+	set uno_tco_ok=0
+	set uno_tco_smi=unknown
+	insmod iorw
+	insmod memrw
+	insmod regexp
+	outl 0xcf8 0x8000f840
+	inl -v uno_pm 0xcfc
+	outl 0xcf8 0x8000f8f0
+	inl -v uno_rc 0xcfc
+	set uno_g2=
+	set uno_c=
+	if [ "\$uno_pm" = "$pmbase" -a "\$uno_rc" = "$rcba" ]; then
+		# halt; clear TIMEOUT, SECOND_TO_STS, then BOOT_STS; the value; reload
+		# TCO1_CNT: only TMR_HLT (bit 11) and NMI_NOW (bit 8, written 0) change; outw's 3rd argument is the mask, GRUB
+		# reads the port and keeps the other bits (NMI2SMI_EN bit 9, TCO_LOCK bit 12) - as wdog/tco.c does
+		outw $T_CNT1 0x0800 0x0900
+		outw $T_STS1 0x0008
+		outw $T_STS2 0x0002
+		outw $T_STS2 0x0004
+		outw $T_TMR \$1
+		outw $T_RLD 0x0001
+		# SMI_EN.TCO_EN (bit 13: bit 1 of the 4th hex digit) off unless TCO1_CNT.TCO_LOCK (bit 12) is set
+		inw -v uno_c0 $T_CNT1
+		set uno_lk=0
+		regexp --set=1:uno_lk '^.*(.)...\$' "\$uno_c0"
+		inl -v uno_s $SMI_EN
+		uno_tco_clr "\$uno_s" '^(.*)(.)(...)\$'
+		if [ "\$uno_chg" = 0 ]; then
+			set uno_tco_smi=was-off
+		elif [ "\$uno_lk" = 1 -o "\$uno_lk" = 3 -o "\$uno_lk" = 5 -o "\$uno_lk" = 7 -o "\$uno_lk" = 9 -o "\$uno_lk" = b -o "\$uno_lk" = d -o "\$uno_lk" = f ]; then
+			set uno_tco_smi=locked-on
+		else
+			outl $SMI_EN 0x\$uno_out
+			inl -v uno_s2 $SMI_EN
+			set uno_tco_smi="cleared (\$uno_s -> \$uno_s2)"
+		fi
+		# GCS: clear bit 5 (NO_REBOOT: bit 1 of the 2nd hex digit), read-modify-write, read back
+		read_dword -v uno_g $GCS
+		uno_tco_clr "\$uno_g" '^(.*)(.)(.)\$'
+		if [ "\$uno_chg" = 1 ]; then
+			write_dword $GCS 0x\$uno_out
+		fi
+		read_dword -v uno_g2 $GCS
+		uno_tco_clr "\$uno_g2" '^(.*)(.)(.)\$'
+		if [ "\$uno_chg" = 0 ]; then
+			# reload, clear TIMEOUT, run; TMR_HLT (bit 11) must read 0
+			outw $T_RLD 0x0001
+			outw $T_STS1 0x0008
+			outw $T_CNT1 0x0000 0x0900
+			inw -v uno_c $T_CNT1
+			set uno_c3=0
+			regexp --set=1:uno_c3 '^.*(.)..\$' "\$uno_c"
+			if [ "\$uno_c3" != 8 -a "\$uno_c3" != 9 -a "\$uno_c3" != a -a "\$uno_c3" != b -a "\$uno_c3" != c -a "\$uno_c3" != d -a "\$uno_c3" != e -a "\$uno_c3" != f ]; then
+				set uno_tco_ok=1
+			fi
+		fi
+		if [ "\$uno_tco_ok" != 1 ]; then
+			outw $T_CNT1 0x0800 0x0900
+		fi
+	fi
+	if [ "\$uno_tco_ok" != 1 ]; then
+		echo "uno-tco: watchdog NOT armed (PMBASE \$uno_pm RCBA \$uno_rc GCS \$uno_g2 CNT1 \$uno_c; settings: $pmbase $rcba)"
+	fi
+}
+# uno_tco_clr <hex> <regexp (hi)(digit)(lo)>: uno_out = <hex> with bit 1 of that digit clear, uno_chg = 1 if it was set.
+# (GRUB prints values as %x: no 0x, no leading zeros. Too few digits: no match, the bit is 0 already.)
+function uno_tco_clr {
+	set uno_out="\$1"
+	set uno_chg=0
+	set uno_n=
+	set uno_hi=
+	set uno_lo=
+	regexp --set=1:uno_hi --set=2:uno_n --set=3:uno_lo "\$2" "\$1"
+	if [ -n "\$uno_n" ]; then
+		set uno_m=\$uno_n
+		uno_tco_bit1 \$uno_n
+		if [ "\$uno_m" != "\$uno_n" ]; then
+			set uno_out="\${uno_hi}\${uno_m}\${uno_lo}"
+			set uno_chg=1
+		fi
+	fi
+}
+# uno_tco_bit1 <hex digit>: uno_m = the digit with bit 1 clear
+function uno_tco_bit1 {
+	if [ "\$1" = 2 ]; then set uno_m=0; fi
+	if [ "\$1" = 3 ]; then set uno_m=1; fi
+	if [ "\$1" = 6 ]; then set uno_m=4; fi
+	if [ "\$1" = 7 ]; then set uno_m=5; fi
+	if [ "\$1" = a ]; then set uno_m=8; fi
+	if [ "\$1" = b ]; then set uno_m=9; fi
+	if [ "\$1" = e ]; then set uno_m=c; fi
+	if [ "\$1" = f ]; then set uno_m=d; fi
+}
+# uno_tco_ubuntu: boot Ubuntu now. An entry that just returns would leave GRUB at its menu with no timeout (the
+# entry's own 'fallback' does not reach the menu): with no BMC nobody would ever press Enter. The second pass of
+# grub.cfg (the block at the end of this section) sets default to uno_tco_go.
+function uno_tco_ubuntu {
+	set uno_tco_go='$ubuntu'
+	export uno_tco_go
+	sleep 5
+	configfile \$prefix/grub.cfg
+}
+
+menuentry 'uno-tco: arm the watchdog ($arm_s s), then boot uno_tco_then once' --id 'uno-tco-arm' {
+	set fallback='$ubuntu'
+	set uno_t=
+	if [ -s "\$prefix/grubenv" ]; then
+		load_env next_entry uno_tco_then
+		set uno_t="\$uno_tco_then"
+		# one time only: forget the target before arming
+		set uno_tco_then=
+		save_env uno_tco_then
+		unset uno_tco_then
+		load_env uno_tco_then
+	fi
+	if [ -n "\${next_entry}" ]; then
+		echo 'uno-tco: GRUB could not clear next_entry in grubenv - not arming, Ubuntu.'
+		uno_tco_ubuntu
+	elif [ -n "\$uno_tco_then" ]; then
+		echo 'uno-tco: GRUB could not clear uno_tco_then in grubenv - not arming, Ubuntu.'
+		uno_tco_ubuntu
+	elif [ -z "\$uno_t" -o "\$uno_t" = uno-tco-arm -o "\$uno_t" = uno-tco-ubuntu-test ]; then
+		echo "uno-tco: no target in uno_tco_then [\$uno_t] - Ubuntu."
+		uno_tco_ubuntu
+	else
+		uno_tco_arm $ARM_TICKS
+		if [ "\$uno_tco_ok" = 1 ]; then
+			set uno_tco_r=$arm_ms
+			if [ "\$uno_tco_smi" = locked-on ]; then
+				set uno_tco_r=$arm_ms1
+				echo "uno-tco: SMI locked on: on the demo server the reset comes at the first expiry ($arm_ms ms at the latest)"
+			fi
+			echo "uno-tco: watchdog armed by GRUB: reset \$uno_tco_r ms from now; SMI \$uno_tco_smi; GCS \$uno_g -> \$uno_g2; booting \$uno_t"
+			set uno_tco_go=\$uno_t
+			export uno_tco_go
+			configfile \$prefix/grub.cfg
+			# configfile returns only if the target did not boot: stop the timer, Ubuntu does not feed it
+			outw $T_CNT1 0x0800 0x0900
+			echo "uno-tco: \$uno_t did not boot - watchdog stopped, Ubuntu"
+		fi
+		uno_tco_ubuntu
+	fi
+}
+
+menuentry 'uno-tco: test - arm the watchdog ($test_s s), then Ubuntu that does not feed it' --id 'uno-tco-ubuntu-test' {
+	set fallback='$ubuntu'
+	if [ -s "\$prefix/grubenv" ]; then
+		load_env next_entry
+	fi
+	if [ -n "\${next_entry}" ]; then
+		echo 'uno-tco: GRUB could not clear next_entry in grubenv - not arming, Ubuntu.'
+		uno_tco_ubuntu
+	else
+		uno_tco_arm $TEST_TICKS
+		if [ "\$uno_tco_ok" = 1 ]; then
+			set uno_tco_r=$test_ms
+			if [ "\$uno_tco_smi" = locked-on ]; then
+				set uno_tco_r=$test_ms1
+				echo "uno-tco: SMI locked on: on the demo server the reset comes at the first expiry ($test_ms ms at the latest)"
+			fi
+			echo "uno-tco: watchdog armed by GRUB: reset \$uno_tco_r ms from now; SMI \$uno_tco_smi; GCS \$uno_g -> \$uno_g2; Ubuntu test"
+$access
+$ubuntu_boot
+			outw $T_CNT1 0x0800 0x0900
+			echo 'uno-tco: Ubuntu did not load - watchdog stopped'
+		fi
+		uno_tco_ubuntu
+	fi
+}
+
+# The second pass (configfile from an uno-tco entry): boot the target, or Ubuntu, at once
+if [ -n "\$uno_tco_go" ]; then
+	set default="\$uno_tco_go"
+	set uno_tco_go=
+	set timeout_style=menu
+	set timeout=0
+fi
+UNO_TCO

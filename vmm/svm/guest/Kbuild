@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+# uno-vmm 2.2: /dev/uno-ctl (scripts/svm/build-module.sh builds it against the service VM kernel)
+obj-m := uno_ctl.o
+ccflags-y := -I$(src)

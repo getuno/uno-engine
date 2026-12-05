@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..d1bb2c1 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -972,7 +972,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             }))
+         }
+         Opcode::SetBudget => {
+-            no_flags(flags)?;
+             vm_target(hdr)?;
+             let quota_us = r.u32()?; //          32
+             let period_us = r.u32()?; //         36

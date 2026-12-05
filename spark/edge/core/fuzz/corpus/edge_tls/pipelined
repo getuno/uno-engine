@@ -1,0 +1,7 @@
+GET /1 HTTP/1.1
+Host: app.spark.test
+
+GET /2 HTTP/1.1
+Host: app.spark.test
+Connection: close
+

@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Sat, 10 Oct 2026 18:00:00 +0000
+Subject: [PATCH] x86/VT-x: re-inject an NMI without blocking by NMI; nothing
+ to re-inject after a failed VM entry
+
+Amends kernel-patches/vtx/0012 (re-inject an event whose delivery a VM
+exit interrupted). Found on hardware: the G1 self-check K1 "event"
+(uno-vmm g1/bench.c) passed under nested KVM and failed on the Intel
+test server (10.10.2026) in its NMI case, with exit reason 33 (VM-entry
+failure, invalid guest state) on the entry that re-injects the NMI.
+
+1. An NMI whose delivery a VM exit interrupted (e.g. an EPT violation on
+   the guest's stack) leaves blocking by NMI set in the guest's
+   interruptibility state - with "virtual NMIs", which seL4 always sets,
+   virtual-NMI blocking: delivery had begun. A VM entry that injects an
+   NMI while that bit is set fails the guest-state checks (SDM vol. 3,
+   "Checks on Guest Non-Register State": bit 3 must be 0 if "virtual
+   NMIs" is 1 and the entry injects an NMI). 0012 copied the NMI back
+   into the entry field and left the bit: every such re-injection,
+   whether the kernel resumes the guest itself or the VMM passes the
+   fault message back in, ended in exit reason 33 instead of the guest's
+   NMI handler. The SDM's guide for VMMs ("Resuming Guest Software after
+   Handling an Exception") clears the bit before re-injecting, and so do
+   KVM (__vmx_complete_interrupts) and Xen. Nested KVM clears it for its
+   L1 before the exit reaches it, which is why only hardware showed it.
+   The processor sets it again when it delivers the NMI.
+
+2. A VM-entry failure (exit reason bit 31: invalid guest state, MSR
+   loading, machine check) writes only the exit reason and
+   qualification. The IDT-vectoring field still describes the exit
+   before and the entry field still holds the event of the failed entry
+   (its valid bit is not cleared). 0012 copied that stale IDT-vectoring
+   information over the entry field. Nothing is moved now.
+
+3. The VMM gets the exit qualification of exit reasons 33 and 34 (was
+   0): for 33, 2 = PDPTE loading, 3 = NMI injection with blocking by
+   STI, 4 = VMCS link pointer; for 34, the failing MSR-load entry.
+
+Kernels without VT-x (Spark) and the SVM kernel are not changed.
+---
+ src/arch/x86/object/vcpu.c | 33 +++++++++++++++++++++++++++++----
+ 1 file changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index b046945..1e85d85 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1806,17 +1806,37 @@ static inline void finishVmexitSaving(void)
+  * (INTn, INT1, INT3, INTO) are not re-injected: RIP still points at the instruction, which raises
+  * them again (re-injecting would need the instruction length). Bit 12 of the IDT-vectoring field
+  * is undefined and bits 30:12 of the entry field are reserved: only bits 11:0 and 31 move. */
+-static void vmx_requeue_event(void)
++static void vmx_requeue_event(uint32_t exit_reason)
+ {
+     uint32_t info = vmread(VMX_DATA_IDT_VECTOR_INFO);
+     uint32_t type = (info >> 8) & 7;
+ 
++    /* uno-vmm: a VM-entry failure (bit 31 of the exit reason: invalid guest state, MSR loading,
++     * machine check) writes only the exit reason and qualification. The IDT-vectoring field still
++     * describes the exit before, and the entry field still holds what this entry injected (its
++     * valid bit is not cleared): nothing to move (SDM vol. 3, "VM-Entry Failures During or After
++     * Loading Guest State"). */
++    if (exit_reason & BIT(31)) {
++        return;
++    }
+     if (!(info & BIT(31)) || type == 4 || type == 5 || type == 6) {
+         return;
+     }
+     if (info & BIT(11)) {
+         vmwrite(VMX_CONTROL_ENTRY_EXCEPTION_ERROR_CODE, vmread(VMX_DATA_IDT_VECTOR_ERROR));
+     }
++    if (type == 2) {
++        /* uno-vmm: an NMI. Its delivery had begun, and that set blocking by NMI in the guest's
++         * interruptibility state (with "virtual NMIs", which seL4 always sets: virtual-NMI
++         * blocking); the VM exit saved it so. A VM entry that injects an NMI while bit 3 is set
++         * fails with "invalid guest state" (exit reason 33; SDM vol. 3, "Checks on Guest
++         * Non-Register State"), so the re-injection would never reach the guest: the processor
++         * sets the bit again when it delivers the NMI. The VMM's guide in the SDM ("Resuming
++         * Guest Software after Handling an Exception") clears it, as KVM and Xen do; nested KVM
++         * clears it for its L1 before the exit gets there, which is why only hardware shows it
++         * (uno-vmm G1 self-check K1 "event", the Intel reference machine). */
++        vmwrite(VMX_GUEST_INTERRUPTABILITY, vmread(VMX_GUEST_INTERRUPTABILITY) & ~BIT(3));
++    }
+     vmwrite(VMX_CONTROL_ENTRY_INTERRUPTION_INFO, info & (BIT(31) | MASK(12)));
+ }
+ 
+@@ -1825,7 +1845,7 @@ exception_t handleVmexit(void)
+     uint32_t interrupt;
+     /* qualification is host width, reason is defined as being 32 bit */
+     word_t qualification;
+-    uint32_t reason;
++    uint32_t reason, exit_reason;
+     finishVmexitSaving();
+ #ifdef ENABLE_SMP_SUPPORT
+     vmx_left_guest();
+@@ -1834,8 +1854,9 @@ exception_t handleVmexit(void)
+     vcpu_restore_host_msrs();
+ #endif
+     /* the basic exit reason is the bottom 16 bits of the exit reason field */
+-    reason = vmread(VMX_DATA_EXIT_REASON) & MASK(16);
+-    vmx_requeue_event();
++    exit_reason = vmread(VMX_DATA_EXIT_REASON);
++    reason = exit_reason & MASK(16);
++    vmx_requeue_event(exit_reason);
+     if (reason == EXTERNAL_INTERRUPT) {
+         NODE_LOCK_IRQ;
+         if (vmx_feature_ack_on_exit) {
+@@ -1891,6 +1912,10 @@ exception_t handleVmexit(void)
+     case LDTR_OR_TR:
+     case TPR_BELOW_THRESHOLD:
+     case APIC_ACCESS:
++    /* uno-vmm: why a VM entry failed - 33: 0, or 2 PDPTEs, 3 NMI injection with blocking by
++     * STI, 4 VMCS link pointer; 34: which entry of the MSR-load list */
++    case INVALID_GUEST_STATE:
++    case MSR_LOAD_FAIL:
+         qualification = vmread(VMX_DATA_EXIT_QUALIFICATION);
+         break;
+     default:
+-- 
+2.43.0

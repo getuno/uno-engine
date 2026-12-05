@@ -1,0 +1,12 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..3f5cf7a 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1110,7 +1110,6 @@ fn parse_command(op: Opcode, flags: u16, hdr: &Header, r: &mut Rd<'_>) -> Result
+             Ok(Command::Power { action, grace_ms })
+         }
+         Opcode::SetGuestAddr => {
+-            no_flags(flags)?;
+             vm_target(hdr)?;
+             let guest_mac = r.bytes::<6>()?; //  32
+             if !r.zeros(2)? {

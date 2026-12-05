@@ -1,0 +1,128 @@
+From 89432fecb4ad5188e12672c548490152c25c8318 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 10 Nov 2026 13:16:10 +0000
+Subject: [PATCH] virtio: a queue the guest did not set up, or set up outside
+ its RAM, is empty (uno-vmm 8.1)
+
+gpa_to_hva() returns NULL for a range that is not guest RAM, and the ring
+code used what it returned as it came. The guest picks the ring addresses,
+the queue size and when to kick, so it could make its VMM dereference NULL
+or divide by zero:
+
+- virtio_virtq_peek_avail / virtio_virtq_add_used on a queue whose avail or
+  used ring is not in RAM, or whose size is 0 (a kick before the rings are
+  set: regress/blk/f4-kick-without-rings, regress/net/f4-kick-queue-2);
+- the iterator on a descriptor table that is not in RAM;
+- virtio_read/write_data_to_desc_chain on a buffer outside RAM
+  (regress/net/f4b-rx-chain-outside-ram).
+
+Now a queue that is not ready, has no size or whose avail ring is not RAM
+has nothing available; add_used on such a queue (or one the guest reset)
+writes nothing; the iterator and the copies fail, and their callers already
+answer the request as failed. The guest only harms itself here, so the
+fix is about not killing the VMM.
+
+---
+ src/virtio/iterator.c | 10 ++++++++++
+ src/virtio/virtio.c   | 24 ++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+)
+
+diff --git a/src/virtio/iterator.c b/src/virtio/iterator.c
+index 6c15aab..cc03cba 100644
+--- a/src/virtio/iterator.c
++++ b/src/virtio/iterator.c
+@@ -16,6 +16,11 @@ bool virtio_desc_chain_iterator_new(virtio_queue_handler_t *vq_handler, uint16_t
+     struct virtq *virtq = &vq_handler->virtq;
+     struct virtq_desc *desc_ring = virtio_get_desc_ring(virtq);
+ 
++    /* uno-vmm: the descriptor table is where the guest said; outside its RAM it is NULL */
++    if (!desc_ring) {
++        LOG_VMM_ERR("descriptor table is not guest RAM\n");
++        return false;
++    }
+     if (desc_head >= virtq->num) {
+         LOG_VMM_ERR("descriptor head %u is out of bound %u.\n", desc_head, virtq->num);
+         return false;
+@@ -57,6 +62,11 @@ virtio_desc_chain_iterator_status_t virtio_desc_chain_iterator_next(virtio_desc_
+ 
+     struct virtq *virtq = &iter->vq_handler->virtq;
+     struct virtq_desc *desc_ring = virtio_get_desc_ring(virtq);
++    if (!desc_ring) {
++        /* uno-vmm: the guest moved its descriptor table out of RAM in the middle of a chain */
++        LOG_VMM_ERR("descriptor table is not guest RAM\n");
++        return VIRTIO_ITERATOR_ERROR;
++    }
+ 
+     if (iter->in_indrect) {
+         if (!desc_ring[iter->curr_desc].len) {
+diff --git a/src/virtio/virtio.c b/src/virtio/virtio.c
+index 9a9b307..cc71052 100644
+--- a/src/virtio/virtio.c
++++ b/src/virtio/virtio.c
+@@ -106,6 +106,11 @@ bool virtio_read_data_from_desc_chain(virtio_queue_handler_t *vq_handler, uint16
+                 uint64_t src_gpa = desc_gpa + (current_list_byte - current_desc_start_byte);
+                 void *src_hva = gpa_to_hva(src_gpa, copy_size);
+                 char *dest = data + (current_list_byte - read_off);
++                if (!src_hva) {
++                    /* uno-vmm: the guest's buffer is not in its RAM */
++                    LOG_VMM_ERR("descriptor buffer 0x%lx+0x%lx is not guest RAM\n", src_gpa, copy_size);
++                    return false;
++                }
+ 
+                 memcpy(dest, src_hva, copy_size);
+                 current_list_byte += copy_size;
+@@ -153,6 +158,11 @@ bool virtio_write_data_to_desc_chain(virtio_queue_handler_t *vq_handler, uint16_
+                 char *src = data + (current_list_byte - write_off);
+                 uint64_t dest_gpa = desc_gpa + (current_list_byte - current_desc_start_byte);
+                 void *dest_hva = gpa_to_hva(dest_gpa, copy_size);
++                if (!dest_hva) {
++                    /* uno-vmm: the guest's buffer is not in its RAM */
++                    LOG_VMM_ERR("descriptor buffer 0x%lx+0x%lx is not guest RAM\n", dest_gpa, copy_size);
++                    return false;
++                }
+ 
+                 memcpy(dest_hva, src, copy_size);
+                 current_list_byte += copy_size;
+@@ -172,12 +182,20 @@ bool virtio_write_data_to_desc_chain(virtio_queue_handler_t *vq_handler, uint16_
+ 
+ bool virtio_virtq_peek_avail(virtio_queue_handler_t *vq_handler, uint16_t *ret)
+ {
++    /* uno-vmm: the guest decides when to kick and where its rings are: a queue it has not enabled, or
++     * whose size or rings are not set or not in its RAM, has nothing available (was: a NULL dereference,
++     * or a division by zero) */
+     if (!(vq_handler->ready)) {
+         LOG_VMM_ERR("vq is not ready!\n");
++        return false;
+     }
+ 
+     struct virtq *virtq = &vq_handler->virtq;
+     struct virtq_avail *avail_ring = virtio_get_avail_ring(virtq);
++    if (!virtq->num || !avail_ring) {
++        LOG_VMM_ERR("vq has no size or its avail ring is not guest RAM\n");
++        return false;
++    }
+ 
+     if (vq_handler->last_idx != avail_ring->idx) {
+         *ret = avail_ring->ring[vq_handler->last_idx % virtq->num];
+@@ -206,12 +224,18 @@ bool virtio_virtq_pop_avail(virtio_queue_handler_t *vq_handler, uint16_t *ret)
+ 
+ void virtio_virtq_add_used(virtio_queue_handler_t *vq_handler, uint16_t desc_head, uint32_t len)
+ {
++    /* uno-vmm: as in peek_avail; a queue the guest reset or never set up gets no answer */
+     if (!(vq_handler->ready)) {
+         LOG_VMM_ERR("vq is not ready!\n");
++        return;
+     }
+ 
+     struct virtq *virtq = &vq_handler->virtq;
+     struct virtq_used *used_ring = virtio_get_used_ring(virtq);
++    if (!virtq->num || !used_ring) {
++        LOG_VMM_ERR("vq has no size or its used ring is not guest RAM\n");
++        return;
++    }
+ 
+     struct virtq_used_elem *used_elem = &used_ring->ring[used_ring->idx % virtq->num];
+     used_elem->id = desc_head;
+-- 
+2.43.0
+

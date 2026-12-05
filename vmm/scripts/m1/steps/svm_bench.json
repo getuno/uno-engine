@@ -1,0 +1,22 @@
+[
+ {"name": "manager serves uno-ctl", "expect": "MGR\\|INFO: serving uno-ctl on channel", "timeout": 600},
+ {"name": "service VM boots", "expect": "UCTL\\|INFO: service VM userland is up", "timeout": 1800},
+ {"name": "uno-ctl device", "expect": "UCTL\\|TEST the uno-ctl device is found and /dev/uno-ctl opens: PASS", "timeout": 120},
+ {"name": "HELLO", "expect": "UCTL\\|TEST HELLO through /dev/uno-ctl: PASS", "timeout": 120},
+ {"name": "STATS of the node", "expect": "UCTL\\|TEST STATS of the node through /dev/uno-ctl: PASS", "timeout": 120},
+ {"name": "test cell lifecycle", "expect": "UCTL\\|TEST CREATE, RESUME, STATS, DESTROY of a test cell through /dev/uno-ctl: PASS", "timeout": 300},
+ {"name": "bad magic", "expect": "UCTL\\|TEST a request with a bad magic is refused, the next one is served: PASS", "timeout": 120},
+ {"name": "window mappings", "expect": "UCTL\\|TEST the response page maps read-only \\(a writable mapping is refused\\), the request page read-write: PASS", "timeout": 120},
+ {"name": "driver reload", "expect": "UCTL\\|TEST after a reload the driver continues the seq from the response slot and is served: PASS", "timeout": 120},
+ {"name": "Go client: HELLO", "expect": "UCTL\\|TEST Go client: HELLO over the raw window of /dev/uno-ctl: PASS", "timeout": 120},
+ {"name": "Go client: STATS of the node", "expect": "UCTL\\|TEST Go client: STATS of the node over the raw window: PASS", "timeout": 120},
+ {"name": "Go client: test cell lifecycle", "expect": "UCTL\\|TEST Go client: CREATE, RESUME, STATS, LIST, DESTROY of a test cell over the raw window: PASS", "timeout": 300},
+ {"name": "bench: start", "expect": "UCTL\\|BENCH start n=", "timeout": 300},
+ {"name": "bench: every client up", "expect": "UCTL\\|BENCH boot up=", "timeout": 7200},
+ {"name": "bench: memory with all up", "expect": "UCTL\\|BENCH mem_up ", "timeout": 600},
+ {"name": "bench: idle", "expect": "UCTL\\|BENCH idle ", "timeout": 900},
+ {"name": "bench: calls", "expect": "UCTL\\|BENCH calls ", "timeout": 900},
+ {"name": "bench: spin", "expect": "UCTL\\|BENCH spin ", "timeout": 600},
+ {"name": "bench: DESTROY of all, the pool back", "expect": "UCTL\\|BENCH end ", "timeout": 1800},
+ {"name": "bench: result", "expect": "UCTL\\|RESULT bench: PASS", "timeout": 60}
+]

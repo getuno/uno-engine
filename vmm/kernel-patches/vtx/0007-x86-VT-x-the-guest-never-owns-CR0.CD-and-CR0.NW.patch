@@ -1,0 +1,118 @@
+From 36e8c3c9a491a52c1a83a990d47d4d725701f4fe Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 01:30:00 +0000
+Subject: [PATCH] x86/VT-x: the guest never owns CR0.CD and CR0.NW
+
+VM entry and VM exit do not switch CR0.CD and CR0.NW: both leave these two
+bits of the real CR0 unmodified (every other CR0 bit that can change, and
+all of CR4, are loaded from the VMCS in both directions). They change while
+a guest runs only through the guest's own MOV to CR0, and only if they are
+clear in the CR0 guest/host mask. The mask was whatever the VCPU owner wrote
+(0 for an owner that wrote nothing), so a guest, or a VCPU owner that wants
+to, could set the real CR0.CD: the caches of that core go into no-fill mode
+and stay there after the VM exit, for the kernel and for whatever runs on
+the core next.
+
+Seen on hardware (Xeon E5-2640 v4, 09.10.2026): a Linux guest sets CD while
+it programs the MTRRs; one VM exit handled by the VMM then took 4.5 ms
+instead of about 2 us, and the guest never got far enough to clear the bit.
+KVM keeps the bits out of the real CR0, so nothing of this shows under
+nested virtualisation.
+
+Now:
+ - CR0.CD and CR0.NW are always set in the CR0 guest/host mask: at VCPU
+   creation and in every WriteVMCS of the mask (the value answered by the
+   call has them). A MOV to CR0 that would change one of them exits to the
+   VCPU owner (exit reason 28), any other leaves them alone.
+ - They are cleared in every WriteVMCS of the guest CR0 field and in its
+   initial value (VM entry ignores them there anyway).
+ - The read shadow stays the owner's: that is where the guest reads its own
+   CD and NW from.
+
+For a VMM this is one more cause of the control-register exit it already
+handles for the bits it put in the mask itself. VMX-only code: the file is
+not compiled with KernelX86SVM.
+---
+ src/arch/x86/object/vcpu.c | 35 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 9f8929c..36e8c3c 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -83,6 +83,25 @@
+ static uint32_t cr4_high;
+ static uint32_t cr4_low;
+ 
++/* uno-vmm: CR0 bits that stay the host's, whatever the VCPU owner asks for.
++ *
++ * VM entry and VM exit do not switch CR0.CD (bit 30) and CR0.NW (bit 29): both leave these two
++ * bits of the real CR0 as they are (Intel SDM, "Loading Guest Control Registers" and "Loading
++ * Host Control Registers": ET, CD, NW and the reserved bits are not modified; every other CR0
++ * bit and all of CR4 are loaded from the VMCS in both directions). The only way they change
++ * while a guest runs is the guest's own MOV to CR0, and only for bits that are clear in the CR0
++ * guest/host mask. A guest that owned CD could therefore set the real CR0.CD: the cache of the
++ * whole core goes into no-fill mode and stays there after the VM exit, for the kernel and for
++ * every thread that runs on that core next (Linux does it while it programs the MTRRs; on the
++ * test server one VM exit then took 4.5 ms instead of 2 us).
++ *
++ * So the two bits are always in the guest/host mask, whatever is written to it: a MOV to CR0
++ * that would change one of them exits to the VCPU owner instead, and one that does not exit
++ * leaves them alone. The owner shows the guest its own values through the read shadow, which
++ * stays entirely the owner's. They are also kept out of the guest CR0 field (VM entry ignores
++ * them there; this keeps what ReadVMCS returns equal to what is in force). */
++#define VTX_CR0_HOST_OWNED (BIT(30) | BIT(29))
++
+ /* these flags indicate the presence of specific VT-x features. These features
+  * are checked for at boot time and are constant from then on */
+ static bool_t vmx_feature_vpid;
+@@ -458,9 +477,9 @@
+ 
+     memcpy(vcpu->vmcs, &vmcs_revision, 4);
+ 
+-    vcpu->cr0 = cr0_high & cr0_low;
++    vcpu->cr0 = (cr0_high & cr0_low) & ~VTX_CR0_HOST_OWNED;
+     vcpu->cr0_shadow = 0;
+-    vcpu->cr0_mask = 0;
++    vcpu->cr0_mask = VTX_CR0_HOST_OWNED;
+     vcpu->exception_bitmap = 0;
+     vcpu->vpid = VPID_INVALID;
+ #ifdef ENABLE_SMP_SUPPORT
+@@ -524,6 +543,12 @@
+     vmwrite(VMX_CONTROL_MSR_ADDRESS, (word_t)kpptr_to_paddr(&msr_bitmap_region));
+     vmwrite(VMX_GUEST_CR0, vcpu->cr0);
+     vmwrite(VMX_GUEST_CR4, cr4_high & cr4_low);
++    /* uno-vmm: in force from the first VM entry on, also for an owner that never writes the mask */
++    vmwrite(VMX_CONTROL_CR0_MASK, vcpu->cr0_mask);
++    vmwrite(VMX_CONTROL_CR0_READ_SHADOW, vcpu->cr0_shadow);
++    vcpu->cached_cr0 = vcpu->cr0;
++    vcpu->cached_cr0_mask = vcpu->cr0_mask;
++    vcpu->cached_cr0_shadow = vcpu->cr0_shadow;
+ 
+     vmwrite(VMX_GUEST_VMCS_LINK_POINTER, ~(word_t)0);
+     vmwrite(VMX_GUEST_VMCS_LINK_POINTER_HIGH, ~(word_t)0);
+@@ -903,7 +928,6 @@
+     case VMX_GUEST_PENDING_DEBUG_EXCEPTIONS:
+     case VMX_GUEST_SYSENTER_ESP:
+     case VMX_GUEST_SYSENTER_EIP:
+-    case VMX_CONTROL_CR0_MASK:
+     case VMX_CONTROL_CR4_MASK:
+     case VMX_CONTROL_CR0_READ_SHADOW:
+     case VMX_CONTROL_CR4_READ_SHADOW:
+@@ -927,8 +951,12 @@
+     case VMX_CONTROL_EXIT_CONTROLS:
+         value = applyFixedBits(value, exit_control_high, exit_control_low);
+         break;
++    case VMX_CONTROL_CR0_MASK:
++        /* uno-vmm: the guest never owns CR0.CD and CR0.NW (VTX_CR0_HOST_OWNED above) */
++        value |= VTX_CR0_HOST_OWNED;
++        break;
+     case VMX_GUEST_CR0:
+-        value = applyFixedBits(value, cr0_high, cr0_low);
++        value = applyFixedBits(value, cr0_high, cr0_low) & ~(word_t)VTX_CR0_HOST_OWNED;
+         break;
+     case VMX_GUEST_CR4:
+         value = applyFixedBits(value, cr4_high, cr4_low);
+-- 
+2.43.0
+

@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Tue, 6 Oct 2026 20:27:03 -0300
+Subject: [PATCH] x86_64: execute-never user mappings (seL4_X86_ExecuteNever)
+
+seL4 on x86-64 never set the execute-disable (XD) bit, so every user
+page was executable and W^X inside an address space was impossible.
+
+- libsel4: new seL4_X86_VMAttributes bit seL4_X86_ExecuteNever (8),
+  x86-64 only, documented in the XML and the manual.
+- Frame mappings (4K PTE, 2M PDE, 1G PDPTE) set XD from that bit.
+  Paging-structure mappings ignore it, as Arm ignores ExecuteNever
+  for page tables. Kernel and boot mappings are unchanged (XD = 0).
+- Boot: require NX (CPUID 0x80000001 EDX[20]) on every core and set
+  EFER.NXE next to EFER.LME; without NX the XD bit is reserved, so a
+  CPU without NX, or with XD disabled in firmware, is refused at boot
+  with a message on COM1 instead of running with executable data.
+- Page_Map over a present entry (remap with new rights/attributes, or
+  overmap) now invalidates that translation in the TLBs, as Arm does;
+  before, the old rights (e.g. executable or writable) stayed usable
+  until the next full flush.
+---
+ .../x86/arch/64/mode/object/structures.bf     |  3 ++-
+ .../x86/interfaces/object-api-arch.xml        |  2 +-
+ libsel4/arch_include/x86/sel4/arch/types.h    |  6 +++++
+ manual/parts/vspace.tex                       |  2 ++
+ src/arch/x86/64/head.S                        | 27 +++++++++++++++++--
+ src/arch/x86/64/kernel/vspace.c               | 20 +++++++++++---
+ src/arch/x86/kernel/vspace.c                  | 22 +++++++++++++++
+ 7 files changed, 74 insertions(+), 8 deletions(-)
+
+diff --git a/include/arch/x86/arch/64/mode/object/structures.bf b/include/arch/x86/arch/64/mode/object/structures.bf
+index d24a7d0..144eb53 100644
+--- a/include/arch/x86/arch/64/mode/object/structures.bf
++++ b/include/arch/x86/arch/64/mode/object/structures.bf
+@@ -265,7 +265,8 @@ block VMFault {
+ -- VM attributes
+ 
+ block vm_attributes {
+-    padding         61
++    padding         60
++    field x86ExecuteNever 1
+     field x86PATBit 1
+     field x86PCDBit 1
+     field x86PWTBit 1
+diff --git a/libsel4/arch_include/x86/interfaces/object-api-arch.xml b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+index c2a9c07..8a0d079 100644
+--- a/libsel4/arch_include/x86/interfaces/object-api-arch.xml
++++ b/libsel4/arch_include/x86/interfaces/object-api-arch.xml
+@@ -289,7 +289,7 @@
+             </param>
+             <param dir="in" name="attr" type="seL4_X86_VMAttributes">
+                 <description>
+-                    VM attributes for the mapping. <docref>Possible values for this type are given in <autoref label='ch:vspace'/></docref>
++                    VM attributes for the mapping. On x86-64, <texttt text="seL4_X86_ExecuteNever"/> makes the mapping non-executable. <docref>Possible values for this type are given in <autoref label='ch:vspace'/></docref>
+                 </description>
+             </param>
+             <error name="seL4_AlignmentError">
+diff --git a/libsel4/arch_include/x86/sel4/arch/types.h b/libsel4/arch_include/x86/sel4/arch/types.h
+index c8e2de6..a20427b 100644
+--- a/libsel4/arch_include/x86/sel4/arch/types.h
++++ b/libsel4/arch_include/x86/sel4/arch/types.h
+@@ -34,6 +34,12 @@ typedef enum {
+     seL4_X86_CacheDisabled = 2,
+     seL4_X86_Uncacheable = 3,
+     seL4_X86_WriteCombining = 4,
++#ifdef CONFIG_ARCH_X86_64
++    /* Set the execute-disable (XD) bit in the frame's page table entry. Like
++     * seL4_ARM_ExecuteNever: honoured for 4K, 2M and 1G frames, ignored when mapping
++     * paging structures. Can be OR'd with the cache attributes above. */
++    seL4_X86_ExecuteNever = 8,
++#endif
+     SEL4_FORCE_LONG_ENUM(seL4_X86_VMAttributes),
+ } seL4_X86_VMAttributes;
+ 
+diff --git a/manual/parts/vspace.tex b/manual/parts/vspace.tex
+index 964dc8a..013443f 100644
+--- a/manual/parts/vspace.tex
++++ b/manual/parts/vspace.tex
+@@ -323,6 +323,8 @@ invocation with the same virtual address.
+       from being cached \\
+       \texttt{seL4\_X86\_WriteThrough} & Enable write through caching for this mapping \\
+       \texttt{seL4\_X86\_WriteCombining} & Enable write combining for this mapping \\
++      \texttt{seL4\_X86\_ExecuteNever} & Map this memory as non-executable (x64 only;
++      ignored when mapping paging structures) \\
+       \bottomrule
+     \end{tabularx}
+     \caption{\label{tbl:vmattr_x86} Virtual memory attributes for x86 page
+diff --git a/src/arch/x86/64/head.S b/src/arch/x86/64/head.S
+index 7853351..4bb76df 100644
+--- a/src/arch/x86/64/head.S
++++ b/src/arch/x86/64/head.S
+@@ -183,6 +183,28 @@ syscall_error_string:
+     .set syscall_error_size, . - syscall_error_string
+ END_FUNC(syscall_check)
+ 
++/* User mappings may set the execute-disable (XD) bit (seL4_X86_ExecuteNever). With
++ * EFER.NXE clear that bit is reserved and every such mapping would fault, so a CPU
++ * without NX (or with XD disabled in firmware) is refused at boot rather than run with
++ * executable data pages. */
++BEGIN_FUNC(nx_check)
++    movl $0x80000001, %eax
++    xorl %ecx, %ecx
++    cpuid
++    andl $0x100000, %edx
++    jz   1f
++    ret
++1:
++    movl  $nx_error_string, %ebx
++    movl  $nx_error_size, %ecx
++    call  print_string
++    call  hang
++
++nx_error_string:
++    .string "Execute-disable (NX/XD) not supported by the processor or disabled in firmware\r\n"
++    .set nx_error_size, . - nx_error_string
++END_FUNC(nx_check)
++
+ #ifdef CONFIG_FSGSBASE_INST
+ BEGIN_FUNC(fsgsbase_enable)
+     movl $0x7, %eax
+@@ -231,10 +253,11 @@ BEGIN_FUNC(enable_x64_mode)
+     movl %cr4, %eax
+     orl $0x20, %eax
+     movl %eax, %cr4
+-    /* Set LME (bit 8) in the extended feature MSR. */
++    /* Set LME (bit 8) and NXE (bit 11) in the extended feature MSR. */
++    call nx_check
+     movl $IA32_EFER_MSR, %ecx
+     rdmsr
+-    orl $0x100, %eax
++    orl $0x900, %eax
+     wrmsr
+     /* Set PG (bit 31) of cr0 to enable paging. */
+     movl %cr0, %eax
+diff --git a/src/arch/x86/64/kernel/vspace.c b/src/arch/x86/64/kernel/vspace.c
+index 5743926..66b2169 100644
+--- a/src/arch/x86/64/kernel/vspace.c
++++ b/src/arch/x86/64/kernel/vspace.c
+@@ -860,7 +860,7 @@ static pml4e_t CONST makeUserPML4EInvalid(void)
+ static pdpte_t CONST makeUserPDPTEHugePage(paddr_t paddr, vm_attributes_t vm_attr, vm_rights_t vm_rights)
+ {
+     return pdpte_pdpte_1g_new(
+-               0,          /* xd               */
++               vm_attributes_get_x86ExecuteNever(vm_attr), /* xd */
+                paddr,      /* physical address */
+                0,          /* PAT              */
+                0,          /* global           */
+@@ -905,7 +905,7 @@ static pdpte_t CONST makeUserPDPTEInvalid(void)
+ pde_t CONST makeUserPDELargePage(paddr_t paddr, vm_attributes_t vm_attr, vm_rights_t vm_rights)
+ {
+     return pde_pde_large_new(
+-               0,                                              /* xd                   */
++               vm_attributes_get_x86ExecuteNever(vm_attr),    /* xd                   */
+                paddr,                                          /* page_base_address    */
+                vm_attributes_get_x86PATBit(vm_attr),          /* pat                  */
+                0,                                              /* global               */
+@@ -954,7 +954,7 @@ pde_t CONST makeUserPDEInvalid(void)
+ pte_t CONST makeUserPTE(paddr_t paddr, vm_attributes_t vm_attr, vm_rights_t vm_rights)
+ {
+     return pte_new(
+-               0,                                              /* xd                   */
++               vm_attributes_get_x86ExecuteNever(vm_attr),    /* xd                   */
+                paddr,                                          /* page_base_address    */
+                0,                                              /* global               */
+                vm_attributes_get_x86PATBit(vm_attr),          /* pat                  */
+@@ -1463,8 +1463,20 @@ static exception_t updatePDPTE(asid_t asid, pdpte_t pdpte, pdpte_t *pdptSlot, vs
+ 
+ static exception_t performX64ModeMap(cap_t cap, cte_t *ctSlot, pdpte_t pdpte, pdpte_t *pdptSlot, vspace_root_t *vspace)
+ {
++    /* Remap or overmap of a 1G frame: drop the old translation from the TLBs (see
++     * performX86PageInvocationMapPTE). The decode path refused a present page directory. */
++    bool_t tlbflush_required = pdpte_ptr_get_page_size(pdptSlot) == pdpte_pdpte_1g &&
++                               pdpte_pdpte_1g_ptr_get_present(pdptSlot);
++    exception_t status;
++
+     ctSlot->cap = cap;
+-    return updatePDPTE(cap_frame_cap_get_capFMappedASID(cap), pdpte, pdptSlot, vspace);
++    status = updatePDPTE(cap_frame_cap_get_capFMappedASID(cap), pdpte, pdptSlot, vspace);
++    if (tlbflush_required) {
++        invalidateTranslationSingleASID(cap_frame_cap_get_capFMappedAddress(cap),
++                                        cap_frame_cap_get_capFMappedASID(cap),
++                                        SMP_TERNARY(tlb_bitmap_get(vspace), 0));
++    }
++    return status;
+ }
+ 
+ struct create_mapping_pdpte_return {
+diff --git a/src/arch/x86/kernel/vspace.c b/src/arch/x86/kernel/vspace.c
+index ddf4ce4..f774bbe 100644
+--- a/src/arch/x86/kernel/vspace.c
++++ b/src/arch/x86/kernel/vspace.c
+@@ -794,11 +794,26 @@ void unmapPageTable(asid_t asid, vptr_t vaddr, pte_t *pt)
+                                      SMP_TERNARY(tlb_bitmap_get(find_ret.vspace_root), 0));
+ }
+ 
++/* A Map over a present entry (same frame with new rights or attributes, or another
++ * frame over it) must drop the old translation from the TLBs, as on Arm: otherwise the
++ * old rights, e.g. writable or executable, stay usable until the next full flush. */
++static void invalidateRemappedFrame(cap_t cap, vspace_root_t *vspace)
++{
++    invalidateTranslationSingleASID(cap_frame_cap_get_capFMappedAddress(cap),
++                                    cap_frame_cap_get_capFMappedASID(cap),
++                                    SMP_TERNARY(tlb_bitmap_get(vspace), 0));
++}
++
+ static exception_t performX86PageInvocationMapPTE(cap_t cap, cte_t *ctSlot, pte_t *ptSlot, pte_t pte,
+                                                   vspace_root_t *vspace)
+ {
++    bool_t tlbflush_required = pte_ptr_get_present(ptSlot);
++
+     ctSlot->cap = cap;
+     *ptSlot = pte;
++    if (tlbflush_required) {
++        invalidateRemappedFrame(cap, vspace);
++    }
+     invalidatePageStructureCacheASID(pptr_to_paddr(vspace), cap_frame_cap_get_capFMappedASID(cap),
+                                      SMP_TERNARY(tlb_bitmap_get(vspace), 0));
+     return EXCEPTION_NONE;
+@@ -807,8 +822,15 @@ static exception_t performX86PageInvocationMapPTE(cap_t cap, cte_t *ctSlot, pte_
+ static exception_t performX86PageInvocationMapPDE(cap_t cap, cte_t *ctSlot, pde_t *pdSlot, pde_t pde,
+                                                   vspace_root_t *vspace)
+ {
++    /* the decode path has already refused to replace a present page table */
++    bool_t tlbflush_required = pde_ptr_get_page_size(pdSlot) == pde_pde_large &&
++                               pde_pde_large_ptr_get_present(pdSlot);
++
+     ctSlot->cap = cap;
+     *pdSlot = pde;
++    if (tlbflush_required) {
++        invalidateRemappedFrame(cap, vspace);
++    }
+     invalidatePageStructureCacheASID(pptr_to_paddr(vspace), cap_frame_cap_get_capFMappedASID(cap),
+                                      SMP_TERNARY(tlb_bitmap_get(vspace), 0));
+     return EXCEPTION_NONE;

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-native"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Spark S0: the same benchmark suite natively on the host (macOS) for comparison"
+
+[dependencies]
+spark-core = { path = "../spark-core" }
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std"], optional = true }
+
+[features]
+default = []
+wasmtime = ["spark-core/wasmtime", "dep:wasmtime"]

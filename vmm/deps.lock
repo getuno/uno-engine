@@ -1,0 +1,24 @@
+# Pinned inputs for uno-vmm V0 (fetched by scripts/fetch-deps.sh into vendor/, which is not in git)
+# name                 kind     pin / sha256                                                        source
+libvmm                 git      d2e37165285a28c7eae95501594d0807ea482c9c                            https://github.com/au-ts/libvmm.git            # 24.09.2026, VERSION 0.2.0+
+sddf                   git      1fb88897e84f3634e701c6e4a9fc9fe689ac7fbd                            https://github.com/au-ts/sddf.git              # libvmm submodule dep/sddf pin
+microkit-sdk           tar.gz   2.3.1                                                               see microkit-sdk-linux below (vendor/microkit, PGP-checked by scripts/linux/install-microkit-sdk.sh)
+seL4                   in-sdk   6e7c3b733d296cfd88d5fbf635c96e447a882374                            seL4 16.0.0, prebuilt aarch64 kernel from the signed Microkit SDK
+linux-aarch64          tar.gz   eaa1832a4ed8a061764350e7f361d70eff67ed0bceae1eb52503f44c6aacc6c4    https://trustworthy.systems/Downloads/libvmm/images/8b1d3a8587c60428c79d3e1981e7b6a7c653e1f8-linux.tar.gz  # Linux 7.1.0
+rootfs-aarch64         tar.gz   2a81b8845035c821187551f6a181a8d34c716fa24e23a3ab699d49a836ea1805    https://trustworthy.systems/Downloads/libvmm/images/e800d52939b73281670df8598cb9c616dfd44f10-rootfs.cpio.gz.tar.gz  # Buildroot 2026.05.1
+
+# --- Linux host (Ubuntu 24.04 x86_64; scripts/linux/*, docs/LINUX_HOST.md) ---
+# name                 kind     pin / sha256                                                        source
+qemu                   tar.xz   731b5681e4bb18be313231579b8efd0296c5b015fa36dc533874b639ba838016    https://download.qemu.org/qemu-11.1.2.tar.xz  # + PGP .sig, key CEACC9E15534EBABB82D3FA03353C9CEF108B584 (Michael Roth); built to ~/opt/qemu-11.1.2
+microkit-sdk-linux     tar.gz   b1b285b8785db7557eba6d0665dd4fbf2f265ea5c0b39d6f91ae3dcc43d2c424    https://github.com/seL4/microkit/releases/download/2.3.1/microkit-sdk-2.3.1-linux-x86-64.tar.gz  # + PGP .asc, key FE91486443B0F4EB9ECC36524D868A34EDF3FDCA (see scripts/linux/install-microkit-sdk.sh)
+rustup-init            binary   4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10    https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-linux-gnu/rustup-init  # then toolchain 1.99.0 + llvm-tools + aarch64-unknown-none
+uv                     tar.gz   9167d72b3319674b6303c4cbe071854bba13ebdf3d76b1a7cbdc175471fb66d6    https://github.com/astral-sh/uv/releases/download/0.12.23/uv-x86_64-unknown-linux-gnu.tar.gz  # 0.9.27 does not know CPython 3.14.4
+python                 uv       3.14.4                                                              cpython-3.14.4-linux-x86_64-gnu (python-build-standalone via uv, which checks its embedded sha256)
+rust-sel4              tar.gz   34e8d94b54bc68c0bff4eef035ae8fc498f2e5f356f6261e8a86ab086300e1d2    https://codeload.github.com/seL4/rust-sel4/tar.gz/dbe6445d56059ed9a757e53c7137892aece1d179  # same pin as Spark's cells SDK
+microkit-src           git      ec86afdcd662b5976d11d4994acf1b11a2979882                            https://github.com/seL4/microkit.git tag 2.3.1
+spark-patches          files    scripts/linux/spark-patches/SHA256SUMS                              Spark's seL4/Microkit/rust-sel4 patches, kept in this tree (vendor/spark is built from them)
+sdfgen-linux           wheel    af854f16a9c4598292b1b61fef6ad736fc75320c44cfc5526863cf1facd4370e    scripts/linux/requirements-sdfgen.txt (0.35.0)
+sel4-build-reqs-linux  wheels   see file                                                            scripts/linux/sel4-build-requirements.txt (Linux wheel hashes)
+rust-std-x86_64-none   tar.xz   a6fe3e655de135b3cb1b960a29880a95c3450ba6cffbdbeb5fce23450d84c9c0    https://static.rust-lang.org/dist/2026-10-01/rust-std-1.99.0-x86_64-unknown-none.tar.xz  # M1 backend (scripts/m1/make-sdk.sh): unpacked into build/m1s, not into ~/opt; hash is also checked against the channel manifest of the installed 1.99.0 toolchain
+linux-d1-guest         tar.xz   691f44797fbe790dc8a321604c927087526ad27b6d649925d60f8eed0a2564a0    https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.1.tar.xz  # D1 guest kernel source (sha256sums.asc of kernel.org); scripts/d1/build-guest-kernel.sh
+linux-d1-bzImage       output   c76612d4c264deaf982ce2d56762fc621ade90441ad6cb2532f5cbbe00d0058d    build/d1/linux/bzImage  # what that script gives on an Ubuntu 24.04 build host (gcc 13.3.0), reproducible; with d1/guest/patches (0001: vmemmap free, B3)

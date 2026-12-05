@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alessandro Legnani <alessandro@neutrality.ch>
+Date: Fri, 7 Aug 2026 11:38:26 +0200
+Subject: [PATCH] VT-d: Properly invalidate IOMMU caches
+
+Properly invalidates the IOMMU's caches as dictated by the VT-d manual.
+Also checks and fails if Caching Mode is set as this would require more
+aggressive invalidation.
+
+Signed-off-by: Alessandro Legnani <alessandro@neutrality.ch>
+---
+ src/arch/x86/object/iospace.c     |  8 ++++++++
+ src/plat/pc99/machine/intel-vtd.c | 15 +++++++++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/src/arch/x86/object/iospace.c b/src/arch/x86/object/iospace.c
+index 725bf08..a5f4706 100644
+--- a/src/arch/x86/object/iospace.c
++++ b/src/arch/x86/object/iospace.c
+@@ -132,7 +132,9 @@ void unmapVTDContextEntry(cap_t cap)
+                false
+            );
+ 
++    /* Removal of a context-table entry */
+     flushCacheRange(cte, VTD_CTE_SIZE_BITS);
++    invalidate_context_cache();
+     invalidate_iotlb();
+     setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
+     return;
+@@ -426,7 +428,10 @@ void deleteIOPageTable(cap_t io_pt_cap)
+                                     0,      /* Translation Type   */
+                                     0       /* Present            */
+                                 );
++            /* Removal of a context-table entry */
+             flushCacheRange(vtd_context_slot, VTD_CTE_SIZE_BITS);
++            invalidate_context_cache();
++            /* IOTLB is invalidated later */
+         } else {
+             io_address = cap_io_page_table_cap_get_capIOPTMappedAddress(io_pt_cap);
+             lu_ret = lookupIOPTSlot_resolve_levels(vtd_pte, io_address >> PAGE_BITS, level - 1, level - 1);
+@@ -444,7 +449,9 @@ void deleteIOPageTable(cap_t io_pt_cap)
+                                    0,  /* Read Permission  */
+                                    0   /* Write Permission */
+                                );
++            /* Removal of a Second-stage page-table entry */
+             flushCacheRange(lu_ret.ioptSlot, VTD_PTE_SIZE_BITS);
++            /* IOTLB is invalidated later */
+         }
+         invalidate_iotlb();
+     }
+@@ -482,6 +489,7 @@ void unmapIOPage(cap_t cap)
+                            0   /* Write Permission */
+                        );
+ 
++    /* Removal of a Second-stage page-table entry */
+     flushCacheRange(lu_ret.ioptSlot, VTD_PTE_SIZE_BITS);
+     invalidate_iotlb();
+ }
+diff --git a/src/plat/pc99/machine/intel-vtd.c b/src/plat/pc99/machine/intel-vtd.c
+index d5f61cf..b97824e 100644
+--- a/src/plat/pc99/machine/intel-vtd.c
++++ b/src/plat/pc99/machine/intel-vtd.c
+@@ -80,6 +80,9 @@
+ #define SAGAW_5_LEVEL 0x08
+ #define SAGAW_6_LEVEL 0x10
+ 
++#define CM          7   /* CAP_REG: Caching Mode */
++#define CM_MASK     0x1
++
+ #define CONTEXT_GLOBAL_INVALIDATE 0x1
+ #define IOTLB_GLOBAL_INVALIDATE   0x1
+ 
+@@ -521,6 +524,18 @@ BOOT_CODE bool_t vtd_init(cpu_id_t  cpu_id, acpi_rmrr_list_t *rmrr_list)
+         return true;
+     }
+ 
++    for (drhu_id_t i = 0; i < x86KSnumDrhu; i++) {
++        /* Do not support caching mode.
++        * Caching Mode can only be set when hardware is being emulated.
++        * By default QEMU doesn't set Caching Mode so we disallow it altogether.
++        */
++        uint64_t caching_mode = (vtd_read64(drhu_id, CAP_REG) >> CM) & CM_MASK;
++        if (caching_mode == 1) {
++            printf("IOMMU 0x%x: A Caching Mode of 1 is unsupported\n", i);
++            return false;
++        }
++    }
++
+     x86KSvtdRootTable = (vtd_rte_t *) it_alloc_paging();
+     for (uint32_t bus = 0; bus < N_VTD_CONTEXTS; bus++) {
+         vtd_create_context_table(bus, rmrr_list);

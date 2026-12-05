@@ -1,0 +1,27 @@
+Mutant of kernel-patches/vtx/0013 (scripts/vtx/dl-mutants.sh): dl-sticky
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 7c95727..1d8603e 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -1212,8 +1212,7 @@ void vcpu_update_state_sysvmenter(vcpu_t *vcpu)
+         switchVCPU(vcpu);
+     }
+ #ifdef CONFIG_X86_VTX_DEADLINE
+-    /* uno-vmm: every VMEnter states its deadline; nothing is kept from an earlier one */
+-    vcpu->deadline = 0;
++    /* MUTANT: deadline 0 does not cancel an earlier one */
+     vcpu->deadline_on = false;
+ #endif
+     buffer = lookupIPCBuffer(false, NODE_STATE(ksCurThread));
+@@ -1224,7 +1223,9 @@ void vcpu_update_state_sysvmenter(vcpu_t *vcpu)
+ #ifdef CONFIG_X86_VTX_DEADLINE
+     if (vtx_deadline_ok && (getSyscallArg(1, buffer) & SEL4_VMX_VMENTER_DEADLINE)) {
+         vcpu->deadline_on = true;
+-        vcpu->deadline = getSyscallArg(SEL4_VMENTER_CALL_VMX_DEADLINE_MR, buffer);
++        if (getSyscallArg(SEL4_VMENTER_CALL_VMX_DEADLINE_MR, buffer)) {
++            vcpu->deadline = getSyscallArg(SEL4_VMENTER_CALL_VMX_DEADLINE_MR, buffer);
++        }
+     }
+ #endif
+     vmwrite(VMX_GUEST_RIP, getSyscallArg(0, buffer));

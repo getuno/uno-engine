@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gerwin Klein <gerwin.klein@proofcraft.systems>
+Date: Sat, 19 Sep 2026 19:37:39 +0100
+Subject: [PATCH 2/4] riscv/x86,fastpath: add ASID validity checks
+
+Add the ASID validity check that all of the other architectures
+perform also to RISC-V and x86. Leaving it out not only makes the
+fastpath incorrect (not equivalent to slowpath), but it is also an
+actual behaviour bug.
+
+x86,fastpath: fix slowpath entry (upstream 859465e6, Gerwin Klein,
+14.10.2026) folded in: the ASID check added above sent
+fastpath_reply_recv to slowpath(SysCall) instead of
+slowpath(SysReplyRecv). The first commit is wrong without it.
+
+Uno Spark backport of upstream a4f893b9 + 859465e6 onto seL4 16.0.0.
+
+Signed-off-by: Gerwin Klein <gerwin.klein@proofcraft.systems>
+---
+ include/arch/riscv/arch/fastpath/fastpath.h   | 11 ++++
+ .../arch/x86/arch/32/mode/fastpath/fastpath.h |  5 ++
+ .../arch/x86/arch/64/mode/fastpath/fastpath.h |  2 +-
+ src/fastpath/fastpath.c                       | 51 +++++++++++++------
+ 4 files changed, 53 insertions(+), 16 deletions(-)
+
+diff --git a/include/arch/riscv/arch/fastpath/fastpath.h b/include/arch/riscv/arch/fastpath/fastpath.h
+index 2fae290..945a742 100644
+--- a/include/arch/riscv/arch/fastpath/fastpath.h
++++ b/include/arch/riscv/arch/fastpath/fastpath.h
+@@ -15,6 +15,7 @@
+ #include <api/types.h>
+ #include <smp/lock.h>
+ #include <arch/machine/hardware.h>
++#include <arch/model/statedata.h>
+ #include <machine/fpu.h>
+ 
+ void slowpath(syscall_t syscall)
+@@ -71,6 +72,16 @@ static inline bool_t isValidVTableRoot_fp(cap_t vspace_root_cap)
+            cap_page_table_cap_get_capPTIsMapped(vspace_root_cap);
+ }
+ 
++/* Fastpath version of findVSpaceForASID(). Returns NULL if the ASID does not resolve. */
++static inline pte_t *findVSpaceForASID_fp(asid_t asid)
++{
++    asid_pool_t *poolPtr = riscvKSASIDTable[ASID_HIGH(asid)];
++    if (unlikely(!poolPtr)) {
++        return NULL;
++    }
++    return poolPtr->array[ASID_LOW(asid)];
++}
++
+ /* This is an accelerated check that msgLength, which appears
+    in the bottom of the msgInfo word, is <= 4 and that msgExtraCaps
+    which appears above it is zero. We are assuming that n_msgRegisters == 4
+diff --git a/include/arch/x86/arch/32/mode/fastpath/fastpath.h b/include/arch/x86/arch/32/mode/fastpath/fastpath.h
+index f611e9f..ce1cd49 100644
+--- a/include/arch/x86/arch/32/mode/fastpath/fastpath.h
++++ b/include/arch/x86/arch/32/mode/fastpath/fastpath.h
+@@ -26,6 +26,11 @@ static inline vspace_root_t *cap_vtable_cap_get_vspace_root_fp(cap_t vtable_cap)
+     return PDE_PTR(cap_page_directory_cap_get_capPDBasePtr(vtable_cap));
+ }
+ 
++static inline word_t vspace_root_getMappedASID_fp(cap_t vtable_cap)
++{
++    return cap_page_directory_cap_get_capPDMappedASID(vtable_cap);
++}
++
+ static inline void FORCE_INLINE switchToThread_fp(tcb_t *thread, vspace_root_t *pd, pde_t stored_hw_asid)
+ {
+     uint32_t new_pd = pptr_to_paddr(pd);
+diff --git a/include/arch/x86/arch/64/mode/fastpath/fastpath.h b/include/arch/x86/arch/64/mode/fastpath/fastpath.h
+index 8bb3c34..9b64c36 100644
+--- a/include/arch/x86/arch/64/mode/fastpath/fastpath.h
++++ b/include/arch/x86/arch/64/mode/fastpath/fastpath.h
+@@ -29,7 +29,7 @@ static inline vspace_root_t *cap_vtable_cap_get_vspace_root_fp(cap_t vtable_cap)
+     return PML4E_PTR(vtable_cap.words[1]);
+ }
+ 
+-static inline word_t cap_pml4_cap_get_capPML4MappedASID_fp(cap_t vtable_cap)
++static inline word_t vspace_root_getMappedASID_fp(cap_t vtable_cap)
+ {
+     return (uint32_t)vtable_cap.words[0];
+ }
+diff --git a/src/fastpath/fastpath.c b/src/fastpath/fastpath.c
+index 1e5f9f5..f03f19e 100644
+--- a/src/fastpath/fastpath.c
++++ b/src/fastpath/fastpath.c
+@@ -86,15 +86,19 @@ void NORETURN fastpath_call(word_t cptr, word_t msgInfo)
+     stored_hw_asid = cap_pd[PD_ASID_SLOT];
+ #endif
+ 
+-#ifdef CONFIG_ARCH_X86_64
+-    /* borrow the stored_hw_asid for PCID */
+-    stored_hw_asid.words[0] = cap_pml4_cap_get_capPML4MappedASID_fp(newVTable);
++#if defined(CONFIG_ARCH_X86_64) || defined(CONFIG_ARCH_IA32)
++    /* Need to test that the ASID is still valid */
++    asid_t asid = vspace_root_getMappedASID_fp(newVTable);
++    asid_map_t asid_map = findMapForASID(asid);
++    if (unlikely(asid_map_get_type(asid_map) != asid_map_asid_map_vspace ||
++                 (vspace_root_t *)asid_map_asid_map_vspace_get_vspace_root(asid_map) != cap_pd)) {
++        slowpath(SysCall);
++    }
++    /* Borrow the stored_hw_asid for PCID on x86_64. On ia32 this value will be ignored, but
++     * it is passed to a function below, so at least some value needs to be written. */
++    stored_hw_asid.words[0] = asid;
+ #endif
+ 
+-#ifdef CONFIG_ARCH_IA32
+-    /* stored_hw_asid is unused on ia32 fastpath, but gets passed into a function below. */
+-    stored_hw_asid.words[0] = 0;
+-#endif
+ #ifdef CONFIG_ARCH_AARCH64
+     /* Need to test that the ASID is still valid */
+     asid_t asid = cap_vspace_cap_get_capVSMappedASID(newVTable);
+@@ -116,8 +120,13 @@ void NORETURN fastpath_call(word_t cptr, word_t msgInfo)
+ #endif
+ 
+ #ifdef CONFIG_ARCH_RISCV
++    /* Need to test that the ASID is still valid */
++    asid_t asid = cap_page_table_cap_get_capPTMappedASID(newVTable);
++    if (unlikely(findVSpaceForASID_fp(asid) != cap_pd)) {
++        slowpath(SysCall);
++    }
+     /* Get HW ASID */
+-    stored_hw_asid.words[0] = cap_page_table_cap_get_capPTMappedASID(newVTable);
++    stored_hw_asid.words[0] = asid;
+ #endif
+ 
+     /* let gcc optimise this out for 1 domain */
+@@ -368,13 +377,19 @@ void NORETURN fastpath_reply_recv(word_t cptr, word_t msgInfo)
+     stored_hw_asid = cap_pd[PD_ASID_SLOT];
+ #endif
+ 
+-#ifdef CONFIG_ARCH_X86_64
+-    stored_hw_asid.words[0] = cap_pml4_cap_get_capPML4MappedASID(newVTable);
+-#endif
+-#ifdef CONFIG_ARCH_IA32
+-    /* stored_hw_asid is unused on ia32 fastpath, but gets passed into a function below. */
+-    stored_hw_asid.words[0] = 0;
++#if defined(CONFIG_ARCH_X86_64) || defined(CONFIG_ARCH_IA32)
++    /* Need to test that the ASID is still valid */
++    asid_t asid = vspace_root_getMappedASID_fp(newVTable);
++    asid_map_t asid_map = findMapForASID(asid);
++    if (unlikely(asid_map_get_type(asid_map) != asid_map_asid_map_vspace ||
++                 (vspace_root_t *)asid_map_asid_map_vspace_get_vspace_root(asid_map) != cap_pd)) {
++        slowpath(SysReplyRecv);
++    }
++    /* Borrow the stored_hw_asid for PCID on x86_64. On ia32 this value will be ignored, but
++     * it is passed to a function below, so at least some value needs to be written. */
++    stored_hw_asid.words[0] = asid;
+ #endif
++
+ #ifdef CONFIG_ARCH_AARCH64
+     /* Need to test that the ASID is still valid */
+     asid_t asid = cap_vspace_cap_get_capVSMappedASID(newVTable);
+@@ -397,7 +412,13 @@ void NORETURN fastpath_reply_recv(word_t cptr, word_t msgInfo)
+ #endif
+ 
+ #ifdef CONFIG_ARCH_RISCV
+-    stored_hw_asid.words[0] = cap_page_table_cap_get_capPTMappedASID(newVTable);
++    /* Need to test that the ASID is still valid */
++    asid_t asid = cap_page_table_cap_get_capPTMappedASID(newVTable);
++    if (unlikely(findVSpaceForASID_fp(asid) != cap_pd)) {
++        slowpath(SysReplyRecv);
++    }
++    /* Get HW ASID */
++    stored_hw_asid.words[0] = asid;
+ #endif
+ 
+     /* Ensure the original caller can be scheduled directly. */
+-- 
+2.43.0
+

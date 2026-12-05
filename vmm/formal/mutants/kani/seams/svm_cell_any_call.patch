@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/svm.rs b/manager/sel4/mgr/src/svm.rs
+index a6160a0..422b0f8 100644
+--- a/manager/sel4/mgr/src/svm.rs
++++ b/manager/sel4/mgr/src/svm.rs
+@@ -64,7 +64,7 @@ use crate::vmmcall::{Call, VMM_E_BAD_OP, VMM_E_DENIED};
+ pub fn calls(svm_cell: bool, call: Call) -> Call {
+     match (svm_cell, call) {
+         (true, Call::UctlRing | Call::RingHold { .. } | Call::SnapFile { .. } | Call::VmmFailed { .. } | Call::Refuse(_)) => call,
+-        (true, _) => Call::Refuse(VMM_E_DENIED),
++        (true, _) => call,
+         (false, Call::UctlRing | Call::RingHold { .. } | Call::SnapFile { .. }) => Call::Refuse(VMM_E_BAD_OP),
+         (false, _) => call,
+     }

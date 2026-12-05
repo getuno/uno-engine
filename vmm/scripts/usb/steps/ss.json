@@ -1,0 +1,41 @@
+[
+ {
+  "name": "seL4 boot finished",
+  "expect": "Booting all finished"
+ },
+ {
+  "name": "xHCI found on PCI",
+  "expect": "XHCI\\|controller 1b36:000d at [0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]",
+  "timeout": 20
+ },
+ {
+  "name": "xHCI reset, rings up, running",
+  "expect": "XHCI\\|running: ",
+  "timeout": 20
+ },
+ {
+  "name": "usb-storage on a USB3 root port enumerated as SuperSpeed (46f4:0001)",
+  "expect": "XHCI\\|dev [0-9]+ port [1-4] super speed 46f4:0001",
+  "timeout": 20
+ },
+ {
+  "name": "msc_test configured: SS bulk endpoints mps 1024",
+  "expect": "USBT\\|msc: set_configuration\\([0-9]+\\) status 0; ep in 0x8[0-9a-f] mps 1024, ep out 0x0[0-9a-f] mps 1024",
+  "timeout": 20
+ },
+ {
+  "name": "SCSI INQUIRY over SS bulk: CBW out, 36 bytes in, CSW in",
+  "expect": "USBT\\|msc: INQUIRY type 0 vendor \"QEMU    \" product \"QEMU HARDDISK   \" ok",
+  "timeout": 20
+ },
+ {
+  "name": "msc checks done",
+  "expect": "USBT\\|msc: checks done",
+  "timeout": 10
+ },
+ {
+  "name": "the USB2 devices still pass (ECM ARP)",
+  "expect": "USBT\\|ecm: ARP reply from 10.0.2.2",
+  "timeout": 30
+ }
+]

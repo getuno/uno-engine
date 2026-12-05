@@ -1,0 +1,321 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Licences of files that carry no header of their own: patches and diffs (kept byte for byte so
+# that they still apply), JSON test scenarios, lock files, fuzz seeds and other binary inputs.
+# Patches name their upstream authors in their own From: lines.
+version = 1
+
+[[annotations]]
+path = [
+  "examples/lean/runtime-wasi.patch",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
+  "cell-system/patches/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"
+
+[[annotations]]
+path = [
+  "cells/patches/microkit-2.3.1-cells.patch",
+  "cells/patches/microkit-2.3.1-iommu-status.patch",
+  "cells/patches/microkit-2.3.1-x86-execute-never.patch",
+  "cells/patches/rust-sel4-capdl-control-caps.patch",
+  "cells/patches/rust-sel4-capdl-iommu-status.patch",
+  "cells/patches/rust-sel4-x86-execute-never.patch",
+  "foundation/nvme/patches/**",
+  "net/core_config/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = [
+  "cells/patches/debug/**",
+  "cells/patches/sel4-0001-pr1729-vtd-invalidate-iommu-caches.patch",
+  "cells/patches/sel4-0002-pr1729-vtd-register-field-name.patch",
+  "cells/patches/sel4-0003-vtd-caching-mode-check-fix.patch",
+  "cells/patches/sel4-0004-x86_64-execute-never.patch",
+  "cells/patches/sel4-0005-x86-mcs-apic-timer-ratio.patch",
+  "cells/patches/sel4-0006-mcs-fastpath-dequeue.patch",
+  "cells/patches/sel4-0007-x86-fastpath-asid-check.patch",
+  "cells/patches/sel4-0008-x86-iopt-unmap-final-cap.patch",
+  "cells/patches/sel4-0009-x86-ioapic-ioredtbl-state.patch",
+  "cells/patches/sel4-0010-x86_64-boot-text-section-flags.patch",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = [
+  "Cargo.lock",
+  "README.md",
+  "SETUP.md",
+  "cell-system/broker/Cargo.lock",
+  "cell-system/cell/Cargo.lock",
+  "cell-system/manager/Cargo.lock",
+  "cells/cell-wasm/Cargo.lock",
+  "cells/scripts/sel4-build-requirements-linux-x86_64.txt",
+  "cells/scripts/sel4-build-requirements.txt",
+  "crates/spark-serve/deploy/**",
+  "crates/uno-guardian-pd/README.md",
+  "crates/uno-repl/fuzz/Cargo.lock",
+  "crates/uno-repl/fuzz/corpus/**",
+  "crates/uno-roughtime/tests/fixtures/**",
+  "crates/uno-storage-pd-microkit/GLUE.md",
+  "crates/uno-storage-pd/PROTOCOL.md",
+  "crates/uno-store-log/FORMAT.md",
+  "crates/uno-store-log/fuzz/Cargo.lock",
+  "edge/core/Cargo.lock",
+  "edge/core/fuzz/Cargo.lock",
+  "edge/core/fuzz/corpus/**",
+  "edge/pd/rs/Cargo.lock",
+  "fetch/core/Cargo.lock",
+  "fetch/core/fuzz/Cargo.lock",
+  "fetch/core/fuzz/corpus/**",
+  "fetch/pd/rs/Cargo.lock",
+  "foundation/nvme/README.md",
+  "fuzz/docker/Dockerfile",
+  "netlog/fuzz/corpus/**",
+  "scripts/check-gw.steps",
+  "scripts/stand/Dockerfile.spark-stand",
+  "spike/tls-nostd/Cargo.lock",
+  "spike/tls-nostd/src/testcert/**",
+  "tools/js/package-lock.json",
+  "tools/js/package.json",
+  "tools/py/requirements.txt",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
+path = [
+  "apps/demo-www/page.html",
+  "examples/README.md",
+  "examples/lean/compat/wasi_io.cpp",
+  "examples/lean/compat/wasi_uv.cpp",
+  "guest/fnd-oprun/Cargo.lock",
+  "guest/hello/Cargo.lock",
+  "guest/hostfns/Cargo.lock",
+  "guest/http/Cargo.lock",
+  "guest/py-hello/files/**",
+  "guest/rust-hello/Cargo.lock",
+  "guest/uno-guardian-cell/Cargo.lock",
+  "guest/uno-guardian-cell/wizer-stub/Cargo.lock",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Uno and the authors named in each patch"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+  "edge/smoltcp/Cargo.toml",
+  "edge/smoltcp/build.rs",
+  "edge/smoltcp/gen_config.py",
+  "edge/smoltcp/src/iface/fragmentation.rs",
+  "edge/smoltcp/src/iface/interface/ethernet.rs",
+  "edge/smoltcp/src/iface/interface/ieee802154.rs",
+  "edge/smoltcp/src/iface/interface/ipv4.rs",
+  "edge/smoltcp/src/iface/interface/ipv6.rs",
+  "edge/smoltcp/src/iface/interface/mod.rs",
+  "edge/smoltcp/src/iface/interface/multicast.rs",
+  "edge/smoltcp/src/iface/interface/sixlowpan.rs",
+  "edge/smoltcp/src/iface/interface/tcp.rs",
+  "edge/smoltcp/src/iface/interface/tests/ipv4.rs",
+  "edge/smoltcp/src/iface/interface/tests/ipv6.rs",
+  "edge/smoltcp/src/iface/interface/tests/mod.rs",
+  "edge/smoltcp/src/iface/interface/tests/sixlowpan.rs",
+  "edge/smoltcp/src/iface/interface/udp.rs",
+  "edge/smoltcp/src/iface/mod.rs",
+  "edge/smoltcp/src/iface/neighbor.rs",
+  "edge/smoltcp/src/iface/packet.rs",
+  "edge/smoltcp/src/iface/route.rs",
+  "edge/smoltcp/src/iface/rpl/consts.rs",
+  "edge/smoltcp/src/iface/rpl/lollipop.rs",
+  "edge/smoltcp/src/iface/rpl/mod.rs",
+  "edge/smoltcp/src/iface/rpl/of0.rs",
+  "edge/smoltcp/src/iface/rpl/parents.rs",
+  "edge/smoltcp/src/iface/rpl/rank.rs",
+  "edge/smoltcp/src/iface/rpl/relations.rs",
+  "edge/smoltcp/src/iface/rpl/trickle.rs",
+  "edge/smoltcp/src/iface/socket_meta.rs",
+  "edge/smoltcp/src/iface/socket_set.rs",
+  "edge/smoltcp/src/lib.rs",
+  "edge/smoltcp/src/macros.rs",
+  "edge/smoltcp/src/parsers.rs",
+  "edge/smoltcp/src/phy/fault_injector.rs",
+  "edge/smoltcp/src/phy/fuzz_injector.rs",
+  "edge/smoltcp/src/phy/loopback.rs",
+  "edge/smoltcp/src/phy/mod.rs",
+  "edge/smoltcp/src/phy/pcap_writer.rs",
+  "edge/smoltcp/src/phy/raw_socket.rs",
+  "edge/smoltcp/src/phy/sys/bpf.rs",
+  "edge/smoltcp/src/phy/sys/linux.rs",
+  "edge/smoltcp/src/phy/sys/mod.rs",
+  "edge/smoltcp/src/phy/sys/raw_socket.rs",
+  "edge/smoltcp/src/phy/sys/tuntap_interface.rs",
+  "edge/smoltcp/src/phy/tracer.rs",
+  "edge/smoltcp/src/phy/tuntap_interface.rs",
+  "edge/smoltcp/src/rand.rs",
+  "edge/smoltcp/src/socket/dhcpv4.rs",
+  "edge/smoltcp/src/socket/dns.rs",
+  "edge/smoltcp/src/socket/icmp.rs",
+  "edge/smoltcp/src/socket/mod.rs",
+  "edge/smoltcp/src/socket/raw.rs",
+  "edge/smoltcp/src/socket/tcp.rs",
+  "edge/smoltcp/src/socket/tcp/congestion.rs",
+  "edge/smoltcp/src/socket/tcp/congestion/cubic.rs",
+  "edge/smoltcp/src/socket/tcp/congestion/no_control.rs",
+  "edge/smoltcp/src/socket/tcp/congestion/reno.rs",
+  "edge/smoltcp/src/socket/udp.rs",
+  "edge/smoltcp/src/socket/waker.rs",
+  "edge/smoltcp/src/storage/assembler.rs",
+  "edge/smoltcp/src/storage/mod.rs",
+  "edge/smoltcp/src/storage/packet_buffer.rs",
+  "edge/smoltcp/src/storage/ring_buffer.rs",
+  "edge/smoltcp/src/tests.rs",
+  "edge/smoltcp/src/time.rs",
+  "edge/smoltcp/src/wire/arp.rs",
+  "edge/smoltcp/src/wire/dhcpv4.rs",
+  "edge/smoltcp/src/wire/dns.rs",
+  "edge/smoltcp/src/wire/ethernet.rs",
+  "edge/smoltcp/src/wire/icmp.rs",
+  "edge/smoltcp/src/wire/icmpv4.rs",
+  "edge/smoltcp/src/wire/icmpv6.rs",
+  "edge/smoltcp/src/wire/ieee802154.rs",
+  "edge/smoltcp/src/wire/igmp.rs",
+  "edge/smoltcp/src/wire/ip.rs",
+  "edge/smoltcp/src/wire/ipsec_ah.rs",
+  "edge/smoltcp/src/wire/ipsec_esp.rs",
+  "edge/smoltcp/src/wire/ipv4.rs",
+  "edge/smoltcp/src/wire/ipv6.rs",
+  "edge/smoltcp/src/wire/ipv6ext_header.rs",
+  "edge/smoltcp/src/wire/ipv6fragment.rs",
+  "edge/smoltcp/src/wire/ipv6hbh.rs",
+  "edge/smoltcp/src/wire/ipv6option.rs",
+  "edge/smoltcp/src/wire/ipv6routing.rs",
+  "edge/smoltcp/src/wire/mld.rs",
+  "edge/smoltcp/src/wire/mod.rs",
+  "edge/smoltcp/src/wire/ndisc.rs",
+  "edge/smoltcp/src/wire/ndiscoption.rs",
+  "edge/smoltcp/src/wire/pretty_print.rs",
+  "edge/smoltcp/src/wire/rpl.rs",
+  "edge/smoltcp/src/wire/sixlowpan/frag.rs",
+  "edge/smoltcp/src/wire/sixlowpan/iphc.rs",
+  "edge/smoltcp/src/wire/sixlowpan/mod.rs",
+  "edge/smoltcp/src/wire/sixlowpan/nhc.rs",
+  "edge/smoltcp/src/wire/tcp.rs",
+  "edge/smoltcp/src/wire/udp.rs",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "The smoltcp contributors (github.com/smoltcp-rs/smoltcp)"
+SPDX-License-Identifier = "0BSD"
+
+[[annotations]]
+path = [
+  "crates/uno-policy/third_party/biscuit-auth/Cargo.toml",
+  "crates/uno-policy/third_party/biscuit-auth/build.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/bwk.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/crypto/ed25519.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/crypto/mod.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/crypto/p256.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/datalog/expression.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/datalog/mod.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/datalog/origin.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/datalog/symbol.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/error.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/format/convert.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/format/mod.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/format/schema.proto",
+  "crates/uno-policy/third_party/biscuit-auth/src/format/schema.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/lib.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/macros.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/parser.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/time.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/authorizer.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/authorizer/snapshot.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/block.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/algorithm.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/authorizer.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/biscuit.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/block.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/check.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/expression.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/fact.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/policy.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/predicate.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/rule.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/scope.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder/term.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/builder_ext.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/mod.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/public_keys.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/third_party.rs",
+  "crates/uno-policy/third_party/biscuit-auth/src/token/unverified.rs",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Geoffroy Couprie and Contributors to the Eclipse Foundation (github.com/eclipse-biscuit/biscuit-rust)"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
+  "wit/deps/cli-0.2.10.wit",
+  "wit/deps/cli.wit",
+  "wit/deps/clocks-0.2.10.wit",
+  "wit/deps/clocks.wit",
+  "wit/deps/filesystem-0.2.10.wit",
+  "wit/deps/filesystem.wit",
+  "wit/deps/http-0.2.10.wit",
+  "wit/deps/http.wit",
+  "wit/deps/io-0.2.10.wit",
+  "wit/deps/io.wit",
+  "wit/deps/random-0.2.10.wit",
+  "wit/deps/random.wit",
+  "wit/deps/sockets-0.2.10.wit",
+  "wit/deps/sockets.wit",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "The WebAssembly WASI contributors (github.com/WebAssembly/WASI)"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"
+
+[[annotations]]
+path = [
+  "apps/demo-www/fonts/NOTICE",
+  "foundation/demo/bank/bank.cedar",
+  "foundation/demo/bank/bank.json",
+  "foundation/demo/bank/seed.json",
+  "foundation/demo/bank/transfer.js",
+  "foundation/demo/tracker/seed.json",
+  "foundation/demo/tracker/set_status.js",
+  "foundation/demo/tracker/tracker.cedar",
+  "foundation/demo/tracker/tracker.json",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Uno"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+  "apps/demo-www/fonts/inter.woff2",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "The Inter Project Authors (github.com/rsms/inter)"
+SPDX-License-Identifier = "OFL-1.1"
+
+[[annotations]]
+path = [
+  "apps/demo-www/fonts/mono.woff2",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "The JetBrains Mono Project Authors (github.com/JetBrains/JetBrainsMono)"
+SPDX-License-Identifier = "OFL-1.1"

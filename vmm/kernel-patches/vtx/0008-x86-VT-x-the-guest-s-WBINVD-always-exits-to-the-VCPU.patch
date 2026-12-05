@@ -1,0 +1,59 @@
+From 43602826bb55935556d4bf45d4a71ac98cae90b5 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 06:30:00 +0000
+Subject: [PATCH] x86/VT-x: the guest's WBINVD always exits to the VCPU owner
+
+WBINVD exiting (secondary processor-based control, bit 6) was whatever the
+VCPU owner wrote, and neither the kernel nor libvmm set it. A guest's WBINVD
+(and WBNOINVD) then ran on the real CPU: it writes back and invalidates every
+cache of the core, including the last-level cache shared with the other
+cores, and waits for that. Linux does it while it programs the MTRRs; a
+hostile guest can do it in a loop: a timing channel to the other cores and a
+slowdown for every neighbour that shares the cache.
+
+Now the bit is in the set of controls the kernel forces on, like EPT and the
+I/O and MSR bitmaps: a WriteVMCS of the secondary controls cannot clear it
+(the call answers what is in force) and the instruction exits with reason
+54. The VCPU owner emulates it; with no device doing non-coherent DMA into
+guest memory (nothing is passed through) that is a no-op, as in KVM
+(x1/patches/libvmm/0008 does that for libvmm). If a processor had secondary
+controls without this one, the kernel says so at boot and goes on.
+
+INVD needs nothing: VT-x makes it exit unconditionally.
+
+Checked with the G1 benchmark's self-check (g1/bench.c, selfcheck_k1)
+under QEMU+KVM with nested VT-x: the guest's WBINVD exits to the VMM with
+reason 54 and the secondary controls the VMM writes without bit 6 come back
+with it; on a kernel without this patch (scripts/vtx/mutants.sh) the
+guest's WBINVD does not exit (its first exit is the CPUID after it).
+---
+ src/arch/x86/object/vcpu.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/arch/x86/object/vcpu.c b/src/arch/x86/object/vcpu.c
+index 36e8c3c..6b649a9 100644
+--- a/src/arch/x86/object/vcpu.c
++++ b/src/arch/x86/object/vcpu.c
+@@ -342,6 +342,19 @@ static bool_t BOOT_CODE init_vtx_fixed_values(bool_t useTrueMsrs)
+         secondary_control_mask |= BIT(5);
+     }
+ 
++    /* uno-vmm: WBINVD exiting, always. Without it a guest's WBINVD (and WBNOINVD) runs on the
++     * real CPU: it writes back and invalidates every cache of the core, including the last-level
++     * cache that the other cores share, and waits for that. Linux does it while it programs the
++     * MTRRs; a hostile guest can do it in a loop, as a timing channel and to slow its neighbours
++     * down. With the bit forced on, the instruction exits to the VCPU owner (exit reason 54),
++     * which emulates it - as a no-op when no device does non-coherent DMA into guest memory, as
++     * KVM does. Every processor with secondary controls has had it; if one does not, say so. */
++    if (secondary_control_low & BIT(6)) {
++        secondary_control_mask |= BIT(6);
++    } else {
++        printf("vt-x: WBINVD exiting not supported: a guest can flush the caches of its core\n");
++    }
++
+     /* Check for load perf global control */
+     if (!(exit_control_low & BIT(12))) {
+         vmx_feature_load_perf_global_ctrl = 0;
+-- 
+2.43.0
+

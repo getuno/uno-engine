@@ -1,0 +1,221 @@
+From cb57a41ceb17eae303a4cf466aab42035033b666 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 09:55:13 +0000
+Subject: [PATCH] virtio-rng (uno-vmm D1)
+
+Entropy device (virtio 1.2 5.4, PCI): device-writable buffers of the guest are filled from the
+VMM's entropy source (a callback, e.g. RDRAND of the host CPU), at most 4 KiB per buffer; a failing
+source returns the buffer empty. No snapshot state.
+---
+ include/libvmm/virtio/rng.h |  36 +++++++++
+ src/virtio/rng.c            | 142 ++++++++++++++++++++++++++++++++++++
+ vmm.mk                      |   1 +
+ 3 files changed, 179 insertions(+)
+ create mode 100644 include/libvmm/virtio/rng.h
+ create mode 100644 src/virtio/rng.c
+
+diff --git a/include/libvmm/virtio/rng.h b/include/libvmm/virtio/rng.h
+new file mode 100644
+index 0000000..171679a
+--- /dev/null
++++ b/include/libvmm/virtio/rng.h
+@@ -0,0 +1,36 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/*
++ * uno-vmm D1: virtio-rng (entropy device, virtio 1.2 §5.4). One queue; the guest posts
++ * device-writable buffers, the device fills them from the VMM's entropy source (`fill`, e.g. RDRAND
++ * of the host CPU) and returns them. No state worth a snapshot: after a restore or a clone the guest
++ * simply reads fresh bytes (a clone still needs vmgenid to know it should).
++ */
++#pragma once
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <libvmm/virtio/virtio.h>
++
++#define VIRTIO_DEVICE_ID_RNG 4
++#define VIRTIO_RNG_NUM_VIRTQ 1
++/* At most this many bytes per buffer (the rest of a bigger buffer stays unused) */
++#define VIRTIO_RNG_MAX_FILL 4096
++
++struct virtio_rng_device;
++/* Fills buf with len random bytes; false if the source failed (the buffer goes back empty). */
++typedef bool (*virtio_rng_fill_fn_t)(void *buf, uint32_t len);
++
++struct virtio_rng_device {
++    struct virtio_device virtio_device;
++    struct virtio_queue_handler vqs[VIRTIO_RNG_NUM_VIRTQ];
++    virtio_rng_fill_fn_t fill;
++    uint64_t requests, bytes, failures;
++};
++
++bool virtio_pci_rng_init(struct virtio_rng_device *rng, uint16_t pci_bus, uint16_t pci_dev,
++                         irq_routing_info_t irq_routing_info, virtio_rng_fill_fn_t fill);
+diff --git a/src/virtio/rng.c b/src/virtio/rng.c
+new file mode 100644
+index 0000000..bd81d70
+--- /dev/null
++++ b/src/virtio/rng.c
+@@ -0,0 +1,142 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++/* uno-vmm D1: virtio-rng (see include/libvmm/virtio/rng.h). */
++#include <stddef.h>
++#include <string.h>
++#include <libvmm/guest.h>
++#include <libvmm/virq.h>
++#include <libvmm/util/util.h>
++#include <libvmm/virtio/config.h>
++#include <libvmm/virtio/virtio.h>
++#include <libvmm/virtio/rng.h>
++
++#define LOG_RNG_ERR(...) do{ printf("VIRTIO(RNG)|ERROR: "); printf(__VA_ARGS__); }while(0)
++
++static inline struct virtio_rng_device *rng_of(struct virtio_device *dev)
++{
++    return (struct virtio_rng_device *)dev->device_data;
++}
++
++static uint8_t rng_buf[VIRTIO_RNG_MAX_FILL];
++
++static bool rng_handle(struct virtio_rng_device *rng)
++{
++    struct virtio_queue_handler *vq = &rng->vqs[0];
++    if (!vq->ready) {
++        return true;
++    }
++    bool any = false;
++    uint16_t head;
++    while (virtio_virtq_pop_avail(vq, &head)) {
++        any = true;
++        rng->requests++;
++        uint64_t cap = virtio_desc_chain_payload_len(vq, head);
++        uint32_t n = (uint32_t)MIN(cap, (uint64_t)VIRTIO_RNG_MAX_FILL);
++        if (n && !rng->fill(rng_buf, n)) {
++            rng->failures++;
++            n = 0;
++        }
++        if (n && !virtio_write_data_to_desc_chain(vq, head, n, 0, (char *)rng_buf)) {
++            LOG_RNG_ERR("cannot write into the guest's buffer %u\n", head);
++            n = 0;
++        }
++        /* the bytes handed out are not kept */
++        memset(rng_buf, 0, n);
++        rng->bytes += n;
++        virtio_virtq_add_used(vq, head, n);
++    }
++    if (any) {
++        struct virtio_device *dev = &rng->virtio_device;
++        virtio_set_interrupt_status(dev, true, (dev->regs.interrupt_status & 2) != 0);
++        virtio_inject_interrupt(dev);
++    }
++    return true;
++}
++
++static void rng_regs_init(struct virtio_device *dev)
++{
++    dev->regs.device_id = VIRTIO_DEVICE_ID_RNG;
++    dev->regs.vendor_id = VIRTIO_DEV_VENDOR_ID;
++}
++
++static void rng_reset(struct virtio_device *dev)
++{
++    for (int i = 0; i < dev->num_vqs; i++) {
++        dev->vqs[i].ready = false;
++        dev->vqs[i].last_idx = 0;
++        dev->vqs[i].virtq.avail_gpa = 0;
++        dev->vqs[i].virtq.used_gpa = 0;
++        dev->vqs[i].virtq.desc_gpa = 0;
++        dev->vqs[i].virtq.num = 0;
++    }
++    virtio_set_interrupt_status(dev, false, false);
++    memset(&dev->regs, 0, sizeof(virtio_device_regs_t));
++    rng_regs_init(dev);
++}
++
++static bool rng_get_device_features(struct virtio_device *dev, uint32_t *features)
++{
++    *features = dev->regs.device_features_sel == 1 ? BIT_HIGH(VIRTIO_F_VERSION_1) : 0;
++    return true;
++}
++
++static bool rng_set_driver_features(struct virtio_device *dev, uint32_t features)
++{
++    bool ok = dev->regs.driver_features_sel == 1 ? features == BIT_HIGH(VIRTIO_F_VERSION_1) : features == 0;
++    if (ok) {
++        dev->regs.driver_features = features;
++        dev->features_happy = 1;
++    }
++    return ok;
++}
++
++static bool rng_get_device_config(struct virtio_device *dev, uint32_t offset, uint32_t *ret_val)
++{
++    return false; /* no configuration space */
++}
++
++static bool rng_set_device_config(struct virtio_device *dev, uint32_t offset, uint32_t val)
++{
++    return false;
++}
++
++static bool rng_queue_notify(struct virtio_device *dev)
++{
++    if (dev->regs.queue_notify != 0) {
++        LOG_RNG_ERR("notify on queue %u\n", dev->regs.queue_notify);
++        return false;
++    }
++    return rng_handle(rng_of(dev));
++}
++
++static virtio_device_funs_t rng_funs = {
++    .device_reset = rng_reset,
++    .get_device_features = rng_get_device_features,
++    .set_driver_features = rng_set_driver_features,
++    .get_device_config = rng_get_device_config,
++    .set_device_config = rng_set_device_config,
++    .queue_notify = rng_queue_notify,
++};
++
++bool virtio_pci_rng_init(struct virtio_rng_device *rng, uint16_t pci_bus, uint16_t pci_dev,
++                         irq_routing_info_t irq_routing_info, virtio_rng_fill_fn_t fill)
++{
++    struct virtio_device *dev = &rng->virtio_device;
++    dev->transport_type = VIRTIO_TRANSPORT_PCI;
++    dev->funs = &rng_funs;
++    dev->vqs = rng->vqs;
++    dev->num_vqs = VIRTIO_RNG_NUM_VIRTQ;
++    dev->irq_routing_info = irq_routing_info;
++    dev->device_data = rng;
++    rng_regs_init(dev);
++    rng->fill = fill;
++    dev->transport.pci.device_id = VIRTIO_PCI_MODERN_BASE_DEVICE_ID + VIRTIO_DEVICE_ID_RNG;
++    dev->transport.pci.vendor_id = VIRTIO_PCI_VENDOR_ID;
++    /* "other device" */
++    dev->transport.pci.device_class = 0xff00;
++    return virtio_pci_register_device(dev, pci_bus, pci_dev, irq_routing_info);
++}
+diff --git a/vmm.mk b/vmm.mk
+index 6f56588..a29e222 100644
+--- a/vmm.mk
++++ b/vmm.mk
+@@ -71,6 +71,7 @@ ARCH_INDEP_FILES := \
+ 			src/virtio/net.c \
+ 			src/virtio/vsock.c \
+ 			src/virtio/mem.c \
++			src/virtio/rng.c \
+ 		    src/virtio/virtio.c \
+ 			src/virtio/pci.c \
+ 			src/virtio/iterator.c \
+-- 
+2.43.0
+

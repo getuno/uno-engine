@@ -1,0 +1,36 @@
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 07:40:00 +0000
+Subject: [PATCH] tool: several MSIs of one PCI device (one per handle)
+
+A device with MSI-X has a table of entries; each entry needs its own host vector, that is, its own
+IRQ handler from IRQControl_GetMSI with the same bus/dev/func and a different handle. The tool
+refused a second <irq pcidev=...> of the same device. Refuse only a repeated (device, handle).
+
+uno-vmm P2 (p1/meta.py: four host vectors for the MSI-X table of the passed-through device).
+---
+--- a/tool/microkit/src/sdf.rs
++++ b/tool/microkit/src/sdf.rs
+@@ -392,16 +392,19 @@
+                     all_ioapic_irqs.insert((ioapic, pin));
+                 }
+ 
+-                if let SysIrqKind::MSI { pci_device, .. } = sysirq.kind {
+-                    if all_msis.contains(&pci_device) {
++                // uno-vmm P2: one MSI per (device, handle), so that a device with MSI-X gets a
++                // host vector for each of several table entries (handle = entry index).
++                if let SysIrqKind::MSI { pci_device, handle, .. } = sysirq.kind {
++                    if all_msis.contains(&(pci_device, handle)) {
+                         return Err(format!(
+-                            "Error: duplicate MSI {} in protection domain: '{}' @ {}",
++                            "Error: duplicate MSI {} handle {} in protection domain: '{}' @ {}",
+                             pci_device,
++                            handle,
+                             pd.name,
+                             loc_string(&xml_sdf, pd.text_pos.unwrap())
+                         ));
+                     }
+-                    all_msis.insert(pci_device);
++                    all_msis.insert((pci_device, handle));
+                 }
+             }
+         }

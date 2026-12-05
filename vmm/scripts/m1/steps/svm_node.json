@@ -1,0 +1,14 @@
+[
+ {"name": "node: XFS with reflink formats and mounts", "expect": "UCTL\\|TEST svm-node xfs: mkfs.xfs -m reflink=1 formats a 512 MiB disk for VM images and it mounts \\(loop on tmpfs\\): PASS", "timeout": 600},
+ {"name": "node: reflink clone of a VM image", "expect": "UCTL\\|TEST svm-node xfs: cp --reflink=always clones a 32 MiB VM image without its space \\(used grows < 1 MiB\\): PASS", "timeout": 300},
+ {"name": "node: a VM boots from the clone", "expect": "UCTL\\|TEST svm-node xfs: a VM whose disk is the reflink clone boots, writes it and powers off \\(unoctl disk on the clone\\): PASS", "timeout": 1200},
+ {"name": "node: copy on write", "expect": "UCTL\\|TEST svm-node xfs: the VM's writes went to its clone only \\(copy on write\\): the base image is unchanged, the rest still equal: PASS", "timeout": 120},
+ {"name": "node: sshd host keys", "expect": "UCTL\\|TEST svm-node sshd: host keys made at boot \\(ssh-keygen -A\\), ssh-keygen reads the ed25519 one: PASS", "timeout": 120},
+ {"name": "node: sshd listens, keys only", "expect": "UCTL\\|TEST svm-node sshd: listens on port 22 \\(/proc/net/tcp\\), password and keyboard-interactive logins off \\(sshd -T\\): PASS", "timeout": 120},
+ {"name": "node: sshd answers", "expect": "UCTL\\|TEST svm-node sshd: answers ssh-keyscan on 127.0.0.1:22 with its ed25519 host key: PASS", "timeout": 120},
+ {"name": "node: bridge", "expect": "UCTL\\|TEST svm-node bridge: ip link add type bridge makes unonode0, it is up and seen by ip link: PASS", "timeout": 120},
+ {"name": "node: nft rule applies", "expect": "UCTL\\|TEST svm-node nft: a table with a counted drop of TCP port 22 applies \\(nft list ruleset shows it\\): PASS", "timeout": 120},
+ {"name": "node: nft drops and counts", "expect": "UCTL\\|TEST svm-node nft: the rule drops TCP to port 22 \\(ssh-keyscan gets nothing\\) and its counter counts the packets: PASS", "timeout": 120},
+ {"name": "node: nft table deleted", "expect": "UCTL\\|TEST svm-node nft: the table deleted, sshd answers again: PASS", "timeout": 120},
+ {"name": "node result", "expect": "UCTL\\|RESULT svm-node: PASS", "timeout": 60}
+]

@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-jsrun"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Foundation JS runner on boa: op cells (check/apply) and Guardian /v1/run user code in-process, with an instruction budget; the same for host N (native) and host S (Spark cell, wasm32-wasip1)"
+
+[dependencies]
+# The core only (OpRunner, Upstream, wrap_js): an op module (fnd-oprun) needs no policy engine.
+uno-guardian-core = { path = "../uno-guardian-core" }
+# `preserve_order`: an op's `set` keeps the order the op wrote it in, and so does the diff in
+# the journal (its hash covers that order). Every host of ops — host N, the Spark cell, the op
+# cell guest/fnd-oprun — must agree, so the feature is named here, not left to whoever else
+# enables it in a workspace.
+serde_json = { version = "1", features = ["preserve_order"] }
+# `fuzz` is the only switch boa 0.20 has for an instruction budget (ContextBuilder::instructions_remaining).
+boa_engine = { version = "0.20", default-features = false, features = ["fuzz"] }
+
+[dev-dependencies]
+uno-guardian = { path = "../uno-guardian" }

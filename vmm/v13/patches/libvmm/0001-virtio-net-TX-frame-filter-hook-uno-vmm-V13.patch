@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Mon, 19 Oct 2026 18:20:00 +0000
+Subject: [PATCH] virtio-net: TX frame filter hook (uno-vmm V13)
+
+Every frame the guest transmits goes through uno_net_tx_filter(frame, len)
+before an sDDF buffer is taken: the VMM sees the first 64 bytes (Ethernet,
+ARP or IPv4 headers) and the frame's full length, and a false return drops
+the frame (consumed from the virtqueue as if sent). The default definition
+is weak and passes everything, so VMMs without a filter are unchanged.
+uno-vmm's cell VMM (manager/sys/cell_vmm.c, CELL_NET_FILTER) defines it
+with v13/frame_filter.c: the source MAC and IPv4 of SET_GUEST_ADDR.
+
+---
+diff --git a/include/libvmm/virtio/net.h b/include/libvmm/virtio/net.h
+index 96dd379..f678171 100644
+--- a/include/libvmm/virtio/net.h
++++ b/include/libvmm/virtio/net.h
+@@ -250,4 +250,13 @@ bool virtio_pci_net_init(struct virtio_net_device *net_dev, uint16_t pci_bus, ui
+  *
+  * @param virtio device to use
+  */
+-void virtio_net_handle_rx(struct virtio_net_device *dev);
+\ No newline at end of file
++void virtio_net_handle_rx(struct virtio_net_device *dev);
++/**
++ * uno-vmm (V13): the VMM's filter on what the guest transmits. Called for every frame the guest puts
++ * on the TX virtqueue, with the start of the frame (the Ethernet header and the headers behind it, up
++ * to UNO_NET_TX_FILTER_PEEK bytes) and the frame's full length. Return false to drop the frame: it is
++ * consumed from the virtqueue as if sent and never reaches the sDDF network driver. The default
++ * (weak) definition passes everything; a VMM that filters defines its own.
++ */
++#define UNO_NET_TX_FILTER_PEEK 64
++bool uno_net_tx_filter(const void *frame, size_t len);
+diff --git a/src/virtio/net.c b/src/virtio/net.c
+index 299c84c..cfb7ca7 100644
+--- a/src/virtio/net.c
++++ b/src/virtio/net.c
+@@ -194,6 +194,11 @@ void sanitise_packet_for_hw_csum(char *buf, size_t len)
+     }
+ }
+ 
++__attribute__((weak)) bool uno_net_tx_filter(const void *frame, size_t len)
++{
++    return true;
++}
++
+ static void handle_tx_msg(struct virtio_device *dev, uint16_t desc_head, bool *notify_tx_server, bool *respond_to_guest)
+ {
+     struct virtio_net_device *state = device_state(dev);
+@@ -203,6 +208,23 @@ static void handle_tx_msg(struct virtio_device *dev, uint16_t desc_head, bool *n
+         goto fail;
+     }
+ 
++    /* uno-vmm (V13): the frame's headers go through the VMM's filter before an sDDF buffer is taken */
++    {
++        uint64_t total = virtio_desc_chain_payload_len(vq, desc_head);
++        if (total < sizeof(struct virtio_net_hdr_mrg_rxbuf)) {
++            goto fail;
++        }
++        uint64_t frame_len = total - sizeof(struct virtio_net_hdr_mrg_rxbuf);
++        uint8_t peek[UNO_NET_TX_FILTER_PEEK];
++        uint64_t peek_len = frame_len < sizeof(peek) ? frame_len : sizeof(peek);
++        if (!virtio_read_data_from_desc_chain(vq, desc_head, peek_len, sizeof(struct virtio_net_hdr_mrg_rxbuf), (char *)peek)) {
++            goto fail;
++        }
++        if (!uno_net_tx_filter(peek, peek_len)) {
++            goto fail;
++        }
++    }
++
+     net_buff_desc_t sddf_buffer;
+     int error = net_dequeue_free(&state->tx, &sddf_buffer);
+     if (error) {
+-- 
+2.43.0

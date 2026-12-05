@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Thu, 26 Nov 2026 12:37:32 +0100
+Subject: [PATCH] nvme: the device's memory and IRQ from .device_resources, the
+ PCI slot overridable (uno-vmm C)
+
+When the system description gives all seven regions (BAR0, admin SQ/CQ, I/O SQ/CQ, Identify
+buffers, PRP lists) and the IRQ, the driver takes them from .device_resources; else the
+build-time addresses of nvme.h as before (the blk example). On x86 the BAR0 the firmware set is
+checked against the region mapped. NVME_PCI_BUS/DEV/FUNC can come from CFLAGS.
+
+26.11 (A, docs/PCI_WINDOW.md): NVME_PCI_DEV=0xFF (NVME_PCI_ANY) makes the driver find the first
+NVMe class device itself (bus 0, then the buses behind bridges, as the capDL initialiser's
+PCI-window walk does) and accept BAR0 wherever the firmware put it, checking that the window
+mapped holds a controller (CAP, VS); NVME_MSI_VECTOR=0x.. programs the device's MSI (or, lacking it, entry 0 of
+its MSI-X table in BAR0, as QEMU's nvme has) with that CPU vector instead of the INTx pin.
+
+---
+
+diff --git a/drivers/blk/nvme/nvme.c b/drivers/blk/nvme/nvme.c
+--- a/drivers/blk/nvme/nvme.c
++++ b/drivers/blk/nvme/nvme.c
+@@ -42,6 +42,15 @@
+ 
+ nvme_identify_ctrl_t *nvme_identify_ctrl;
+ nvme_identify_ns_t *nvme_identify_ns;
++uintptr_t nvme_identify_ctrl_paddr;
++uintptr_t nvme_identify_ns_paddr;
++uintptr_t nvme_prp_list_vaddr;
++uintptr_t nvme_prp_list_paddr;
++/* the IRQ's channel: .device_resources, else NVME_IRQ */
++microkit_channel nvme_irq_ch = NVME_IRQ;
++/* the controller's PCI address: nvme.h's NVME_PCI_BUS/DEV/FUNC, or (NVME_PCI_DEV == NVME_PCI_ANY) the first device of
++ * the NVMe class found at init (uno-vmm docs/PCI_WINDOW.md) */
++static uint8_t nvme_pci_bus = NVME_PCI_BUS, nvme_pci_dev = NVME_PCI_DEV, nvme_pci_func = NVME_PCI_FUNC;
+ 
+ /* Timed polling used while waiting for controller reset/enable transitions. */
+ #define NVME_CONTROLLER_STATUS_POLL_INTERVAL_MS 10
+@@ -96,6 +105,8 @@
+ 
+ __attribute__((__section__(".device_resources"))) device_resources_t device_resources;
+ __attribute__((__section__(".blk_driver_config"))) blk_driver_config_t blk_config;
++_Static_assert(sizeof(device_resources_t) == 1608, "device_resources_t layout (uno-vmm manager/sys/meta.py packs it)");
++_Static_assert(sizeof(blk_driver_config_t) == 64, "blk_driver_config_t layout (uno-vmm manager/sys/meta.py packs it)");
+ __attribute__((__section__(".timer_client_config"))) timer_client_config_t timer_config;
+ 
+ /* Admin queue max 4096 entries, I/O queue max 65536 entries. [NVMe-2.1 §3.3.3.1] */
+@@ -273,8 +284,8 @@
+         /* PRP2 points to a PRP List stored in the metadata region. */
+         /* hardcoded addresses */
+         /* Each CID gets its own PRP list slot in the PRP region */
+-        uint64_t *prp_list = (uint64_t *)(NVME_PRP_LIST_VADDR + (uint64_t)cid * PRP_LIST_SLOT_SIZE);
+-        uint64_t prp_list_paddr = NVME_PRP_LIST_PADDR + (uint64_t)cid * PRP_LIST_SLOT_SIZE;
++        uint64_t *prp_list = (uint64_t *)(nvme_prp_list_vaddr + (uint64_t)cid * PRP_LIST_SLOT_SIZE);
++        uint64_t prp_list_paddr = nvme_prp_list_paddr + (uint64_t)cid * PRP_LIST_SLOT_SIZE;
+ 
+         /* Fill the PRP List */
+         for (uint16_t i = 1; i < count; i++) {
+@@ -513,7 +524,7 @@
+                               .cdw0 = nvme_build_cdw0((uint16_t)admin_cid, NVME_ADMIN_OP_IDENTIFY, NVME_CDW0_PSDT_PRP),
+                               .nsid = NVME_DEFAULT_NSID,
+                               .cdw10 = NVME_IDENTIFY_CNS_NAMESPACE,
+-                              .dptr1 = NVME_IDENTIFY_NS_PADDR,
++                              .dptr1 = nvme_identify_ns_paddr,
+                           });
+ 
+         state_ctx.state = NVME_STATE_WAIT_IDENTIFY_NS;
+@@ -778,14 +789,14 @@
+                               .cdw0 = nvme_build_cdw0((uint16_t)admin_cid, NVME_ADMIN_OP_IDENTIFY, NVME_CDW0_PSDT_PRP),
+                               .cdw10 = NVME_IDENTIFY_CNS_CONTROLLER,
+                               .dptr2 = 0,
+-                              .dptr1 = NVME_IDENTIFY_CTRL_PADDR, /* Data region for identify - hardcoded */
++                              .dptr1 = nvme_identify_ctrl_paddr,
+                           });
+ 
+         state_ctx.state = NVME_STATE_WAIT_IDENTIFY_CTRL;
+         LOG_NVME("Submitted Identify Controller, waiting for completion\n");
+ 
+         // Acknowledge any pending IRQ from controller ready
+-        sddf_irq_ack(NVME_IRQ);
++        sddf_irq_ack(nvme_irq_ch);
+         break;
+ 
+     default:
+@@ -842,6 +853,123 @@
+     nvme_poll_controller_status();
+ }
+ 
++#if defined(CONFIG_ARCH_X86_64)
++/*
++ * uno-vmm (docs/PCI_WINDOW.md): the first device of a class (0xBBSSPP) the way the capDL initialiser walks for a
++ * PCI window (manager/patches/rust-sel4/0002-capdl-pci-window.patch): bus 0 device by device, function by function,
++ * then the secondary buses of the PCI-PCI bridges met, in that order; an I/O BAR0 does not count. Both walks must
++ * land on the same device: change one, change the other (usb/xhci.c has the third copy).
++ */
++static bool pci_find_class(uint32_t cls, uint8_t *bus_out, uint8_t *dev_out, uint8_t *fn_out)
++{
++    uint8_t buses[32] = { 0 };
++    unsigned n = 1;
++    for (unsigned i = 0; i < n; i++) {
++        uint8_t bus = buses[i];
++        for (int dev = 0; dev < 32; dev++) {
++            if (pci_config_read_32(bus, dev, 0, NVME_PCIE_CFG_OFFSET_ID) == 0xFFFFFFFF) {
++                continue;
++            }
++            int nfunc = (pci_config_read_32(bus, dev, 0, 0x0C) & 0x800000) ? 8 : 1;
++            for (int fn = 0; fn < nfunc; fn++) {
++                if (pci_config_read_32(bus, dev, fn, NVME_PCIE_CFG_OFFSET_ID) == 0xFFFFFFFF) {
++                    continue;
++                }
++                if (pci_config_read_32(bus, dev, fn, 0x08) >> 8 == cls) {
++                    if (pci_config_read_32(bus, dev, fn, NVME_PCIE_CFG_OFFSET_BAR0) & 1) {
++                        continue;
++                    }
++                    *bus_out = bus;
++                    *dev_out = dev;
++                    *fn_out = fn;
++                    return true;
++                }
++                if (((pci_config_read_32(bus, dev, fn, 0x0C) >> 16) & 0x7F) == 1 && n < sizeof buses) {
++                    uint8_t sec = (pci_config_read_32(bus, dev, fn, 0x18) >> 8) & 0xFF;
++                    bool seen = sec == 0;
++                    for (unsigned k = 0; k < n; k++) {
++                        seen |= buses[k] == sec;
++                    }
++                    if (!seen) {
++                        buses[n++] = sec;
++                    }
++                }
++            }
++        }
++    }
++    return false;
++}
++
++#ifdef NVME_MSI_VECTOR
++/* uno-vmm: one message-signalled interrupt to CPU 0's local APIC with the vector the system description gave
++ * the IRQ (NVME_MSI_VECTOR, from CFLAGS), INTx disabled. MSI (capability 0x05) when the controller has it,
++ * else MSI-X (0x11) with entry 0 of its table, which must lie in BAR0 within the bar0_size bytes mapped at
++ * nvme_controller (QEMU's nvme has MSI-X only, table in BAR0; laptop controllers: both or MSI-X).
++ * Returns false when the controller has neither, or its MSI-X table is out of reach. */
++static bool pci_msi_enable(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t vector, size_t bar0_size)
++{
++    uint32_t status = pci_config_read_32(bus, dev, fn, NVME_PCIE_CFG_OFFSET_COMMAND);
++    if (!(status & (1u << 20))) {   /* status bit 4: a capabilities list */
++        LOG_NVME_ERR("the controller has no PCI capabilities list: neither MSI nor MSI-X\n");
++        return false;
++    }
++    uint8_t msix = 0;
++    uint8_t ptr = pci_config_read_32(bus, dev, fn, 0x34) & 0xFC;
++    for (int i = 0; ptr && i < 48; i++) {
++        uint32_t hdr = pci_config_read_32(bus, dev, fn, ptr);
++        if ((hdr & 0xFF) == 0x05) {
++            uint32_t ctl = hdr >> 16;
++            bool a64 = ctl & (1u << 7);
++            pci_config_write_32(bus, dev, fn, ptr + 4, 0xFEE00000u);
++            if (a64) {
++                pci_config_write_32(bus, dev, fn, ptr + 8, 0);
++                pci_config_write_32(bus, dev, fn, ptr + 12, vector);
++            } else {
++                pci_config_write_32(bus, dev, fn, ptr + 8, vector);
++            }
++            ctl = (ctl & ~(7u << 4)) | 1u;   /* one message, enable */
++            pci_config_write_32(bus, dev, fn, ptr, (hdr & 0xFFFF) | (ctl << 16));
++            uint32_t cmd = pci_config_read_32(bus, dev, fn, NVME_PCIE_CFG_OFFSET_COMMAND);
++            pci_config_write_32(bus, dev, fn, NVME_PCIE_CFG_OFFSET_COMMAND, cmd | (1u << 10));   /* INTx disable */
++            LOG_NVME_WINDOW("MSI enabled: vector 0x%02x (capability at 0x%02x, %s)\n", vector, ptr, a64 ? "64-bit" : "32-bit");
++            return true;
++        }
++        if ((hdr & 0xFF) == 0x11 && !msix) {
++            msix = ptr;
++        }
++        ptr = (hdr >> 8) & 0xFC;
++    }
++    if (!msix) {
++        LOG_NVME_ERR("the controller has neither an MSI nor an MSI-X capability: build without NVME_MSI_VECTOR (INTx)\n");
++        return false;
++    }
++    uint32_t hdr = pci_config_read_32(bus, dev, fn, msix);
++    uint32_t table = pci_config_read_32(bus, dev, fn, msix + 4);
++    uint8_t bir = table & 7;
++    uint32_t off = table & ~7u;
++    if (bir != 0 || (size_t)off + 16 > bar0_size) {
++        LOG_NVME_ERR("MSI-X table in BAR%u at offset %x, but only BAR0's first %lx bytes are mapped: unreachable\n", bir,
++                     off, (unsigned long)bar0_size);
++        return false;
++    }
++    volatile uint32_t *entry = (volatile uint32_t *)((uintptr_t)nvme_controller + off);
++    entry[3] = 1;             /* mask entry 0 while writing it */
++    entry[0] = 0xFEE00000u;   /* local APIC of CPU 0, physical destination */
++    entry[1] = 0;
++    entry[2] = vector;
++    entry[3] = 0;             /* unmask */
++    uint32_t ctl = (hdr >> 16) | (1u << 15);   /* MSI-X enable */
++    ctl &= ~(1u << 14);                        /* function mask off */
++    pci_config_write_32(bus, dev, fn, msix, (hdr & 0xFFFF) | (ctl << 16));
++    uint32_t cmd = pci_config_read_32(bus, dev, fn, NVME_PCIE_CFG_OFFSET_COMMAND);
++    pci_config_write_32(bus, dev, fn, NVME_PCIE_CFG_OFFSET_COMMAND, cmd | (1u << 10));   /* INTx disable */
++    LOG_NVME_WINDOW("MSI-X enabled: vector 0x%02x (capability at 0x%02x, table entry 0 at BAR0+%x of %u)\n", vector, msix,
++                    off, ((hdr >> 16) & 0x7FF) + 1);
++    return true;
++}
++#endif
++#endif /* CONFIG_ARCH_X86_64 */
++
+ void init(void)
+ {
+     LOG_NVME("Initializing NVMe Driver...\n");
+@@ -851,55 +979,147 @@
+     assert(blk_config_check_magic(&blk_config));
+     assert(timer_config_check_magic(&timer_config));
+ 
++    /*
++     * Where the controller and the driver's DMA memory are: .device_resources when the system description
++     * gives all NVME_RES_REGIONS of them and the IRQ (uno-vmm's manager stand), else the build-time addresses
++     * of nvme.h (sDDF's blk example). bar0_paddr is what BAR0 must hold; 0 = not known here.
++     */
++    uintptr_t bar0_paddr = 0;
++    size_t bar0_size UNUSED = 0x2000;   /* the registers mapped at nvme_controller: at least CAP..doorbells */
++    if (device_resources.num_regions >= NVME_RES_REGIONS && device_resources.num_irqs >= 1) {
++        device_region_resource_t *r = device_resources.regions;
++        assert(r[NVME_RES_BAR0].region.size >= 0x2000);
++        assert(r[NVME_RES_ADMIN_SQ].region.size >= NVME_ASQ_REGION_SIZE);
++        assert(r[NVME_RES_ADMIN_CQ].region.size >= NVME_ACQ_REGION_SIZE);
++        assert(r[NVME_RES_IO_SQ].region.size >= NVME_IO_SQ_REGION_SIZE);
++        assert(r[NVME_RES_IO_CQ].region.size >= NVME_IO_CQ_REGION_SIZE);
++        assert(r[NVME_RES_IDENTIFY].region.size >= 2 * NVME_IDENTIFY_BUFFER_BYTES);
++        assert(r[NVME_RES_PRP_LIST].region.size >= PRP_LIST_REGION_SIZE);
++        nvme_controller = (void *)r[NVME_RES_BAR0].region.vaddr;
++        bar0_paddr = r[NVME_RES_BAR0].io_addr;
++        bar0_size = r[NVME_RES_BAR0].region.size;
++        nvme_asq_region = (void *)r[NVME_RES_ADMIN_SQ].region.vaddr;
++        nvme_asq_region_paddr = r[NVME_RES_ADMIN_SQ].io_addr;
++        nvme_acq_region = (void *)r[NVME_RES_ADMIN_CQ].region.vaddr;
++        nvme_acq_region_paddr = r[NVME_RES_ADMIN_CQ].io_addr;
++        nvme_io_sq_region = (void *)r[NVME_RES_IO_SQ].region.vaddr;
++        nvme_io_sq_region_paddr = r[NVME_RES_IO_SQ].io_addr;
++        nvme_io_cq_region = (void *)r[NVME_RES_IO_CQ].region.vaddr;
++        nvme_io_cq_region_paddr = r[NVME_RES_IO_CQ].io_addr;
++        nvme_identify_ctrl = (void *)r[NVME_RES_IDENTIFY].region.vaddr;
++        nvme_identify_ctrl_paddr = r[NVME_RES_IDENTIFY].io_addr;
++        nvme_identify_ns = (void *)((uintptr_t)r[NVME_RES_IDENTIFY].region.vaddr + NVME_IDENTIFY_BUFFER_BYTES);
++        nvme_identify_ns_paddr = r[NVME_RES_IDENTIFY].io_addr + NVME_IDENTIFY_BUFFER_BYTES;
++        nvme_prp_list_vaddr = (uintptr_t)r[NVME_RES_PRP_LIST].region.vaddr;
++        nvme_prp_list_paddr = r[NVME_RES_PRP_LIST].io_addr;
++        nvme_irq_ch = device_resources.irqs[0].id;
++        LOG_NVME("resources from .device_resources: BAR0 %p (paddr %lx), IRQ channel %u\n", nvme_controller,
++                 (unsigned long)bar0_paddr, nvme_irq_ch);
++    } else {
++        nvme_controller = (void *)NVME_CONTROLLER_VADDR;
++        nvme_asq_region = (void *)NVME_ASQ_VADDR;
++        nvme_asq_region_paddr = NVME_ASQ_PADDR;
++        nvme_acq_region = (void *)NVME_ACQ_VADDR;
++        nvme_acq_region_paddr = NVME_ACQ_PADDR;
++        nvme_io_sq_region = (void *)NVME_IO_SQ_VADDR;
++        nvme_io_sq_region_paddr = NVME_IO_SQ_PADDR;
++        nvme_io_cq_region = (void *)NVME_IO_CQ_VADDR;
++        nvme_io_cq_region_paddr = NVME_IO_CQ_PADDR;
++        nvme_identify_ctrl = (void *)NVME_IDENTIFY_CTRL_VADDR;
++        nvme_identify_ctrl_paddr = NVME_IDENTIFY_CTRL_PADDR;
++        nvme_identify_ns = (void *)NVME_IDENTIFY_NS_VADDR;
++        nvme_identify_ns_paddr = NVME_IDENTIFY_NS_PADDR;
++        nvme_prp_list_vaddr = NVME_PRP_LIST_VADDR;
++        nvme_prp_list_paddr = NVME_PRP_LIST_PADDR;
++        nvme_irq_ch = NVME_IRQ;
++#if !defined(CONFIG_ARCH_X86_64)
++        bar0_paddr = NVME_CONTROLLER_PADDR;
++#endif
++    }
++
+ #if !defined(CONFIG_ARCH_X86_64)
+     /*
+      * ARM/RISC-V: need to program PCI BARs ourselves.
+      * NVMe Memory Register Base Address is a 64-bit BAR [NVMe-PCIe-1.1 §3.8.1].
+      * MLBAR/BAR0 (0x10) = lower 32 bits, MUBAR/BAR1 (0x14) = upper 32 bits.
+      */
+-    pci_config_write_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_BAR0,
+-                        (uint32_t)NVME_CONTROLLER_PADDR);
+-    pci_config_write_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_BAR1,
+-                        (uint32_t)((uintptr_t)NVME_CONTROLLER_PADDR >> 32));
++    pci_config_write_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_BAR0, (uint32_t)bar0_paddr);
++    pci_config_write_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_BAR1,
++                        (uint32_t)((uintptr_t)bar0_paddr >> 32));
++#endif
++
++#if defined(CONFIG_ARCH_X86_64)
++    /*
++     * uno-vmm (docs/PCI_WINDOW.md): with NVME_PCI_DEV == NVME_PCI_ANY the controller is the first NVMe class device
++     * on the bus, and BAR0 in .device_resources is the placeholder of a window the capDL initialiser moved to that
++     * device's BAR0: the registers read below say whether it did.
++     */
++    bool pci_window = NVME_PCI_DEV == NVME_PCI_ANY;
++    if (pci_window) {
++        if (!pci_find_class(0x010802, &nvme_pci_bus, &nvme_pci_dev, &nvme_pci_func)) {
++            LOG_NVME_ERR("no NVMe controller (class 01:08:02) on the PCI bus\n");
++            assert(false);
++            return;
++        }
++        LOG_NVME_WINDOW("NVMe controller at %02x:%02x.%x (the first of its class); BAR0 window placeholder %lx\n", nvme_pci_bus,
++                 nvme_pci_dev, nvme_pci_func, (unsigned long)bar0_paddr);
++    }
++#else
++    const bool pci_window = false;
+ #endif
+ 
+     /* Check device presence first */
+-    uint32_t vid_did UNUSED = pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_ID);
++    uint32_t vid_did UNUSED = pci_config_read_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_ID);
+     LOG_NVME("VendorID:DeviceID = %08x\n", vid_did);
+ 
+-    uint32_t bar0 UNUSED = pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_BAR0);
+-    LOG_NVME("NVMe PCI BAR0 readback: %08x\n", bar0);
++    uint32_t bar0 = pci_config_read_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_BAR0);
++    uint32_t bar1 = pci_config_read_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_BAR1);
++    LOG_NVME("NVMe PCI BAR0 readback: %08x (BAR1 %08x)\n", bar0, bar1);
++    /* The 64-bit memory BAR [NVMe-PCIe-1.1 §3.8.1]: bits 3:0 are type and prefetch flags. */
++    uintptr_t bar0_is = ((uintptr_t)bar1 << 32) | (bar0 & ~(uint32_t)0xF);
++    if (pci_window) {
++        if (bar0_is == 0 || (bar0_is & 0xFFF) != 0) {
++            LOG_NVME_ERR("BAR0 of %02x:%02x.%x is %lx: unassigned by the firmware, nothing to map\n", nvme_pci_bus,
++                         nvme_pci_dev, nvme_pci_func, (unsigned long)bar0_is);
++            assert(false);
++            return;
++        }
++        /* what the window holds must be an NVMe controller's registers: CAP not all ones, VS 1.0 or later; else
++         * the initialiser left the frames at the placeholder (its "uno: nvme window" line says so) */
++        uint64_t cap = nvme_controller->cap;
++        uint32_t vs = nvme_controller->vs;
++        if (cap == ~0ull || vs < 0x10000 || vs == 0xFFFFFFFF) {
++            LOG_NVME_ERR("the window at %lx holds no NVMe controller (CAP %lx, VS %x): the initialiser's 'uno: nvme window' line "
++                         "says where it went\n", (unsigned long)bar0_paddr, (unsigned long)cap, vs);
++            assert(false);
++            return;
++        }
++        LOG_NVME_WINDOW("PCI window: the registers are mapped from BAR0 %lx (VS %x)\n", (unsigned long)bar0_is, vs);
++    } else if (bar0_paddr != 0 && bar0_is != bar0_paddr) {
++        LOG_NVME_ERR("BAR0 of %02x:%02x.%x is %lx, the system description maps %lx: give it the device's address\n",
++                     nvme_pci_bus, nvme_pci_dev, nvme_pci_func, (unsigned long)bar0_is, (unsigned long)bar0_paddr);
++        assert(false);
++        return;
++    }
+ 
+     /* Enable Bus Master and Memory Space */
+-    uint32_t cmd = pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_COMMAND);
+-    pci_config_write_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_COMMAND,
++    uint32_t cmd = pci_config_read_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_COMMAND);
++    pci_config_write_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_COMMAND,
+                         cmd | NVME_PCI_CMD_MEMORY_SPACE | NVME_PCI_CMD_BUS_MASTER);
+     LOG_NVME("PCI Command Register: %08x\n",
+-             pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_COMMAND));
++             pci_config_read_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_COMMAND));
+ 
+     /* Check Interrupt Configuration */
+-    uint32_t intr_info = pci_config_read_32(NVME_PCI_BUS, NVME_PCI_DEV, NVME_PCI_FUNC, NVME_PCIE_CFG_OFFSET_INTR_INFO);
++    uint32_t intr_info = pci_config_read_32(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_PCIE_CFG_OFFSET_INTR_INFO);
+     uint8_t intr_line UNUSED = intr_info & NVME_PCIE_INTR_LINE_MASK;
+     uint8_t intr_pin UNUSED = (intr_info & NVME_PCIE_INTR_PIN_MASK) >> NVME_PCIE_INTR_PIN_SHIFT;
+     LOG_NVME("PCI Interrupt Line: %d, Pin: %d\n", intr_line, intr_pin);
+-
+-    /* Map Controller and Metadata - x86 uses hardcoded addresses */
+-    nvme_controller = (void *)NVME_CONTROLLER_VADDR;
+-
+-    nvme_asq_region = (void *)NVME_ASQ_VADDR;
+-    nvme_asq_region_paddr = NVME_ASQ_PADDR;
+-
+-    nvme_acq_region = (void *)NVME_ACQ_VADDR;
+-    nvme_acq_region_paddr = NVME_ACQ_PADDR;
+-
+-    nvme_io_sq_region = (void *)NVME_IO_SQ_VADDR;
+-    nvme_io_sq_region_paddr = NVME_IO_SQ_PADDR;
+-
+-    nvme_io_cq_region = (void *)NVME_IO_CQ_VADDR;
+-    nvme_io_cq_region_paddr = NVME_IO_CQ_PADDR;
+-
+-    nvme_identify_ctrl = (void *)NVME_IDENTIFY_CTRL_VADDR;
+-    nvme_identify_ns = (void *)NVME_IDENTIFY_NS_VADDR;
++#if defined(CONFIG_ARCH_X86_64) && defined(NVME_MSI_VECTOR)
++    if (!pci_msi_enable(nvme_pci_bus, nvme_pci_dev, nvme_pci_func, NVME_MSI_VECTOR, bar0_size)) {
++        assert(false);
++        return;
++    }
++#endif
+ 
+     /* Initialise CID allocator */
+     ialloc_init(&cid_ialloc, cid_ialloc_idxlist, MAX_PENDING_REQS + 1U);
+@@ -910,7 +1130,7 @@
+ 
+ void notified(microkit_channel ch)
+ {
+-    if (ch == NVME_IRQ) {
++    if (ch == nvme_irq_ch) {
+         /* Guard against early IRQ delivery before admin queues are initialised. */
+         if (state_ctx.state > NVME_STATE_WAIT_READY) {
+             handle_irq();
+diff --git a/drivers/blk/nvme/nvme.h b/drivers/blk/nvme/nvme.h
+--- a/drivers/blk/nvme/nvme.h
++++ b/drivers/blk/nvme/nvme.h
+@@ -28,6 +28,8 @@
+ 
+ // clang-format off
+ #define LOG_NVME_ERR(...) do{ sddf_dprintf("NVME|ERROR: "); sddf_dprintf(__VA_ARGS__); }while(0)
++/* uno-vmm: the lines of the PCI window and the MSI (docs/PCI_WINDOW.md), printed in every build: the stand's steps read them */
++#define LOG_NVME_WINDOW(...) do{ sddf_dprintf("NVME|"); sddf_dprintf(__VA_ARGS__); }while(0)
+ // clang-format on
+ 
+ /* ═══════════════════════════════════════════════════════════════════════
+@@ -386,9 +388,32 @@
+  * FUTURE: Get these from PCIe enumeration
+  */
+ 
++#ifndef NVME_PCI_BUS
+ #define NVME_PCI_BUS 0
++#endif
++#ifndef NVME_PCI_DEV
+ #define NVME_PCI_DEV 4
++#endif
++#ifndef NVME_PCI_FUNC
+ #define NVME_PCI_FUNC 0
++#endif
++/* uno-vmm (docs/PCI_WINDOW.md): -DNVME_PCI_DEV=NVME_PCI_ANY: the first NVMe class device on the bus, found at init
++ * (x86 only); BAR0 in .device_resources is then the placeholder of the capDL initialiser's window */
++#define NVME_PCI_ANY 0xFF
++
++/*
++ * uno-vmm: the system description can give the device's memory and IRQ in .device_resources instead of the
++ * build-time addresses below: NVME_RES_REGIONS regions in this order and one IRQ (its channel id). The driver
++ * takes them when they are all there, else the addresses below (sDDF's own blk example).
++ */
++#define NVME_RES_BAR0        0
++#define NVME_RES_ADMIN_SQ    1
++#define NVME_RES_ADMIN_CQ    2
++#define NVME_RES_IO_SQ       3
++#define NVME_RES_IO_CQ       4
++#define NVME_RES_IDENTIFY    5
++#define NVME_RES_PRP_LIST    6
++#define NVME_RES_REGIONS     7
+ 
+ /* Memory Region Virtual Addresses */
+ #define NVME_CONTROLLER_VADDR 0x20000000
+-- 
+2.43.0
+

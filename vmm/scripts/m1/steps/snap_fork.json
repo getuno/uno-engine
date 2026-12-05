@@ -1,0 +1,12 @@
+[
+ {"name": "c5 fork 1: the source saves its state alone, the child starts from it over the shared RAM with its own MAC, both continue", "expect": "(?s)vmm\\|INFO: UNO_F5 FORK SAVE seq=\\d+: the state alone \\(\\d+ KiB, no RAM: shared with the child\\)(?=.*?vmm\\|INFO: UNO_F5 FORK RESTORE seq=\\d+: [^\\n]* MiB of the source's RAM \\(shared, read-only; [^\\n]*MAC 02:00:00:51:05:[0-9a-f]{2})(?=.*?vmm\\|INFO: UNO_F5 CONTINUED source )(?=.*?vmm\\|INFO: UNO_F5 CONTINUED child )", "timeout": 600},
+ {"name": "c5 fork 1: both guests count on, each its own RAM", "expect": "(?s)vmm\\|INFO: UNO_F5 BEATS (source|child) [^\\n]*(?=.*?UNO_F5 BEATS (?!\\1)(source|child) )", "timeout": 300},
+ {"name": "c5 fork 1: the child is destroyed", "expect": "CTL\\|INFO: c5 fork 1: the child is destroyed first", "timeout": 600},
+ {"name": "c5 fork 1: the source counts on alone", "expect": "vmm\\|INFO: UNO_F5 BEATS source ", "timeout": 300},
+ {"name": "c5 fork 1: checked", "expect": "CTL\\|TEST c5 fork: FORK of the running guest: the child runs from its state over the shared RAM, both run on; DESTROY of the child, the source runs on, the pool as before: PASS", "timeout": 300},
+ {"name": "c5 fork 2: the source saves its state alone, the child starts from it over the shared RAM with its own MAC, both continue", "expect": "(?s)vmm\\|INFO: UNO_F5 FORK SAVE seq=\\d+: the state alone \\(\\d+ KiB, no RAM: shared with the child\\)(?=.*?vmm\\|INFO: UNO_F5 FORK RESTORE seq=\\d+: [^\\n]* MiB of the source's RAM \\(shared, read-only; [^\\n]*MAC 02:00:00:51:05:[0-9a-f]{2})(?=.*?vmm\\|INFO: UNO_F5 CONTINUED source )(?=.*?vmm\\|INFO: UNO_F5 CONTINUED child )", "timeout": 600},
+ {"name": "c5 fork 2: both guests count on, each its own RAM", "expect": "(?s)vmm\\|INFO: UNO_F5 BEATS (source|child) [^\\n]*(?=.*?UNO_F5 BEATS (?!\\1)(source|child) )", "timeout": 300},
+ {"name": "c5 fork 2: the source is destroyed", "expect": "CTL\\|INFO: c5 fork 2: the source is destroyed first", "timeout": 600},
+ {"name": "c5 fork 2: the child counts on alone", "expect": "vmm\\|INFO: UNO_F5 BEATS child ", "timeout": 300},
+ {"name": "c5 fork 2: checked", "expect": "CTL\\|TEST c5 fork: FORK again: both run on; DESTROY of the source, the child runs on: PASS", "timeout": 300}
+]

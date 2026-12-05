@@ -1,0 +1,31 @@
+From 4e3a73766ef20d1e46a00feb63595e017e575cd8 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 21:30:00 +0000
+Subject: [PATCH] virtio-mem: the build may allow more blocks (uno-vmm B3)
+
+VIRTIO_MEM_MAX_BLOCKS (1024) only if the build does not define it: the B3 VMM cell offers up to
+16 GiB in blocks of 2 MiB (8192 blocks, 8704 with the rounding of the region). The bitmaps of the
+device and of its saved state grow with it (8 bytes per 64 blocks).
+---
+ include/libvmm/virtio/mem.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/include/libvmm/virtio/mem.h b/include/libvmm/virtio/mem.h
+index 7d10ccf..47d0121 100644
+--- a/include/libvmm/virtio/mem.h
++++ b/include/libvmm/virtio/mem.h
+@@ -73,7 +73,11 @@ _Static_assert(sizeof(struct virtio_mem_config) == 56, "virtio_mem_config");
+ _Static_assert(sizeof(struct virtio_mem_req) == 24, "virtio_mem_req");
+ _Static_assert(sizeof(struct virtio_mem_resp) == 10, "virtio_mem_resp");
+ 
++/* Most blocks of a device region; the build may allow more (uno-vmm B3: 8704 blocks of 2 MiB = 17 GiB,
++ * manager/sys/cell_mem.mk). */
++#ifndef VIRTIO_MEM_MAX_BLOCKS
+ #define VIRTIO_MEM_MAX_BLOCKS 1024
++#endif
+ 
+ struct virtio_mem_device;
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,12 @@
+{
+  "tables": {
+    "accounts": { "invariants": ["required owner", "required balance", "balance >= 0"] }
+  },
+  "ops": {
+    "transfer": {
+      "reads":  ["accounts/{from}", "accounts/{to}"],
+      "writes": ["accounts/{from}.balance", "accounts/{to}.balance"],
+      "lang":   "js"
+    }
+  }
+}

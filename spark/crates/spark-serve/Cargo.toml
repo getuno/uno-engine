@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-serve"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Spark preview front (no seL4): HTTP behind the node's TLS proxy, control API with tokens, apps in the in-process cell of spark-gw, state on disk, limits, usage JSONL (docs/PREVIEW.md)"
+
+[[bin]]
+name = "spark-serve"
+path = "src/main.rs"
+
+[dependencies]
+spark-gw = { path = "../spark-gw" }
+uno-timers = { path = "../uno-timers" }
+spark-core = { path = "../spark-core", features = ["wasmtime", "component"] }
+spark-proto = { path = "../spark-proto", features = ["std"] }
+spark-manifest = { path = "../spark-manifest" }
+# The wasm path of the built-in builder (deploy check + pinned compiler + signature) until the
+# preview builder (crates/spark-builder) is wired in.
+spark-deploy = { path = "../spark-deploy", default-features = false }
+spark-signer = { path = "../spark-signer" }
+spark-builder = { path = "../spark-builder" }
+# `spark-serve owners` (src/owners.rs, GAPS D2): the guardian's list of ownerless spaces and the
+# proposal rule, shared with the guardian.
+uno-guardian-core = { path = "../uno-guardian-core", features = ["std"] }
+# Spaces declared in a deploy's manifest (src/spaces.rs, GAPS D2): the space-name rule, and
+# `spaces.json` read from the uploaded .tar.gz (as the builder reads the archive).
+uno-space = { path = "../uno-space" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# POST /v1/run: a .wasm and a request body sent inline in JSON.
+base64 = "0.22"
+# Clean exit IP (src/exit.rs): the fixed routes file of the dev front.
+url = "2"
+# SPARK_AUTH=uno: the console check of Uno tokens (src/uno.rs), as spark-gw's console client.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+libc = "0.2"
+# HTTP/1.1 server: hyper (the HTTP implementation under most of the Rust ecosystem's servers)
+# on tokio. Header read timeout, keep-alive and graceful shutdown come with it; body limits,
+# connection limits and per-connection deadlines are ours (src/http.rs).
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "http1"] }
+http-body-util = "0.1"
+bytes = "1"
+# DEV builder only (feature `dev-builder`): compiles a .wasm/.wat in-process and signs with the
+# suites' TEST key. Never in a preview build.
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std", "cranelift"], optional = true }
+wat = { version = "~1.258", optional = true }
+
+[features]
+default = []
+dev-builder = ["dep:wasmtime", "dep:wat"]
+
+[dev-dependencies]
+wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std", "cranelift"] }
+wat = "~1.258"
+# The spare cells' tests: a remote cell system (the native model) in a thread of the test.
+spark-cell-sim = { path = "../spark-cell-sim" }
+# The owners tool's tests: a guardian in the test (src/owners.rs).
+uno-guardian-link = { path = "../uno-guardian-link" }
+# The model behind the authenticated link (keys, streams): the test makes both ends' keys.
+spark-link = { path = "../spark-link", features = ["std"] }

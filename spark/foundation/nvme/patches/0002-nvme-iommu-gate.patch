@@ -1,0 +1,111 @@
+Uno Foundation, patch 0002 (on 0001): the IOMMU gate for the NVMe driver.
+
+Before it touches the controller the driver reads the capDL initialiser's 16-byte record (region with
+prefill_bootinfo="x86_iommu_status" in the patched SDK of cells/scripts/make-sdk.sh; its address comes in
+the config section). VT-d on (3..6 table levels, at least one IO address space): one line and on it goes.
+Otherwise it says why nothing confines the device's DMA and does not start - no reset, no Bus Master -
+unless the image carries FND_NVME_ALLOW_NO_IOMMU (DEVELOPMENT ONLY: `make IOMMU=0`). An image without
+the record (upstream SDK) is treated the same way: without the flag the driver does not start.
+iommu_status.h is a copy of netlog/iommu_status.h.
+
+--- /dev/null
++++ b/drivers/blk/nvme/iommu_status.h
+@@ -0,0 +1,51 @@
++/* Uno Spark / Uno Foundation: is the IOMMU really on? (a copy of netlog/iommu_status.h)
++ *
++ * seL4 drops the IOMMU silently when the machine's DMAR table has something it does not handle (an RMRR
++ * above 4 GiB, a device scope that is not a PCI endpoint, too many units, ...) or when it is started with
++ * disable_iommu: the kernel then runs as if the machine had none, the IOSpace master cap is a null cap and
++ * bootinfo.numIOPTLevels is 0. A PCI device given to a protection domain is then confined by nothing: its
++ * DMA goes to physical addresses.
++ *
++ * Only the initial task sees the kernel's boot info, so the capDL initialiser writes what it saw into a
++ * 16-byte record (cells/patches/rust-sel4-capdl-iommu-status.patch), and a memory region with
++ * prefill_bootinfo="x86_iommu_status" (cells/patches/microkit-2.3.1-iommu-status.patch) carries it to
++ * the protection domains that map it read-only:
++ *
++ *   bytes 0..8    "SPKIOMMU"
++ *   bytes 8..12   the kernel's number of IOMMU page-table levels, little-endian; 0 = no IOMMU
++ *   bytes 12..16  how many IO address spaces the system description has
++ *
++ * With levels > 0 the initialiser has mapped every IO address space before it started any thread (an
++ * error there stops it); with 0 it has set up none and a system that maps this record is started so that
++ * it can say what is wrong and refuse to use its devices. A page the initialiser did not fill reads as
++ * zeros: "off". */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++struct iommu_status {
++    bool record;      /* the initialiser's record is there */
++    uint32_t levels;  /* 0: the kernel runs without an IOMMU */
++    uint32_t spaces;
++};
++
++static inline struct iommu_status iommu_status_read(uintptr_t base)
++{
++    static const uint8_t magic[8] = { 'S', 'P', 'K', 'I', 'O', 'M', 'M', 'U' };
++    const volatile uint8_t *p = (const volatile uint8_t *)base;
++    struct iommu_status s = { .record = true, .levels = 0, .spaces = 0 };
++    for (int i = 0; i < 8; i++) if (p[i] != magic[i]) s.record = false;
++    if (!s.record) return s;
++    for (int i = 3; i >= 0; i--) {
++        s.levels = s.levels << 8 | p[8 + i];
++        s.spaces = s.spaces << 8 | p[12 + i];
++    }
++    return s;
++}
++
++/* On = the kernel translates DMA with tables of a depth the initialiser can build (3..6 levels), and this
++ * system has at least one IO address space, i.e. its device was given one. Anything else is "off". */
++static inline bool iommu_status_on(const struct iommu_status *s)
++{
++    return s->record && s->levels >= 3 && s->levels <= 6 && s->spaces >= 1;
++}
+--- a/drivers/blk/nvme/nvme.c
++++ b/drivers/blk/nvme/nvme.c
+@@ -17,6 +17,7 @@
+ #include "nvme.h"
+ #include "nvme_queue.h"
+ #include "fnd_config.h"
++#include "iommu_status.h"
+ 
+ //#define DEBUG_DRIVER
+ #ifdef DEBUG_DRIVER
+@@ -921,6 +922,36 @@
+         return;
+     }
+     uint8_t bus = fnd_cfg.pci_bus, dev = fnd_cfg.pci_dev, func = fnd_cfg.pci_func;
++    /* Is anything confining the device's DMA? The initialiser's record (patched SDK).
++     * Nothing below touches the device unless VT-d is on or the image says, in writing, that it may. */
++    if (fnd_cfg.iommu_status_vaddr) {
++        struct iommu_status st = iommu_status_read(fnd_cfg.iommu_status_vaddr);
++        if (iommu_status_on(&st)) {
++            LOG_FND("IOMMU on: %u-level VT-d tables, %u device address space(s) set up before start\n", st.levels,
++                    st.spaces);
++        } else {
++            if (!st.record) {
++                LOG_FND("IOMMU IS OFF: no status record at %#lx (the initialiser did not fill the page)\n",
++                        fnd_cfg.iommu_status_vaddr);
++            } else {
++                LOG_FND("IOMMU IS OFF: the kernel runs without VT-d or this NVMe has no IO address space (boot record: "
++                        "%u table levels, %u address space(s))\n", st.levels, st.spaces);
++            }
++            LOG_FND("nothing confines the DMA of NVMe %02x:%02x.%x\n", bus, dev, func);
++            if (!(fnd_cfg.flags & FND_NVME_ALLOW_NO_IOMMU)) {
++                LOG_FND("the NVMe is NOT started (no disk for this system): not starting\n");
++                return;
++            }
++            LOG_FND("built with FND_NVME_ALLOW_NO_IOMMU (DEVELOPMENT ONLY): starting anyway\n");
++        }
++    } else {
++        LOG_FND("no IOMMU status record in this image (upstream SDK): cannot tell whether VT-d confines the device\n");
++        if (!(fnd_cfg.flags & FND_NVME_ALLOW_NO_IOMMU)) {
++            LOG_FND("the NVMe is NOT started without that record: not starting\n");
++            return;
++        }
++        LOG_FND("built with FND_NVME_ALLOW_NO_IOMMU (DEVELOPMENT ONLY): starting anyway\n");
++    }
+     if (fnd_cfg.pci_scan) {
+         /* Find the controller by class code instead of trusting the configured address blindly. */
+         struct fnd_pci_dev found;

@@ -1,0 +1,54 @@
+From a800730b1e688e5a3bedac71050e037d2778b94a Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Fri, 9 Oct 2026 05:45:00 +0000
+Subject: [PATCH] x86/EPT,NPT: flush cached guest translations when an EPT/NPT
+ root is deleted
+
+Deleting the last capability of an EPT PML4 (the root of a guest's nested
+page tables) only removed it from its ASID pool. The frames mapped under it
+are not unmapped by that (their capabilities stay "mapped"; a later unmap
+finds no root and flushes nothing), so the translations the guest had cached
+stayed in the TLB. They became usable again as soon as a new root was
+retyped at the same physical address and set as the VCPU's root:
+ - SVM: the kernel picks a new hardware ASID only when nCR3 changes; the same
+   address gives the same nCR3, the VCPU kept its ASID, and the guest read
+   and wrote the frames of the deleted guest through stale entries, frames
+   that may by then have been retyped for someone else.
+ - VMX: the same EPTP value, i.e. the same tag for guest-physical and
+   combined mappings.
+
+The delete-and-retype sequence is what a manager of VMs does when it
+destroys a VM and creates the next one from the same memory.
+
+Now finalising a mapped EPT PML4 ends with invept() on it (SVM: flush all
+ASIDs at the next VMRUN; VMX: single-context INVEPT).
+
+Checked in tests/svm (QEMU TCG): VCPU bound to a root, root revoked, a new
+root retyped at the same address and set: the first VMRUN carries
+TLB_CONTROL = 1 (or a new ASID). Without this change: same ASID, TLB_CONTROL
+= 0. The hole itself shows only on hardware (TCG flushes at every VMRUN).
+---
+ src/arch/x86/object/objecttype.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/arch/x86/object/objecttype.c b/src/arch/x86/object/objecttype.c
+index fe9a41e..ea605e3 100644
+--- a/src/arch/x86/object/objecttype.c
++++ b/src/arch/x86/object/objecttype.c
+@@ -253,6 +253,13 @@ finaliseCap_ret_t Arch_finaliseCap(cap_t cap, bool_t final)
+         if (final && cap_ept_pml4_cap_get_capPML4IsMapped(cap)) {
+             deleteEPTASID(cap_ept_pml4_cap_get_capPML4MappedASID(cap),
+                           (ept_pml4e_t *)cap_ept_pml4_cap_get_capPML4BasePtr(cap));
++            /* uno-vmm: the translations a guest cached through this root outlive it. The frames
++             * mapped under it are not unmapped here (their caps stay "mapped" and a later unmap
++             * finds no root and flushes nothing), and a new root retyped at the same address
++             * gives the same nCR3/EPTP: an SVM VCPU then keeps its hardware ASID, a VMX one its
++             * EPTP tag, and the guest goes on using the old frames, which may by then belong to
++             * someone else. */
++            invept((ept_pml4e_t *)cap_ept_pml4_cap_get_capPML4BasePtr(cap));
+         }
+         break;
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,254 @@
+From e08ab9eb171507c3f8cd9d31c79f4fe858bab7a1 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 14:27:44 -0300
+Subject: [PATCH 4/5] x86: CPUID, MSRs and TSC frequency on AMD hosts (SVM)
+
+- CPUID leaf 1 EDX: self-snoop is neither required nor advertised (AMD
+  CPUs do not have it); VME is advertised only if the host has it (QEMU
+  TCG does not). The guest still sees the libvmm virtual CPU (vendor
+  GenuineIntel, no VMX/SVM/x2APIC/hypervisor bits).
+- EFER (SVME hidden, LMA kept), PAT and the SYSCALL MSRs through the VMCB.
+- TSC frequency: AMD has no CPUID leaf 0x15, measure it against the timer
+  driver's clock (median of 5 x 20 ms, bounded also under QEMU TCG).
+---
+ include/libvmm/arch/x86_64/cpuid.h | 10 +++++++-
+ src/arch/x86_64/cpuid.c            | 28 ++++++++++++++++++---
+ src/arch/x86_64/msr.c              | 31 ++++++++++++++++++++++++
+ src/arch/x86_64/tsc.c              | 39 ++++++++++++++++++++++++++++++
+ 4 files changed, 103 insertions(+), 5 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/cpuid.h b/include/libvmm/arch/x86_64/cpuid.h
+index 2627761..0440f4b 100644
+--- a/include/libvmm/arch/x86_64/cpuid.h
++++ b/include/libvmm/arch/x86_64/cpuid.h
+@@ -139,6 +139,14 @@
+  * MTRR
+  * MCE
+  */
++#if defined(CONFIG_X86_SVM)
++/* AMD processors do not have the self-snoop property (SS): neither required nor advertised,
++ * so the guest keeps flushing caches when it changes memory types. */
++#define CPUID_1H_EDX_SELF_SNOOP_IF_INTEL 0
++#else
++#define CPUID_1H_EDX_SELF_SNOOP_IF_INTEL CPUID_1H_EDX_SELF_SNOOP
++#endif
++
+ #define CPUID_1H_X64_EDX ( \
+     CPUID_1H_EDX_FPU | \
+     CPUID_1H_EDX_VME | \
+@@ -159,7 +167,7 @@
+     CPUID_1H_EDX_FXSR | \
+     CPUID_1H_EDX_SSE1 | \
+     CPUID_1H_EDX_SSE2 | \
+-    CPUID_1H_EDX_SELF_SNOOP | \
++    CPUID_1H_EDX_SELF_SNOOP_IF_INTEL | \
+     CPUID_1H_EDX_MCE | \
+     CPUID_1H_EDX_MCA \
+ )
+diff --git a/src/arch/x86_64/cpuid.c b/src/arch/x86_64/cpuid.c
+index 3c37248..70dcb56 100644
+--- a/src/arch/x86_64/cpuid.c
++++ b/src/arch/x86_64/cpuid.c
+@@ -12,6 +12,7 @@
+ #include <libvmm/arch/x86_64/fault.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
+ #include <libvmm/arch/x86_64/vcpu.h>
++#include <libvmm/arch/x86_64/svm.h>
+ 
+ /* Documents referenced:
+  * 1. Intel® 64 and IA-32 Architectures Software Developer’s Manual
+@@ -25,6 +26,18 @@ static const char brand_string[CPUID_BRAND_STR_LEN] = "Trustworthy Systems CPU";
+ 
+ extern guest_t guest;
+ 
++#if defined(CONFIG_X86_SVM)
++/* Leaf 1 EDX features that are advertised only if the host has them: VME is absent in QEMU TCG
++ * (and useless to a 64-bit guest). The host value is kept by initialise_cpuid(). */
++#define CPUID_1H_EDX_OPTIONAL CPUID_1H_EDX_VME
++static uint32_t host_cpuid_1h_edx;
++#define CPUID_1H_X64_EDX_REQUIRED (CPUID_1H_X64_EDX & ~CPUID_1H_EDX_OPTIONAL)
++#define CPUID_1H_X64_EDX_GUEST (CPUID_1H_X64_EDX & (host_cpuid_1h_edx | ~CPUID_1H_EDX_OPTIONAL))
++#else
++#define CPUID_1H_X64_EDX_REQUIRED CPUID_1H_X64_EDX
++#define CPUID_1H_X64_EDX_GUEST CPUID_1H_X64_EDX
++#endif
++
+ bool initialise_cpuid(void)
+ {
+     /* Same idea as vcpu.c, we need to check that all CPU features advertised to the guest are
+@@ -50,12 +63,15 @@ bool initialise_cpuid(void)
+         print_missing_baseline_bits(CPUID_1H_X64_ECX, c);
+         return false;
+     }
+-    if (!check_baseline_bits(CPUID_1H_X64_EDX, d)) {
++    if (!check_baseline_bits(CPUID_1H_X64_EDX_REQUIRED, d)) {
+         LOG_VMM_ERR("Missing required features in host CPUID leaf 0x1 EDX\n");
+-        LOG_VMM_ERR("Baseline: 0x%lx, actual: 0x%x\n", CPUID_1H_X64_EDX, d);
+-        print_missing_baseline_bits(CPUID_1H_X64_EDX, d);
++        LOG_VMM_ERR("Baseline: 0x%lx, actual: 0x%x\n", CPUID_1H_X64_EDX_REQUIRED, d);
++        print_missing_baseline_bits(CPUID_1H_X64_EDX_REQUIRED, d);
+         return false;
+     }
++#if defined(CONFIG_X86_SVM)
++    host_cpuid_1h_edx = d;
++#endif
+ 
+     cpuid(0x7, 0, &a, &b, &c, &d);
+     if (!check_baseline_bits(CPUID_7H_0_X64_EBX, b)) {
+@@ -111,12 +127,16 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
+         vctx->eax = CPUID_1H_EAX;
+         vctx->ebx = clflush_line_size_mask;
+         vctx->ecx = CPUID_1H_X64_ECX;
+-        vctx->edx = CPUID_1H_X64_EDX;
++        vctx->edx = CPUID_1H_X64_EDX_GUEST;
+ 
+         /* "A value of 1 indicates that the OS has set CR4.OSXSAVE[bit 18]
+          * to enable XSETBV/XGETBV instructions to access XCR0 and to support
+          * processor extended state management using XSAVE/XRSTOR." */
++#if defined(CONFIG_X86_SVM)
++        uint64_t cr4 = svm_guest_cr4();
++#else
+         uint64_t cr4 = microkit_vcpu_x86_read_vmcs(0, VMX_GUEST_CR4);
++#endif
+         if (cr4 & CR4_OSXSAVE) {
+             vctx->ecx |= CPUID_1H_ECX_OSXSAVE;
+         }
+diff --git a/src/arch/x86_64/msr.c b/src/arch/x86_64/msr.c
+index 5f59045..d85cd12 100644
+--- a/src/arch/x86_64/msr.c
++++ b/src/arch/x86_64/msr.c
+@@ -10,6 +10,7 @@
+ #include <libvmm/arch/x86_64/msr.h>
+ #include <libvmm/arch/x86_64/vcpu.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
++#include <libvmm/arch/x86_64/svm.h>
+ #include <libvmm/arch/x86_64/fault.h>
+ #include <libvmm/arch/x86_64/guest_time.h>
+ #include <libvmm/arch/x86_64/memory_space.h>
+@@ -88,7 +89,11 @@ bool emulate_rdmsr(seL4_VCPUContext *vctx)
+     } else {
+         switch (vctx->ecx) {
+         case MSR_EFER:
++#if defined(CONFIG_X86_SVM)
++            result = svm_guest_efer_for_guest();
++#else
+             result = microkit_vcpu_x86_read_vmcs(GUEST_BOOT_VCPU_ID, VMX_GUEST_EFER);
++#endif
+             break;
+         case IA32_TIME_STAMP_COUNTER:
+             result = guest_time_tsc_now();
+@@ -97,7 +102,12 @@ bool emulate_rdmsr(seL4_VCPUContext *vctx)
+         case MSR_LSTAR:
+         case MSR_CSTAR:
+         case MSR_SYSCALL_MASK:
++#if defined(CONFIG_X86_SVM)
++            /* Passed through by the kernel's MSR map (VMLOAD/VMSAVE switch them); kept for completeness. */
++            result = svm_vmcb_read(svm_syscall_msr_field(vctx->ecx));
++#else
+             result = microkit_vcpu_x86_read_msr(GUEST_BOOT_VCPU_ID, vctx->ecx);
++#endif
+             break;
+         case IA32_APIC_BASE:
+             /* Figure 11-5. IA32_APIC_BASE MSR (APIC_BASE_MSR in P6 Family)
+@@ -109,7 +119,11 @@ bool emulate_rdmsr(seL4_VCPUContext *vctx)
+             // in Tertiary Processor-Based VM-Execution Controls
+             break;
+         case IA32_PAT:
++#if defined(CONFIG_X86_SVM)
++            result = svm_vmcb_read(SEL4_SVM_VMCB_G_PAT);
++#else
+             result = microkit_vcpu_x86_read_vmcs(GUEST_BOOT_VCPU_ID, VMX_GUEST_PAT);
++#endif
+             break;
+         case IA32_PLATFORM_ID:
+         case IA32_TSC_ADJUST:
+@@ -166,6 +180,22 @@ bool emulate_wrmsr(seL4_VCPUContext *vctx)
+             }
+ 
+             break;
++#if defined(CONFIG_X86_SVM)
++        case MSR_EFER:
++            if (!svm_guest_set_efer(value)) {
++                return false;
++            }
++            break;
++        case IA32_PAT:
++            svm_vmcb_write(SEL4_SVM_VMCB_G_PAT, value);
++            break;
++        case MSR_STAR:
++        case MSR_LSTAR:
++        case MSR_CSTAR:
++        case MSR_SYSCALL_MASK:
++            svm_vmcb_write(svm_syscall_msr_field(vctx->ecx), value);
++            return true;
++#else
+         case MSR_EFER:
+             microkit_vcpu_x86_write_vmcs(GUEST_BOOT_VCPU_ID, VMX_GUEST_EFER, value);
+             break;
+@@ -178,6 +208,7 @@ bool emulate_wrmsr(seL4_VCPUContext *vctx)
+         case MSR_SYSCALL_MASK:
+             microkit_vcpu_x86_write_msr(GUEST_BOOT_VCPU_ID, vctx->ecx, value);
+             return true;
++#endif
+         case IA32_PRED_CMD:
+         case IA32_SPEC_CTRL:
+             // @billn revisit, security concerns same as IA32_SPEC_CTRL, as they are used for speculative exec controls
+diff --git a/src/arch/x86_64/tsc.c b/src/arch/x86_64/tsc.c
+index 5d74984..b42d3f6 100644
+--- a/src/arch/x86_64/tsc.c
++++ b/src/arch/x86_64/tsc.c
+@@ -176,12 +176,51 @@ static uint64_t measure_tsc_frequency(microkit_channel timer_ch)
+     }
+ }
+ 
++#if defined(CONFIG_X86_SVM)
++/* AMD CPUs have no CPUID leaf 0x15. Count TSC ticks over AMD_MEASURE_NS of the timer driver's
++ * clock (HPET), AMD_MEASURE_RUNS times, and take the median. Run time is bounded (~0.1 s), also
++ * under QEMU TCG where the busy loop of measure_tsc_frequency() takes many seconds. */
++#define AMD_MEASURE_NS 20000000ull
++#define AMD_MEASURE_RUNS 5
++
++static uint64_t measure_tsc_frequency_amd(microkit_channel timer_ch)
++{
++    uint64_t hz[AMD_MEASURE_RUNS];
++    for (int i = 0; i < AMD_MEASURE_RUNS; i++) {
++        uint64_t ns_pre = sddf_timer_time_now(timer_ch);
++        uint64_t tsc_pre = rdtsc();
++        uint64_t ns_post;
++        do {
++            ns_post = sddf_timer_time_now(timer_ch);
++        } while (ns_post - ns_pre < AMD_MEASURE_NS);
++        uint64_t tsc_post = rdtsc();
++        /* no overflow below ~180 s of TSC ticks at 5 GHz */
++        hz[i] = ((tsc_post - tsc_pre) * 1000000000ull) / (ns_post - ns_pre);
++    }
++    /* median */
++    for (int i = 1; i < AMD_MEASURE_RUNS; i++) {
++        for (int j = i; j > 0 && hz[j - 1] > hz[j]; j--) {
++            uint64_t t = hz[j];
++            hz[j] = hz[j - 1];
++            hz[j - 1] = t;
++        }
++    }
++    LOG_TSC("measured TSC frequency %lu Hz (median of %d x %llu ms, min %lu, max %lu)\n", hz[AMD_MEASURE_RUNS / 2],
++            AMD_MEASURE_RUNS, AMD_MEASURE_NS / 1000000, hz[0], hz[AMD_MEASURE_RUNS - 1]);
++    return hz[AMD_MEASURE_RUNS / 2];
++}
++#endif /* CONFIG_X86_SVM */
++
+ uint64_t get_host_tsc_hz(microkit_channel timer_ch)
+ {
+     uint64_t tsc_hz = 0;
+     if (!is_intel_cpu()) {
+         LOG_TSC("Not an Intel CPU.\n");
++#if defined(CONFIG_X86_SVM)
++        return measure_tsc_frequency_amd(timer_ch);
++#else
+         return 0;
++#endif
+     } else {
+         tsc_hz = get_tsc_frequency();
+         if (!tsc_hz) {
+-- 
+2.50.0
+

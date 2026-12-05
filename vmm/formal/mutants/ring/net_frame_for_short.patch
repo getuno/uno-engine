@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..df3d3b7 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -617,7 +617,7 @@ pub fn net_frame_is_from(frame: &[u8], mac: [u8; 6], ip4: [u8; 4]) -> bool {
+ /// (bit 0 of the first byte). The backend hands the VM nothing else (on a shared segment it would
+ /// otherwise see the frames of its neighbours whenever the bridge floods).
+ pub fn net_frame_for(frame: &[u8], mac: [u8; 6]) -> bool {
+-    frame.len() >= 14 && (frame[0..6] == mac || frame[0] & 1 != 0)
++    (frame[0..6] == mac || frame[0] & 1 != 0)
+ }
+ 
+ // ---- R5 of gap 2.3: snapshot slots of the service VM (docs/RING_CONTRACT_1110.md §4) ----

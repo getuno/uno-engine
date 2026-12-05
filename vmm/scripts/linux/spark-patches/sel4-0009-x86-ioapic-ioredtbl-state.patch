@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gerwin Klein <gerwin.klein@proofcraft.systems>
+Date: Sun, 11 Oct 2026 13:38:39 +1100
+Subject: [PATCH 4/4] x86 ioapic: correctly initialise ioredtbl_state
+
+single_ioapic_init was always initialising ioredtbl_state for ioapic 0
+instead of initialising for the given ioapic parameter.
+
+Use the existing function ioapic_map_pin_to_vector() instead and remove
+the unused delivery_cpu parameter. For proper SMP support later, the
+target CPU needs to be made configurable become a parameter of
+ioapic_map_pin_to_vector as well.
+
+Signed-off-by: Gerwin Klein <gerwin.klein@proofcraft.systems>
+---
+ src/plat/pc99/machine/ioapic.c | 16 ++++------------
+ 1 file changed, 4 insertions(+), 12 deletions(-)
+
+diff --git a/src/plat/pc99/machine/ioapic.c b/src/plat/pc99/machine/ioapic.c
+index cfe5232..306a932 100644
+--- a/src/plat/pc99/machine/ioapic.c
++++ b/src/plat/pc99/machine/ioapic.c
+@@ -64,7 +64,7 @@ static uint32_t ioapic_read(uint32_t ioapic, word_t reg)
+     return *(volatile uint32_t *)((word_t)(PPTR_IOAPIC_START + ioapic * BIT(PAGE_BITS)) + reg);
+ }
+ 
+-static void single_ioapic_init(word_t ioapic, cpu_id_t delivery_cpu)
++static void single_ioapic_init(word_t ioapic)
+ {
+     uint32_t i;
+     uint32_t nirqs;
+@@ -89,16 +89,8 @@ static void single_ioapic_init(word_t ioapic, cpu_id_t delivery_cpu)
+      * mask_interrupt to ensure a vector is assigned
+      * before we unmask */
+     for (i = 0; i < nirqs; i++) {
+-        /* Send to desired cpu */
+-        ioapic_write(ioapic, IOAPIC_REGSEL, IOREDTBL_HIGH(i));
+-        ioapic_write(ioapic, IOAPIC_WINDOW, (ioapic_read(ioapic,
+-                                                         IOAPIC_WINDOW) & MASK(IOREDTBL_HIGH_RESERVED_BITS)) | (delivery_cpu << IOREDTBL_HIGH_RESERVED_BITS));
+-        /* mask and set 0 vector */
+-        ioredtbl_state[i] = IOREDTBL_LOW_INTERRUPT_MASK;
+-        ioapic_write(ioapic, IOAPIC_REGSEL, IOREDTBL_LOW(i));
+-        /* The upper 16 bits are reserved, so we make sure to preserve them */
+-        ioredtbl_state[i] |= ioapic_read(ioapic, IOAPIC_WINDOW) & ~MASK(16);
+-        ioapic_write(ioapic, IOAPIC_WINDOW, ioredtbl_state[i]);
++        /* Send to ioapic_target_cpu, mask, and set 0 vector */
++        ioapic_map_pin_to_vector(ioapic, i, 0, 0, 0);
+     }
+ }
+ 
+@@ -111,7 +103,7 @@ void ioapic_init(uint32_t num_nodes, cpu_id_t *cpu_list, uint32_t num_ioapic)
+ 
+     for (ioapic = 0; ioapic < num_ioapic; ioapic++) {
+         /* Init this ioapic */
+-        single_ioapic_init(ioapic, cpu_list[0]);
++        single_ioapic_init(ioapic);
+     }
+ }
+ 
+-- 
+2.43.0
+

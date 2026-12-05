@@ -1,0 +1,13 @@
+diff --git a/svm/guest/uno_ctl.c b/svm/guest/uno_ctl.c
+index 09cc90d..dad27b7 100644
+--- a/svm/guest/uno_ctl.c
++++ b/svm/guest/uno_ctl.c
+@@ -269,7 +269,7 @@ static int uno_ctl_mmap(struct file *f, struct vm_area_struct *vma)
+ 	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
+ 	unsigned long len = vma->vm_end - vma->vm_start;
+ 
+-	if (off >= 2 * PAGE_SIZE || len > 2 * PAGE_SIZE - off)
++	if (off >= 2 * PAGE_SIZE)
+ 		return -EINVAL;
+ 	if (off + len > PAGE_SIZE) {
+ 		if (vma->vm_flags & VM_WRITE)

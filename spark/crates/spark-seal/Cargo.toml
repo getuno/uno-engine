@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-seal"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "App secrets for the seL4 node (docs/SECRETS_NODE.md): the gateway seals a deploy's secrets to the node's secrets key with HPKE (RFC 9180 base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305); only the PD that holds the key opens them. no_std + alloc; tested against rust-hpke."
+
+[dependencies]
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+hkdf = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+zeroize = { version = "1", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# an independent implementation of RFC 9180 (itself tested against the RFC's vectors): host only
+hpke = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
+rand_core = { version = "0.6", default-features = false }

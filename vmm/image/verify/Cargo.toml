@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-image"
+license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "uno-vmm signed image (docs/IMAGE_SIGNING.md): the fixed 384-byte header, its ed25519 envelope, verification against the keys baked into the build, streaming SHA-256 of the components. no_std; used by our EFI loader and by the manager before an update is written to a slot. Verifies only: no signing code, no private key."
+build = "build.rs"
+
+[dependencies]
+# Verification only (verify_strict). No default features: no std, no precomputed tables, no rand.
+ed25519-dalek = { version = "2", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false }

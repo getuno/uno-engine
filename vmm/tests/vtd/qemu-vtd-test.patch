@@ -1,0 +1,63 @@
+diff -ru a/hw/i386/intel_iommu.c b/hw/i386/intel_iommu.c
+--- a/hw/i386/intel_iommu.c
++++ b/hw/i386/intel_iommu.c
+@@ -2733,6 +2733,11 @@
+         /* Set/update the interrupt remapping root-table pointer */
+         vtd_handle_gcmd_sirtp(s);
+     }
++    if (changed & VTD_GCMD_CFI) {
++        /* uno-vmm test patch: Compatibility Format Interrupt (VT-d 5.1.2.1) */
++        vtd_set_clear_mask_long(s, DMAR_GSTS_REG, VTD_GSTS_CFIS,
++                                (val & VTD_GCMD_CFI) ? VTD_GSTS_CFIS : 0);
++    }
+     if ((changed & VTD_GCMD_IRE) &&
+         x86_iommu_ir_supported(x86_iommu)) {
+         /* Interrupt remap enable/disable */
+@@ -4376,6 +4381,14 @@
+ 
+     /* This is compatible mode. */
+     if (addr.addr.int_mode != VTD_IR_INT_FORMAT_REMAP) {
++        /* uno-vmm test patch: with GSTS.CFIS clear, interrupts in the
++         * compatibility format are blocked and reported (VT-d 5.1.4) */
++        if (!(vtd_get_long_raw(iommu, DMAR_GSTS_REG) & VTD_GSTS_CFIS)) {
++            if (do_fault) {
++                vtd_report_ir_fault(iommu, sid, VTD_FR_IR_REQ_COMPAT, 0);
++            }
++            return -EINVAL;
++        }
+         memcpy(translated, origin, sizeof(*origin));
+         goto out;
+     }
+diff -ru a/hw/intc/ioapic.c b/hw/intc/ioapic.c
+--- a/hw/intc/ioapic.c
++++ b/hw/intc/ioapic.c
+@@ -141,8 +141,12 @@
+                  * the IOAPIC message into a MSI one, and its
+                  * address space will decide whether we need a
+                  * translation. */
++                /* uno-vmm test patch: the message carries the source ID of
++                 * the IOAPIC (q35: Q35_PSEUDO_BUS_PLATFORM:Q35_PSEUDO_DEVFN_IOAPIC,
++                 * its device scope in the DMAR), as it does on hardware */
+                 address_space_stl_le(ioapic_as, info.addr, info.data,
+-                                     MEMTXATTRS_UNSPECIFIED, NULL);
++                                     (MemTxAttrs) { .requester_id = 0xff00 },
++                                     NULL);
+             }
+         }
+     }
+diff -ru a/include/hw/pci/pci_device.h b/include/hw/pci/pci_device.h
+--- a/include/hw/pci/pci_device.h
++++ b/include/hw/pci/pci_device.h
+@@ -257,6 +257,12 @@
+                                      void *buf, dma_addr_t len,
+                                      DMADirection dir, MemTxAttrs attrs)
+ {
++    /* uno-vmm test patch: a device DMA carries the requester ID of the
++     * device, as on a real bus (a write to the interrupt range is then
++     * checked against the source ID of the remapping table entry) */
++    if (attrs.unspecified) {
++        attrs = (MemTxAttrs) { .requester_id = pci_requester_id(dev) };
++    }
+     return dma_memory_rw(pci_get_address_space(dev), addr, buf, len,
+                          dir, attrs);
+ }

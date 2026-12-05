@@ -1,0 +1,13 @@
+diff --git a/manager/sel4/mgr/src/cellcfg.rs b/manager/sel4/mgr/src/cellcfg.rs
+index c40ab91..88d6739 100644
+--- a/manager/sel4/mgr/src/cellcfg.rs
++++ b/manager/sel4/mgr/src/cellcfg.rs
+@@ -124,7 +124,7 @@ const _: () = assert!(core::mem::align_of::<CellConfig>() == 8);
+ /// `base` is 8-byte aligned and writable for [`CELL_CONFIG_SECTION`] bytes.
+ pub unsafe fn put_config(base: *mut u8, config: CellConfig) {
+     // SAFETY: the caller's; size_of::<CellConfig>() <= CELL_CONFIG_SECTION, align 8 (asserted above).
+-    unsafe { core::ptr::write_volatile(base.cast::<CellConfig>(), config) }
++    unsafe { core::ptr::write_volatile(base.cast::<CellConfig>(), config); core::ptr::write_volatile(base.add(240).cast::<u64>(), 0) }
+ }
+ 
+ /// While the cell runs: `(offset, value)` words in this order, each a volatile single-word write followed

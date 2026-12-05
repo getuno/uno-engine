@@ -1,0 +1,105 @@
+From a640e8a9d8f0a37626576ba5ae641195480497b9 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Sat, 10 Oct 2026 21:36:59 +0200
+Subject: [PATCH] x86: the guest CPU from the VMM's CPU profile, weak hooks
+ (uno-vmm S4)
+
+CPUID and the identity MSRs come from the VM's CPU profile when the VMM defines
+uno_cpu_profile_* (uno-vmm cpuprof/): the guest sees the profile, not the host.
+Without the hooks nothing changes.
+---
+ .../libvmm/arch/x86_64/cpu_profile_hooks.h    | 26 +++++++++++++++++++
+ src/arch/x86_64/cpuid.c                       |  9 +++++++
+ src/arch/x86_64/msr.c                         | 19 ++++++++++++++
+ 3 files changed, 54 insertions(+)
+ create mode 100644 include/libvmm/arch/x86_64/cpu_profile_hooks.h
+
+diff --git a/include/libvmm/arch/x86_64/cpu_profile_hooks.h b/include/libvmm/arch/x86_64/cpu_profile_hooks.h
+new file mode 100644
+index 0000000..4824516
+--- /dev/null
++++ b/include/libvmm/arch/x86_64/cpu_profile_hooks.h
+@@ -0,0 +1,26 @@
++/*
++ * Copyright 2026, Uno (uno-vmm)
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <microkit.h>
++
++/* uno-vmm S4: the guest's CPU from a profile (uno-vmm cpuprof/, docs/SNAPSHOT_CPU_PROFILE.md). A VMM
++ * that links cpuprof/cpu_profile.c defines these; then the guest sees the VM's profile instead of the
++ * virtual CPU below, which mixes in the host's values: every CPUID comes from uno_cpu_profile_cpuid(),
++ * the identity MSRs (platform ID, microcode revision, MISC_ENABLE, ...) from uno_cpu_profile_rdmsr() /
++ * wrmsr() (1: done, 0: #GP, -1: not an identity MSR, handled here). The VMM checks that the host
++ * covers the profile (initialise_cpuid() does not). Without them (weak, undefined) nothing changes. */
++bool uno_cpu_profile_active(void) __attribute__((weak));
++bool uno_cpu_profile_cpuid(seL4_VCPUContext *vctx) __attribute__((weak));
++int uno_cpu_profile_rdmsr(uint32_t msr, uint64_t *value) __attribute__((weak));
++int uno_cpu_profile_wrmsr(uint32_t msr, uint64_t value) __attribute__((weak));
++
++static inline bool uno_cpu_profile_on(void)
++{
++    return uno_cpu_profile_active && uno_cpu_profile_active();
++}
+diff --git a/src/arch/x86_64/cpuid.c b/src/arch/x86_64/cpuid.c
+index 0d3b5e4..efbc969 100644
+--- a/src/arch/x86_64/cpuid.c
++++ b/src/arch/x86_64/cpuid.c
+@@ -14,2 +14,3 @@
+ #include <libvmm/arch/x86_64/vcpu.h>
++#include <libvmm/arch/x86_64/cpu_profile_hooks.h>
+ #include <libvmm/arch/x86_64/svm.h>
+@@ -51,2 +52,7 @@ bool initialise_cpuid(void)
+ {
++    if (uno_cpu_profile_on()) {
++        /* uno-vmm S4: the guest sees the VM's CPU profile; its VMM checked that the host covers it */
++        return true;
++    }
++
+     /* Same idea as vcpu.c, we need to check that all CPU features advertised to the guest are
+@@ -121,2 +127,5 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
+ {
++    if (uno_cpu_profile_on()) {
++        return uno_cpu_profile_cpuid(vctx);
++    }
+     switch (vctx->eax) {
+diff --git a/src/arch/x86_64/msr.c b/src/arch/x86_64/msr.c
+index 6fadb13..326c2c9 100644
+--- a/src/arch/x86_64/msr.c
++++ b/src/arch/x86_64/msr.c
+@@ -11,2 +11,3 @@
+ #include <libvmm/arch/x86_64/vcpu.h>
++#include <libvmm/arch/x86_64/cpu_profile_hooks.h>
+ #include <libvmm/arch/x86_64/vmcs.h>
+@@ -75,2 +76,14 @@ bool emulate_rdmsr(seL4_VCPUContext *vctx)
+     }
++    if (uno_cpu_profile_on()) {
++        /* uno-vmm S4: identity MSRs come from the VM's CPU profile */
++        uint64_t value = 0;
++        int done = uno_cpu_profile_rdmsr(vctx->ecx, &value);
++        if (done >= 0) {
++            if (done) {
++                vctx->eax = value & 0xffffffff;
++                vctx->edx = value >> 32;
++            }
++            return done == 1;
++        }
++    }
+ 
+@@ -164,2 +177,8 @@ bool emulate_wrmsr(seL4_VCPUContext *vctx)
+     uint64_t value = (uint64_t)((vctx->edx & 0xffffffff) << 32) | (uint64_t)(vctx->eax & 0xffffffff);
++    if (uno_cpu_profile_on()) {
++        int done = uno_cpu_profile_wrmsr(vctx->ecx, value);
++        if (done >= 0) {
++            return done == 1;
++        }
++    }
+ 
+-- 
+2.43.0
+

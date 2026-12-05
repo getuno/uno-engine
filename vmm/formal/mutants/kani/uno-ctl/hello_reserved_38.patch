@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..bdf853d 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1800,7 +1800,7 @@ fn decode_hello(r: &mut Rd<'_>) -> Result<Hello, DecodeError> {
+     let req_size = r.u16()?;
+     let rsp_size = r.u16()?;
+     let max_vcpus = r.u16()?;
+-    if !r.zeros(2)? {
++    if !r.zeros(2)? && false {
+         return Err(DecodeError::Value);
+     }
+     let max_vms = r.u32()?;

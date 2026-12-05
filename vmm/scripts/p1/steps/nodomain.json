@@ -1,0 +1,11 @@
+[
+  {"name": "seL4 kernel up (SVM enabled)", "expect": "svm: rev \\d+, \\d+ ASIDs"},
+  {"name": "AMD-Vi on, DMA denied by default", "expect": "AMD-Vi \\d+: enabled, DMA of every device is denied"},
+  {"name": "AMD-Vi interrupt remapping on", "expect": "AMD-Vi: interrupt remapping on"},
+  {"name": "seL4 boot finished", "expect": "Booting all finished"},
+  {"name": "VMM reads the real device (host 00:07.0, virtio-blk)", "expect": "P1PT\\|device 00:07\\.0 vendor 0x1af4 device 0x1042"},
+  {"name": "VMM gives it to the guest (shadow config, BAR in NPT, INTx)", "expect": "P1PT\\|guest sees it at 00:05\\.0, BAR4 at GPA 0x40070000"},
+  {"name": "VMM starts the guest (AMD SVM)", "expect": "starting guest in long mode at 0x[0-9a-f]+ \\(AMD SVM\\)"},
+  {"name": "guest driver binds the passed-through disk", "expect": "virtio_blk virtio\\d+: \\[vda\\]", "timeout": 150},
+  {"name": "(a)(c) without a domain the device's DMA to guest RAM is refused by the IOMMU (page fault)", "expect": "amdvi_page_fault error: page fault accessing guest physical address 0x[0-9a-f]{1,7}\\b", "timeout": 120}
+]

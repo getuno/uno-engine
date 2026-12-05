@@ -1,0 +1,17 @@
+[
+ {
+  "name": "initialiser moved the NVMe window to the controller's BAR0",
+  "expect": "uno: nvme window: [0-9a-f]{2}:[0-9a-f]{2}\\.[0-7] BAR0 0x[0-9a-f]+: [0-9]+ frames there instead of 0xf9c00000",
+  "timeout": 60
+ },
+ {
+  "name": "driver found the controller by class and accepts the window",
+  "expect": "PCI window: the registers are mapped from BAR0 [0-9a-f]+ \\(VS 1",
+  "timeout": 60
+ },
+ {
+  "name": "driver enabled the device's MSI or MSI-X",
+  "expect": "MSI(-X)? enabled: vector 0x3b",
+  "timeout": 60
+ }
+]

@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uno-vmm (11.11.2026): the ESP grub.cfg of this server's stock image does "configfile ($confroot)/grub/grub.cfg" without
+# setting $prefix (and $confroot is not exported into configfile), so 00_header never loads /boot/grub/grubenv:
+# grub-reboot (next_entry) and GRUB_DEFAULT=saved are ignored. Point $prefix at /boot/grub (Ubuntu stock) found by
+# its UUID when grubenv is not where $prefix says.
+u=$(grub-probe --target=fs_uuid /boot/grub)
+cat <<GRUB
+if [ -s \$prefix/grubenv ]; then
+  set uno_prefix=kept
+else
+  search --no-floppy --fs-uuid --set=uno_bootfs $u
+  if [ -s (\$uno_bootfs)/grub/grubenv ]; then
+    set prefix=(\$uno_bootfs)/grub
+    set uno_prefix=fixed
+  fi
+fi
+GRUB

@@ -1,0 +1,171 @@
+From f40908a5d9c886fd9b354b768b25062823b38ff9 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 11 Nov 2026 13:26:05 +0000
+Subject: [PATCH] x86 CMOS: the RTC shows a wall clock the VMM is given
+ (uno-vmm uno-ctl 1.6)
+
+cmos_set_wall_clock(unix_ns, at_host_tsc, host_tsc_hz): the RTC shows that
+time plus the host TSC time since, date included (day, month, year, weekday,
+century), in the format register B asks for (BCD or binary, 12 or 24 hours).
+Writes to the time registers stay ignored. Not part of the snapshot state: a
+restored guest's VMM sets the wall clock of its own start, so the guest's next
+read of the seconds gives the real time. Without it (unix_ns = 0) the RTC is
+as before.
+---
+ include/libvmm/arch/x86_64/cmos.h |  8 +++
+ src/arch/x86_64/cmos.c            | 96 +++++++++++++++++++++++++++++--
+ 2 files changed, 99 insertions(+), 5 deletions(-)
+
+diff --git a/include/libvmm/arch/x86_64/cmos.h b/include/libvmm/arch/x86_64/cmos.h
+index 3a43d78..d981408 100644
+--- a/include/libvmm/arch/x86_64/cmos.h
++++ b/include/libvmm/arch/x86_64/cmos.h
+@@ -8,7 +8,15 @@
+ #include <string.h>
+ #include <stddef.h>
+ #include <stdbool.h>
++#include <stdint.h>
+ 
+ bool initialise_cmos(void);
+ 
++/* uno-vmm (uno-ctl 1.6, docs/GUEST_TIME.md): the RTC shows a wall clock. `unix_ns` is the time (Unix
++ * ns) at the host TSC `at_host_tsc`, which runs at `host_tsc_hz`; the RTC shows that time plus the host
++ * TSC time since, in the format register B asks for (BCD/binary, 12/24 h). Not part of the snapshot:
++ * the VMM of a restored guest sets the wall clock of its own CREATE. unix_ns = 0: the RTC as before. */
++#define CMOS_WALL_CLOCK 1
++void cmos_set_wall_clock(uint64_t unix_ns, uint64_t at_host_tsc, uint64_t host_tsc_hz);
++
+ bool cmos_set_ram_byte(uint8_t offset, uint8_t value);
+\ No newline at end of file
+diff --git a/src/arch/x86_64/cmos.c b/src/arch/x86_64/cmos.c
+index 8bfe883..6761b2e 100644
+--- a/src/arch/x86_64/cmos.c
++++ b/src/arch/x86_64/cmos.c
+@@ -85,12 +85,71 @@ static uint8_t selected_cmos_port(void)
+     return cmos_state.select_reg & 0x7F;
+ }
+ 
++/* uno-vmm: the wall clock (cmos_set_wall_clock), outside cmos_state: neither reset by initialise_cmos
++ * nor carried by a snapshot */
++static struct {
++    uint64_t unix_ns;
++    uint64_t host_tsc;
++    uint64_t host_tsc_hz;
++} cmos_wall;
++
++#define CMOS_REG_CENTURY 0x32
++#define CMOS_NS_IN_S 1000000000ull
++
++static uint64_t cmos_rdtsc(void)
++{
++    uint32_t lo, hi;
++    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
++    return ((uint64_t)hi << 32) | lo;
++}
++
++static bool cmos_wall_clock(void)
++{
++    return cmos_wall.unix_ns != 0 && cmos_wall.host_tsc_hz >= 1000000;
++}
++
++void cmos_set_wall_clock(uint64_t unix_ns, uint64_t at_host_tsc, uint64_t host_tsc_hz)
++{
++    cmos_wall.unix_ns = unix_ns;
++    cmos_wall.host_tsc = at_host_tsc;
++    cmos_wall.host_tsc_hz = host_tsc_hz;
++}
++
++/* Unix seconds now: the wall clock plus the host TSC time since (no 128-bit division in the VMM) */
++static uint64_t cmos_wall_seconds(void)
++{
++    uint64_t now = cmos_rdtsc();
++    uint64_t el = now > cmos_wall.host_tsc ? now - cmos_wall.host_tsc : 0;
++    uint64_t hz = cmos_wall.host_tsc_hz;
++    uint64_t sub_ns = cmos_wall.unix_ns % CMOS_NS_IN_S + (el % hz) / (hz / 1000) * 1000000;
++    return cmos_wall.unix_ns / CMOS_NS_IN_S + el / hz + sub_ns / CMOS_NS_IN_S;
++}
++
+ static void cmos_update_latched_time(void)
+ {
++    if (cmos_wall_clock()) {
++        cmos_state.latched_abs_seconds = cmos_wall_seconds();
++        return;
++    }
+     /* This is kind of a hack, we just set the CMOS time to be equal to the TSC. */
+     cmos_state.latched_abs_seconds = guest_time_tsc_now() / guest_time_tsc_hz();
+ }
+ 
++/* The latched time's date (H. Hinnant's civil_from_days; days since 1970-01-01, no negative ones) */
++static void cmos_latched_date(uint64_t *year, uint8_t *month, uint8_t *day)
++{
++    uint64_t z = cmos_state.latched_abs_seconds / 86400 + 719468;
++    uint64_t era = z / 146097;
++    uint64_t doe = z - era * 146097;
++    uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
++    uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    uint64_t mp = (5 * doy + 2) / 153;
++    uint64_t m = mp < 10 ? mp + 3 : mp - 9;
++    *day = doy - (153 * mp + 2) / 5 + 1;
++    *month = m;
++    *year = yoe + era * 400 + (m <= 2);
++}
++
+ static uint64_t cmos_absolute_seconds(void)
+ {
+     return cmos_state.latched_abs_seconds;
+@@ -139,6 +198,12 @@ static bool handle_data_port(size_t qualification, seL4_VCPUContext *vctx)
+             result = binary_to_cmos_value(cmos_minutes());
+             break;
+         case CMOS_REG_HOURS:
++            if (cmos_wall_clock() && !(cmos_state.registers[CMOS_REG_STS_B] & BIT(CMOS_STS_B_24))) {
++                /* 12-hour: 12 AM, 1..11 AM, 12 PM, 1..11 PM; bit 7 = PM */
++                uint8_t h = cmos_hours();
++                result = binary_to_cmos_value(h % 12 ? h % 12 : 12) | (h >= 12 ? 0x80 : 0);
++                break;
++            }
+             result = binary_to_cmos_value(cmos_hours());
+             break;
+         case CMOS_REG_SECONDS_ALARM:
+@@ -148,13 +213,34 @@ static bool handle_data_port(size_t qualification, seL4_VCPUContext *vctx)
+             result = 0;
+             break;
+         case CMOS_REG_DAY_OF_MONTH:
+-            result = binary_to_cmos_value(29); /* seL4 day (https://sel4.discourse.group/t/happy-sel4-day-2025/999) */
+-            break;
+         case CMOS_REG_MONTH:
+-            result = binary_to_cmos_value(7);
+-            break;
+         case CMOS_REG_YEAR:
+-            result = binary_to_cmos_value(26);
++        case CMOS_REG_WEEKDAY:
++        case CMOS_REG_CENTURY:
++            if (cmos_wall_clock()) {
++                uint64_t y;
++                uint8_t m, d;
++                cmos_latched_date(&y, &m, &d);
++                switch (selected_cmos_port()) {
++                case CMOS_REG_DAY_OF_MONTH: result = binary_to_cmos_value(d); break;
++                case CMOS_REG_MONTH: result = binary_to_cmos_value(m); break;
++                case CMOS_REG_YEAR: result = binary_to_cmos_value(y % 100); break;
++                case CMOS_REG_CENTURY: result = binary_to_cmos_value((y / 100) % 100); break;
++                default: /* 1 = Sunday; 1970-01-01 was a Thursday */
++                    result = binary_to_cmos_value((cmos_state.latched_abs_seconds / 86400 + 4) % 7 + 1);
++                    break;
++                }
++                break;
++            }
++            if (selected_cmos_port() == CMOS_REG_DAY_OF_MONTH) {
++                result = binary_to_cmos_value(29); /* seL4 day (https://sel4.discourse.group/t/happy-sel4-day-2025/999) */
++            } else if (selected_cmos_port() == CMOS_REG_MONTH) {
++                result = binary_to_cmos_value(7);
++            } else if (selected_cmos_port() == CMOS_REG_YEAR) {
++                result = binary_to_cmos_value(26);
++            } else {
++                result = cmos_state.registers[selected_cmos_port()];
++            }
+             break;
+         default:
+             result = cmos_state.registers[selected_cmos_port()];
+-- 
+2.43.0
+

@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+[package]
+name = "fnd-oprun"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+description = "The op cell of the Foundation guardian (M1_SPEC §9): one op of a space runs here, in its own cell, on nothing but its input — a Spark app on wasm32-wasip1 (uno-jsrun inside), no host calls"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+uno-spark = { path = "../../sdk/rust" }
+uno-jsrun = { path = "../../crates/uno-jsrun" }
+# For the `OpRunner` trait only (the op cell has no policy engine).
+uno-guardian-core = { path = "../../crates/uno-guardian-core", default-features = false }
+serde_json = "1"
+
+[profile.release]
+# As guest/uno-guardian-cell: small everywhere, full speed where the op runs.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+
+[profile.release.package.boa_engine]
+opt-level = 3
+[profile.release.package.boa_gc]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.uno-jsrun]
+opt-level = 3
+[profile.release.package.uno-guardian-core]
+opt-level = 3
+
+[workspace]

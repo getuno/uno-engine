@@ -1,0 +1,10 @@
+[
+ {"name": "seL4 boot finished", "expect": "Booting all finished"},
+ {"name": "usb PD up (null host)", "expect": "USBH\\|null host \\(no xHCI driver yet\\): mmio vaddr 0x60000000", "timeout": 30},
+ {"name": "usb PD config read", "expect": "USBNET\\|driver PD up, policy \\d, 1 tx regions, timer on", "timeout": 30},
+ {"name": "VMM starts the guest", "expect": "starting guest in long mode at 0x[0-9a-f]+"},
+ {"name": "guest mounted the disk", "expect": "/dev/vda successfully mounted"},
+ {"name": "login prompt (DHCP gave up, no adapter)", "expect": "login: ", "timeout": 90, "send": "root\n"},
+ {"name": "shell prompt", "expect": "# ", "send": "echo NULL_HOST_OK_$((20+2))\n"},
+ {"name": "guest alive", "expect": "NULL_HOST_OK_22", "timeout": 20}
+]

@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+# uno-vmm D1: start the exec agent (vsock port 5000) at boot; its messages go to /tmp/uno-agent.log
+/root/uno-agent </dev/null >/dev/null 2>/tmp/uno-agent.log &

@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[workspace]
+resolver = "3"
+members = ["crates/spark-core", "crates/spark-deploy", "crates/spark-pd", "crates/spark-native", "crates/spark-proto", "crates/spark-gw", "crates/spark-cell-sim", "crates/spark-bmsg", "crates/spark-link", "crates/spark-manifest", "crates/spark-signer", "crates/spark-serve", "crates/spark-builder", "crates/uno-space", "crates/uno-guardian-core", "crates/uno-policy", "crates/uno-policy-host", "crates/uno-guardian", "crates/uno-ticket", "crates/uno-foundation-serve", "crates/uno-jsrun", "crates/uno-store-log", "crates/uno-storage-pd", "crates/uno-storage-pd-microkit", "crates/uno-guardian-pd", "crates/uno-guardian-link", "crates/uno-repl", "crates/uno-clock", "crates/uno-roughtime", "crates/spark-seal", "crates/uno-timers", "crates/uno-machine-rules", "crates/spark-exit-guard", "crates/spark-bench"]
+exclude = ["sdk/rust", "guest"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"
+# Small build footprint: no debug info, no incremental cache; dependencies optimized so numbers are realistic.
+debug = false
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 2

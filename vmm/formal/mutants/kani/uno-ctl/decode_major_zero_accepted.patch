@@ -1,0 +1,13 @@
+diff --git a/manager/uno-ctl/src/proto.rs b/manager/uno-ctl/src/proto.rs
+index 5f440e9..77a60e8 100644
+--- a/manager/uno-ctl/src/proto.rs
++++ b/manager/uno-ctl/src/proto.rs
+@@ -1740,7 +1740,7 @@ impl Response {
+         if magic != RSP_MAGIC {
+             return Err(DecodeError::Magic);
+         }
+-        if ver_major != VERSION_MAJOR {
++        if ver_major > VERSION_MAJOR {
+             return Err(DecodeError::Version);
+         }
+         let status = Status::from_wire(status_raw).ok_or(DecodeError::Value)?;

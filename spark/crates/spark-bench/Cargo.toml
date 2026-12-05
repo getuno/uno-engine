@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-bench"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Per-client overhead and speed of Spark cells (docs/DEMO_BENCH.md): the same apps (Rust, JS, Python) through the same gateway, on the in-process cell (Linux + Wasmtime) or a remote cell system (seL4)"
+
+[[bin]]
+name = "spark-bench"
+path = "src/main.rs"
+
+[[bin]]
+name = "spark-demo-pack"
+path = "src/bin/spark-demo-pack.rs"
+
+[dependencies]
+spark-gw = { path = "../spark-gw" }
+spark-builder = { path = "../spark-builder" }
+spark-signer = { path = "../spark-signer" }
+spark-core = { path = "../spark-core", features = ["wasmtime", "component"] }
+spark-proto = { path = "../spark-proto", features = ["std"] }
+spark-bmsg = { path = "../spark-bmsg", features = ["proto"] }
+sha2 = "0.10"
+serde_json = "1"
+libc = "0.2"

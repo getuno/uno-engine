@@ -1,0 +1,83 @@
+# The copy keeper of the data service (M1_SPEC §14; docs/PREVIEW_RUNBOOK.md §12): holds a synchronous
+# copy of a data node's journal and acknowledges a batch only after fdatasync. Its own process, its
+# own user, its own keys — not inside spark-serve. Install:
+#   install -m 0644 uno-repl-recv.service /etc/systemd/system/ && systemctl daemon-reload
+#   systemctl enable --now uno-repl-recv
+[Unit]
+Description=Uno data service: journal copy keeper (uno-repl-recv)
+Documentation=https://github.com/getuno/uno-engine
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=uno-repl
+Group=uno-repl
+EnvironmentFile=/etc/uno-repl/uno-repl-recv.env
+# The keys (REPL_PSK, REPL_KEEPER_KEY, REPL_NODE_PUB) are read from the key file, never from the
+# environment of the unit or the journal: the process prints no secret.
+# --max-bytes: the copies may take this much of the disk and no more; past it a batch is refused
+# (NACK Store, the node waits in `strict` or degrades) and nothing is written — the disk is shared
+# with spark-serve's state, and the keeper must never be what fills it.
+ExecStart=/usr/local/bin/uno-repl-recv serve --dir /var/lib/uno-repl/streams --addr ${REPL_LISTEN} --key-file /etc/uno-repl/keeper.key --read-timeout ${REPL_READ_TIMEOUT_S} --max-bytes ${REPL_MAX_BYTES} $REPL_EXTRA
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+
+# --- state: the copies, the only writable place (StateDirectory makes /var/lib/uno-repl writable) ---
+StateDirectory=uno-repl
+StateDirectoryMode=0700
+UMask=0077
+
+# --- who may connect: nobody but the data node (and this host), whatever the firewall says ---
+# The node's address is not known to this file: put it in a drop-in,
+#   /etc/systemd/system/uno-repl-recv.service.d/node.conf
+#   [Service]
+#   IPAddressAllow=<node address>
+# (PREVIEW_RUNBOOK §12). Without the drop-in only loopback gets through: a wrong install fails
+# closed. The firewall rule for the port is the release step's, on top of this.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# --- resources: a seed (the node's view snapshot) is buffered to disk, not to memory ---
+MemoryMax=1G
+MemoryHigh=768M
+TasksMax=256
+LimitNOFILE=8192
+LimitCORE=0
+
+# --- sandbox: a network listener that writes files; nothing else ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+PrivateUsers=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @swap @reboot @raw-io @module @debug @cpu-emulation @obsolete @mount
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

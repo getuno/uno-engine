@@ -1,0 +1,76 @@
+From ed9240390fe545a59dbf3a6662fd3be844db6c97 Mon Sep 17 00:00:00 2001
+From: Uno Engine <hello@uno4.dev>
+Date: Wed, 7 Oct 2026 13:47:52 -0300
+Subject: [PATCH 5/5] x86/SVM: re-queue an interrupted event and clear a
+ delivered one on #VMEXIT
+
+After a #VMEXIT the kernel either resumes the guest itself (INTR, NMI) or
+hands EVENTINJ back to the VMM in the VMEnter message, which the VMM
+passes in again on the next VMEnter. Both paths must see exactly the
+event that is still owed to the guest:
+
+- delivered (EXITINTINFO.V = 0): clear EVENTINJ. The APM does not promise
+  that #VMEXIT clears EVENTINJ.V, so without this an event could be
+  injected twice on hardware (QEMU TCG happens to clear it);
+- interrupted while being vectored (EXITINTINFO.V = 1): copy EXITINTINFO
+  back into EVENTINJ. Otherwise an interrupt injected by the VMM is lost
+  when a host interrupt arrives during its delivery, because after an
+  INTR exit the kernel re-enters the guest without involving the VMM.
+
+INTn and INT3/INTO are not re-injected (re-executing the instruction
+raises them again), as KVM does without NRIP save. VMEXIT_INVALID is
+left alone (nothing was delivered, the VMM sees its own EVENTINJ).
+---
+ src/arch/x86/object/svm.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/src/arch/x86/object/svm.c b/src/arch/x86/object/svm.c
+index ba14993..ac25532 100644
+--- a/src/arch/x86/object/svm.c
++++ b/src/arch/x86/object/svm.c
+@@ -795,6 +795,31 @@ static void svm_fault(tcb_t *tcb, vcpu_t *vcpu, uint64_t code)
+     activateThread();
+ }
+ 
++/* After a #VMEXIT, EVENTINJ must describe exactly the event still owed to the guest:
++ *  - the event was delivered (EXITINTINFO.V = 0): nothing is owed. Clear EVENTINJ, so that
++ *    neither the internal resume after an INTR/NMI exit nor the VMM (which gets EVENTINJ
++ *    back in the VMEnter message) injects it a second time; the APM does not promise that
++ *    #VMEXIT clears EVENTINJ.V (QEMU does);
++ *  - the exit interrupted its delivery (EXITINTINFO.V = 1, e.g. an INTR or NPF while the
++ *    CPU was vectoring it): put it back, so it is retried on the next VMRUN. Without this
++ *    an interrupt injected by the VMM is lost when a host interrupt arrives during its
++ *    delivery, because the kernel resumes the guest itself after an INTR exit.
++ * Software interrupts (INTn) and the INT3/INTO exceptions are not re-injected: RIP still
++ * points at the instruction, which raises them again when re-executed (as KVM does
++ * without NRIP save). */
++static void svm_requeue_event(vcpu_t *vcpu)
++{
++    uint64_t info = VMCB64(vcpu, SEL4_SVM_VMCB_EXITINTINFO);
++    uint32_t type = info & (7u << 8);
++    uint32_t vector = info & 0xffu;
++
++    if (!(info & SEL4_SVM_EVENT_VALID) || type == SEL4_SVM_EVENT_TYPE_SOFT ||
++        (type == SEL4_SVM_EVENT_TYPE_EXCP && (vector == 3 || vector == 4))) {
++        info = 0;
++    }
++    VMCB64(vcpu, SEL4_SVM_VMCB_EVENTINJ) = info;
++}
++
+ exception_t handleVmexit(void)
+ {
+     tcb_t *tcb = NODE_STATE(ksCurThread);
+@@ -803,6 +828,10 @@ exception_t handleVmexit(void)
+ 
+     vcpu->gp_registers[VCPU_EAX] = VMCB64(vcpu, SEL4_SVM_VMCB_RAX);
+ 
++    if (code != SEL4_SVM_EXIT_INVALID) {
++        svm_requeue_event(vcpu);
++    }
++
+     if (code == SEL4_SVM_EXIT_INTR) {
+         NODE_LOCK_IRQ;
+         /* The interrupt is still pending in the local APIC (SVM does not acknowledge it on
+-- 
+2.50.0
+

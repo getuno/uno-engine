@@ -1,0 +1,29 @@
+x86/mm: free the whole PMD-sized vmemmap block on memory hot-remove
+
+Each 128 MiB memory section hot-added into the guest gets its memmap (struct page array, 2 MiB) as one
+order-9 page allocation, not a compound page (mm/sparse-vmemmap.c vmemmap_alloc_block). On hot-remove
+remove_pmd_table -> free_hugepage_table -> free_pagetable(page, order 9), and free_pagetable hands a
+non-reserved page to pagetable_free(), which frees compound_order(page) = 0 pages: 4 KiB of the 2 MiB.
+511 pages leak per removed section. vmstat's nr_memmap_pages goes back down (the accounting is done in
+mm/sparse-vmemmap.c) while nr_free_pages does not. B3 saw it as 12 MiB of the guest's free memory gone per
+512 <-> 1280 MiB virtio-mem cycle (6 sections), docs/B3_REPORT.md.
+
+Free order > 0 blocks with __free_pages(page, order), as the code did before free_pagetable moved to
+pagetable_free(). Page tables (order 0) still go through pagetable_free().
+
+--- a/arch/x86/mm/init_64.c
++++ b/arch/x86/mm/init_64.c
+@@ -1023,6 +1023,13 @@
+ #else
+ 		free_reserved_pages(page, nr_pages);
+ #endif
++	} else if (order) {
++		/*
++		 * A PMD-sized vmemmap block (free_hugepage_table): one order-N
++		 * allocation, not a compound page (vmemmap_alloc_block), so
++		 * pagetable_free() would free its first page only.
++		 */
++		__free_pages(page, order);
+ 	} else {
+ 		pagetable_free(page_ptdesc(page));
+ 	}

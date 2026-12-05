@@ -1,0 +1,8 @@
+[
+ {"name": "erase screen", "expect": "MGR\\|INSTALL: Напишите СТЕРЕТЬ \\(на латинице — STERET\\) и Enter: сотрётся весь диск UNO-NVME-0001, [0-9.]+ ГБ", "timeout": 60},
+ {"name": "keyboard attached", "expect": "MGR\\|INSTALL: keyboard: 1 attached", "timeout": 60, "keys": "x ret"},
+ {"name": "typed x + Enter", "expect": "MGR\\|INSTALL: typed \"X\" \\(1 keys\\)", "timeout": 30},
+ {"name": "refused", "expect": "MGR\\|INSTALL: не стираю, выньте флешку", "timeout": 30},
+ {"name": "install result REFUSED", "expect": "MGR\\|RESULT install: REFUSED", "timeout": 30},
+ {"name": "stopped", "expect": "MGR\\|INSTALL: stopped", "timeout": 30}
+]

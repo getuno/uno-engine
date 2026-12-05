@@ -1,0 +1,13 @@
+diff --git a/manager/ring/src/lib.rs b/manager/ring/src/lib.rs
+index 67b092d..4b37264 100644
+--- a/manager/ring/src/lib.rs
++++ b/manager/ring/src/lib.rs
+@@ -344,7 +344,7 @@ pub fn blk_refuse_status(r: BlkRefuse) -> u32 {
+ /// responses that were never written: only a broken or hostile VMM writes that).
+ pub fn blk_resp_room(head: u32, tail: u32) -> Option<u32> {
+     let used = tail.wrapping_sub(head);
+-    if used > BLK_QUEUE_CAP {
++    if used > BLK_QUEUE_CAP + 1 {
+         return None;
+     }
+     Some(BLK_QUEUE_CAP - used)

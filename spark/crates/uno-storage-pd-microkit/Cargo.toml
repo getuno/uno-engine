@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-storage-pd-microkit"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "The Storage PD as a seL4 Microkit protection domain (x86_64): uno-storage-pd's event loop over the sDDF blk queues of foundation/nvme (NVMe driver + blk_virt) and the fnd-log rings to the Guardian. Linked as a static library with libmicrokit and foundation/nvme/fnd_storage_shim.c (GLUE.md)."
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+uno-storage-pd = { path = "../uno-storage-pd" }
+uno-store-log = { path = "../uno-store-log" }
+dlmalloc = { version = "0.2.14", default-features = false }

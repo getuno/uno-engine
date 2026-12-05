@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-ring-blk"
+license = "GPL-3.0-or-later"
+description = "uno-vmm: the disk (R2/R3) and network (R4) backends in the service VM (docs/RING_CONTRACT_1110.md §5): serve a VM's sDDF block queues in its ring window from a file, its sDDF net queues from a tap device, its snapshots to files and back (R5)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "uno_ring_blk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uno-ring-blk"
+path = "src/main.rs"
+
+# R4: the network backend (bridges a VM's network window to a tap device)
+[[bin]]
+name = "uno-ring-net"
+path = "src/net_main.rs"
+
+# R5: the snapshot backend (a snapshot slot to a file and back)
+[[bin]]
+name = "uno-ring-snap"
+path = "src/snap_main.rs"
+
+[dependencies]
+uno-ring = { path = "../ring" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

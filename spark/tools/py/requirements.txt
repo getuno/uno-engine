@@ -1,0 +1,5 @@
+# componentize-py for both stands: the macOS arm64 wheel and the manylinux x86_64 wheel (the
+# Linux build server). pip --require-hashes accepts the wheel whose hash is listed.
+componentize-py==0.25.1 \
+    --hash=sha256:a556991534cc496207a9d2ca733c4b0f17ed38ef56a8d6b5f1847fdf1225dd1b \
+    --hash=sha256:8623cd8cab8453cb0cd8bf03f3c7103420d06f2f3d360186a280a70a1ca5e89f

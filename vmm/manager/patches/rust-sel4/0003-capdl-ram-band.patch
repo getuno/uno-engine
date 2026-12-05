@@ -1,0 +1,90 @@
+From: Uno Engine <hello@uno4.dev>
+Subject: [PATCH] capdl-initializer: the RAM band must be RAM (uno-vmm)
+
+The frames at fixed physical addresses in the RAM band (manager/sys/ram_band.txt: the drivers' DMA memory, Spark's
+broker) must come from RAM untypeds. A frame there that only a device untyped covers (firmware reserved memory such as
+OVMF's TSEG with SMM, or a hole) stops the start with a line naming it, instead of DMA into nowhere.
+---
+--- a/crates/sel4-capdl-initializer/src/initialize.rs
++++ b/crates/sel4-capdl-initializer/src/initialize.rs
+@@ -99,6 +99,14 @@
+ /// the framebuffer window and the PCI windows
+ const UNO_MAX_WINDOWS: usize = 1 + UNO_PCI_WINDOWS.len();
+ 
++/// uno-vmm: the RAM band [start, end) (manager/sys/ram_band.txt; scripts/m1/ram_band_check.py keeps this copy equal).
++/// Every frame of the spec at a fixed physical address in it is memory the system's drivers do DMA to (NVMe, xHCI, the
++/// net system, Spark's broker). The kernel hands out an address the boot memory map does not call RAM as device memory,
++/// and the initializer would take it from there without a word: firmware's reserved memory (OVMF with SMM keeps
++/// 0x7C00_0000..0x8000_0000 for TSEG; the xHCI's DMA there stopped the controller, 26.11), a hole. A frame of the band
++/// that only a device untyped covers stops the start, with a line naming it.
++const UNO_RAM_BAND: (u64, u64) = (0x6E00_0000, 0x7000_0000);
++
+ /// a window: the placeholder range of the spec, where its frames really go (None: they stay), the ids of its
+ /// frames (contiguous among the objects with a paddr: the tool sorts them by paddr and lets no other region
+ /// overlap a placeholder)
+@@ -353,6 +361,9 @@
+         // Sanity check that all objects with a paddr attached can be allocated.
+         // Currently this is only applicable to Frame objects
+         let mut phys_addrs_ok = true;
++        // uno-vmm: frames of the RAM band that only device memory covers: how many, their span, the first few named
++        let mut uno_band_bad: usize = 0;
++        let mut uno_band_span: (u64, u64) = (u64::MAX, 0);
+         for obj_with_paddr_id in 0..first_obj_without_paddr {
+             let named_obj = self.named_object(obj_with_paddr_id.into());
+             let paddr_base = self.uno_paddr(obj_with_paddr_id, &wins);
+@@ -386,8 +397,55 @@
+                         blueprint.physical_size_bits()
+                     );
+                     phys_addrs_ok = false;
++                } else if candidate_ut.is_device()
++                    && (paddr_range.start as u64) < UNO_RAM_BAND.1
++                    && (paddr_range.end as u64) > UNO_RAM_BAND.0
++                {
++                    if uno_band_bad < 3 {
++                        error!(
++                            "uno: '{}' at {:#x}..{:#x} is in the RAM band {:#x}..{:#x}, but this machine's memory map does not call it RAM (firmware reserved, or a hole): the drivers' DMA would go nowhere",
++                            object_name_or_default(named_obj),
++                            paddr_range.start,
++                            paddr_range.end,
++                            UNO_RAM_BAND.0,
++                            UNO_RAM_BAND.1
++                        );
++                    }
++                    uno_band_bad += 1;
++                    uno_band_span.0 = uno_band_span.0.min(paddr_range.start as u64);
++                    uno_band_span.1 = uno_band_span.1.max(paddr_range.end as u64);
++                }
++            }
++        }
++
++        if uno_band_bad != 0 {
++            error!(
++                "uno: {} frames of the RAM band at {:#x}..{:#x} are not RAM; RAM below 4 GiB in the boot memory map (the kernel's untypeds, adjacent ones joined):",
++                uno_band_bad,
++                uno_band_span.0,
++                uno_band_span.1
++            );
++            let mut run: Option<(u64, u64)> = None;
++            for i_ut in uts_by_paddr.iter().filter(|i_ut| !uts[**i_ut].is_device()) {
++                let ut = &uts[*i_ut];
++                let base = ut.paddr() as u64;
++                let end = base + (1u64 << ut.size_bits());
++                if base >= 0x1_0000_0000 {
++                    continue;
+                 }
++                run = match run {
++                    Some((b, e)) if e == base => Some((b, end)),
++                    Some((b, e)) => {
++                        error!("     [0x{b:0>12x}..0x{e:0>12x})");
++                        Some((base, end))
++                    }
++                    None => Some((base, end)),
++                };
++            }
++            if let Some((b, e)) = run {
++                error!("     [0x{b:0>12x}..0x{e:0>12x})");
+             }
++            panic!("uno: the RAM band is not RAM on this machine: refusing to start (manager/sys/ram_band.txt)");
+         }
+ 
+         if !phys_addrs_ok {

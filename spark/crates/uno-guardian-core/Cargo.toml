@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "uno-guardian-core"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+description = "Uno Foundation guardian core (no_std + alloc): routing, commit protocol with atomic Store::batch and group commit, idempotency, invariants (uno-space), MemStore + JournalSink; tickets and Cedar only through the Policy trait (strategy/foundation/M1_SPEC.md §12, §15)"
+
+[features]
+default = []
+# Hosts with threads (N, S): std::sync::Mutex for the store and the per-space locks. Without it
+# (the guardian PD: one event loop) a spin lock that is never contended.
+std = []
+
+[dependencies]
+uno-space = { path = "../uno-space" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+# The ticket cache key (uno-space hashes with it too).
+sha2 = { version = "0.10", default-features = false }
+# KV values in rows and `value_b64` of the KV builtins (`kv.rs`).
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+# `spark_proto::json::json_cost`: the bound of a `Value` of an untrusted text (`api::json_fits`).
+spark-proto = { path = "../spark-proto" }
+
+[dev-dependencies]
+# examples/restart_bench: the guardian PD's allocator (dlmalloc over a region that only grows)
+dlmalloc = { version = "0.2.14", default-features = false }
+
+[lints.rust]
+# Kani proofs (src/proofs.rs): `cargo kani -p uno-guardian-core`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
