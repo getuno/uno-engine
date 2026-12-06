@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+name: Bug report
+description: Report a reproducible bug in spark/ or vmm/ (not a security vulnerability)
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report undisclosed security vulnerabilities here. See [SECURITY.md](https://github.com/getuno/uno-engine/blob/main/SECURITY.md) (`hello@uno4.dev`, subject `security`).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - spark/
+        - vmm/
+        - Docs / setup
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Version / commit
+      description: Output of `git rev-parse --short HEAD` (or release tag)
+      placeholder: abc1234
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target
+    attributes:
+      label: Environment (hardware or emulator)
+      options:
+        - QEMU TCG
+        - QEMU KVM
+        - Bare metal
+        - Host tests only
+    validations:
+      required: true
+
+  - type: input
+    id: host
+    attributes:
+      label: Host OS & CPU
+      placeholder: Ubuntu 24.04 x86-64, Intel Xeon / AMD EPYC
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour & logs
+      placeholder: Include exact error output or a minimal reproducer.
+    validations:
+      required: true

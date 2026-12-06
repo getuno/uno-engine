@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+name: Feature request
+description: Propose a focused change or improvement for spark/ or vmm/
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - spark/
+        - vmm/
+        - SDK / examples / docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to do, and what is missing or hard today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: Keep it concrete; note any impact on isolation boundaries or toolchains.
+    validations:
+      required: true

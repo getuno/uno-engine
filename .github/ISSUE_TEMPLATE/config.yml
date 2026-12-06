@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: MIT
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/getuno/uno-engine/blob/main/SECURITY.md
+    about: Report vulnerabilities privately to hello@uno4.dev (subject "security"). Do not open a public issue.
