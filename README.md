@@ -52,7 +52,8 @@ Ubuntu 24.04 (x86-64). The two parts build separately.
 git clone https://github.com/getuno/uno-engine
 cd uno-engine/spark && make check-fast      # after the packages in spark/SETUP.md: pinned toolchains,
                                             # seL4 and the engine, booted in QEMU, with the tests
-cd ../vmm && scripts/linux/bootstrap.sh && make deps
+cd ../vmm && scripts/linux/bootstrap.sh && make deps   # after the apt packages of scripts/linux/docker/Dockerfile,
+                                                       # or run it all in that stand: scripts/linux/docker/run.sh make deps
 make x1-intel && make x1-intel-run          # Intel VT-x VMM with a Linux guest, in QEMU
 ```
 

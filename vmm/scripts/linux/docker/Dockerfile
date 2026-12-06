@@ -26,6 +26,9 @@ RUN mkdir -p /opt/uno && UNO_OPT=/opt/uno JOBS=$JOBS sh /tmp/uno/scripts/linux/i
 # hw-check (scripts/hw/test-grub-gen.sh) needs grub-script-check: grub-common, in its own layer after the QEMU
 # build so that adding a tool does not rebuild QEMU (28.10: make hw-batch-next built all 8 images and failed here).
 RUN apt-get update && apt-get install -y --no-install-recommends grub-common && rm -rf /var/lib/apt/lists/*
+# Secure Boot checks (make mok-test-key, efi-sign, efi-sb-vars, efi-sb-test): openssl, sbsign/sbverify, OVMF, virt-fw-vars
+RUN apt-get update && apt-get install -y --no-install-recommends openssl sbsigntool ovmf python3-virt-firmware \
+    && rm -rf /var/lib/apt/lists/*
 # a home for whatever uid run.sh starts us with (it bind-mounts the real one over this)
 RUN mkdir -p /home/build /work && chmod 1777 /home/build /work
 ENV HOME=/home/build LANG=C.UTF-8

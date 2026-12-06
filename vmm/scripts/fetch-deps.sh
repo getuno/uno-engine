@@ -29,7 +29,7 @@ done
 if [ ${#missing[@]} -gt 0 ]; then
   say "missing host tools: ${missing[*]}"
   if [ "$(uname -s)" = Linux ]; then
-    say "  Linux stand: apt (see docs/LINUX_HOST.md) + scripts/linux/install-{qemu,rust,python}.sh"
+    say "  Linux stand: the apt packages of scripts/linux/docker/Dockerfile + scripts/linux/bootstrap.sh"
   else
     say "  brew install qemu dtc dosfstools gptfdisk mtools python@3.14   # dtc comes with qemu"
   fi

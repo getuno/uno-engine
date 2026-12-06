@@ -118,7 +118,7 @@ loader trusts). Replace both keys with your own:
 
 - Our code: **GPL-3.0-or-later** (`LICENSE`): the kernel patches aside, the manager, the VMMs, the drivers and
   the watchdog.
-- What a client or a guest links against or runs: **MIT** (`LICENSE-MIT`): the `uno-ctl` protocol crate
+- What a client or a guest links against or runs: **MIT** (`LICENSES/MIT.txt`): the `uno-ctl` protocol crate
   (`manager/uno-ctl/`), the shared-ring header `manager/ring/uno_ring.h`, the guest tools
   `svm/guest/unoctl*.c` and the guest agent (`d1/guest/uno-agent.c`, `d1/guest/uno_agent_init`).
 - Files derived from libvmm and sDDF examples (header `Copyright …, UNSW`) and our patches to libvmm,
