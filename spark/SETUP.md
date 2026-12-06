@@ -65,13 +65,20 @@ means every suite passed.
 
 | Suite | Where | What it checks |
 |---|---|---|
-| `unit` | host | the protocol, the cell runtime (spark-core), manifests, signing, the deploy check |
+| `unit` | host | the protocol, the cell runtime (spark-core), the gateway (spark-gw), manifests, signing, the deploy check |
+| `s1-test`, `s1-langs` | host | the gateway runs guests in the cell runtime: the host functions, then a guest in each language |
+| `s2-console` | host | quota leases and usage batches against a mock product console that fails on request |
+| `sim-test`, `sim-langs` | host | the same suites through the native model of the cell system (spark-cell-sim): protocol + gateway, no seL4 |
 | `core-no-std` | host | spark-core builds without `std`, as it runs inside a cell |
 | `cells-aarch64`, `cells-x86_64` | QEMU | isolation between cells on seL4 (13 checks each) |
 | `link-unit` | host | the authenticated link between the outside and the broker |
 | `netlog-test` | host | the network console: SHA-256/HMAC vectors, rings, protocol, 3 million garbage frames |
 | `broker-net-test` | host | the broker's TCP/IP path (lwIP) with sanitizers |
 | `netlog-noiommu`, `iommu-gate` | QEMU | without a working IOMMU the NIC is never started and the manager refuses to run |
+| `sel4check-x86_64`, `sel4check-aarch64` | QEMU | the gateway's suites end to end against the node on seL4, over the serial link |
+| `sel4check-x86_64-net` | QEMU | the same over TCP through the emulated Intel NIC, the network console and the broker's TCP/IP |
+| `sel4cpu-x86_64` | QEMU | on a CPU without SSE3..SSE4.2 a cell refuses the app's code and the node stays up |
+| `linkcheck-x86_64` | QEMU | the link when things go wrong: dropped mid-call and mid-upload, no key, garbage, replay, a dead broker |
 | `s0-*` | QEMU / host | the WebAssembly engines (wasmi, Wasmtime) in a seL4 protection domain, an isolation probe |
 
 `CHECK_ONLY='<regex>'` runs only matching suites; `scripts/check-all.sh --list` lists them.

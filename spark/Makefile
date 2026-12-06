@@ -223,7 +223,7 @@ iommu-gate-check:
 	NETCHECK_IOMMU=none $(GATECHECK) $(GATE_OUT)-noiommu-ok --port $(NETCHECK_PORT) --expect devkey
 
 # --- everything: set up, build from a clean tree, run every suite, print a PASS/FAIL table ---
-#   make check-all                 all suites (JS/Python included; about @CHECK_ALL_MIN@ min on a 16-core machine)
+#   make check-all                 all suites (JS/Python included)
 #   make check-fast                without the JS/Python toolchains and suites
 #   CHECK_ONLY='<regex>' CHECK_JOBS=6 nohup make check-all > check.log 2>&1 &
 check-all: FORCE

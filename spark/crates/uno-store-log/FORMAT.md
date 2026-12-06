@@ -419,8 +419,7 @@ checkpoint wrote.
 - `cargo run --release -p uno-store-log --features std --example recovery -- make <file> 1350` then
   `… -- open <file>`: open + replay time and bytes read of a node-sized journal.
 - `fuzz/`: cargo-fuzz targets `parse`, `recover` and `image`. They also build without
-  cargo-fuzz, with libFuzzer flags on the pinned toolchain, the way `fuzz/run.sh` does at the
-  repository root.
+  cargo-fuzz, with libFuzzer flags on the pinned toolchain.
 - `cargo check -p uno-store-log --target x86_64-unknown-none` (or `aarch64-unknown-none`): the
   `no_std` build.
 

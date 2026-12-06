@@ -29,7 +29,8 @@ toolchains, seL4 and the engine built from a clean tree and booted in QEMU, with
 | `hello/`, `net/`, `isolation/` | small seL4 systems: hello world, the network echo, the isolation probe |
 | `pd/`, `system/` | the linker script and the system description template of a protection domain |
 | `spike/` | the `no_std` TLS provider the entry and outbound gateway link |
-| `fuzz/`, `scripts/`, `tools/` | fuzzing, the check driver and stand scripts, toolchain wrappers |
+| `scripts/`, `tools/` | the check driver and stand scripts (`scripts/fuzz-night.sh` runs the cargo-fuzz targets), toolchain wrappers |
+| `fuzz/` | the libFuzzer container; the fuzz targets live next to their code, see `fuzz/README.md` |
 
 ## Licences
 
