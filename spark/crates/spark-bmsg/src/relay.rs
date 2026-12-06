@@ -481,4 +481,15 @@ mod tests {
         assert!(d.piece(&ph(10, 5), &[1; 5]) && d.end(&end(6, 15)));
         assert_eq!(d.take(), Some((vec![1; 5], -6)));
     }
+
+    #[test]
+    fn wrapped_high_offset_piece_is_refused_without_overflow() {
+        let mut d = Down::new();
+        d.head = Some(vec![]);
+        for off in [u64::MAX, u64::MAX - 10, u64::MAX - 127] {
+            let h = MsgHdr { inv: 5, a: off, ..MsgHdr::new(K_FETCH_PIECE, 64) };
+            assert!(!d.piece(&h, &[0x55; 64]), "wrapped offset {off:#x} must be refused");
+        }
+        assert_eq!(d.held(), 0);
+    }
 }

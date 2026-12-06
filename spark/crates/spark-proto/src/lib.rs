@@ -88,7 +88,12 @@ mod pairs {
                 if claimed > N {
                     return Err(A::Error::invalid_length(claimed, &self));
                 }
-                let mut out = Vec::with_capacity(claimed);
+                // Cap initial reservation to <= 4 KiB so a truncated frame cannot buy
+                // hundreds of KiB from a claimed count before its first element is read;
+                // round down to a power of two so Vec doubling hits power-of-two bounds cleanly.
+                let cautious = (4096 / core::mem::size_of::<T>().max(1)).max(1);
+                let pow2 = 1usize << (usize::BITS - 1 - cautious.leading_zeros());
+                let mut out = Vec::with_capacity(claimed.min(pow2));
                 while let Some(entry) = seq.next_element()? {
                     if out.len() == N {
                         return Err(A::Error::invalid_length(N + 1, &self));
@@ -1850,6 +1855,17 @@ mod tests {
             assert!(postcard::from_bytes::<CellOut>(&with_pairs(&cell_out(0), 2, n, false)).is_err(), "{n}");
             assert_eq!(decode(&framed(&with_pairs(&invoke(0), 2, n, false))), Err(DecodeError::Malformed), "{n}");
         }
+        // Truncated SyncHeld claiming SYNC_HELD_MAX and NodeUsage claiming MAX_PAIRS logs:
+        // refused cleanly without reserving the full claimed vector up front.
+        let sync_tag = encode(1, &Frame::SyncHeld { held: vec![] })[HDR];
+        let mut trunc_sync = vec![sync_tag];
+        varint(SYNC_HELD_MAX as u64, &mut trunc_sync);
+        assert_eq!(decode(&framed(&trunc_sync)), Err(DecodeError::Malformed));
+
+        let usage_tag = encode(1, &Frame::NodeUsage { seq: 0, items: vec![], kv: vec![], logs: vec![], logs_dropped: 0 })[HDR];
+        let mut trunc_usage = vec![usage_tag, 1, 0, 0];
+        varint(MAX_PAIRS as u64, &mut trunc_usage);
+        assert_eq!(decode(&framed(&trunc_usage)), Err(DecodeError::Malformed));
     }
 
     #[test]

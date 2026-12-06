@@ -324,7 +324,7 @@ fn down(i: &mut In) {
     let piece = |a: u64, n: usize| -> (MsgHdr, Vec<u8>) {
         let mut h = MsgHdr::new(K_FETCH_PIECE, n);
         (h.inv, h.a) = (ID, a);
-        (h, (a..a + n as u64).map(|x| byte(salt, x)).collect())
+        (h, (0..n as u64).map(|j| byte(salt, a.wrapping_add(j))).collect())
     };
     let end = |a: u64, b: u64| {
         let mut h = MsgHdr::new(K_FETCH_END, 0);
