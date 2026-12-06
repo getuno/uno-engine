@@ -31,7 +31,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
 ## 2. Toolchains (your user, no root)
 
 ```sh
-git clone <this repository> spark && cd spark      # or the spark/ folder of a checkout
+git clone https://github.com/getuno/uno-engine && cd uno-engine/spark
 scripts/setup-linux.sh --core
 ```
 
@@ -92,6 +92,22 @@ console answers nothing to a request that is not signed with its key.
 
 Other entry points: `make -C cells run BOARD=x86_64_generic CONFIG=release WASM=1` (the isolation
 spike), `make -C netlog test` (console host tests), `make run` (the S0 demo, aarch64).
+
+## 5. Rebuild the demo pack (run.uno.place)
+
+```sh
+crates/spark-builder/setup-tools.sh             # once, unless you ran scripts/setup-linux.sh without --core
+make demo-pack                                  # -> build/demo.pack, one `[pack]` line of sha256 per app
+```
+
+This builds the apps in `apps/` with the production builder into the pack the demo node loads at
+start. It needs the JavaScript and Python toolchains: `setup-tools.sh` installs them pinned into
+`~/.cache/spark-tools` (another prefix: pass it as the argument and to make as `SPARK_TOOLS_PREFIX=`);
+a full `scripts/setup-linux.sh` has already put them in `vendor/linux-x86_64/`, which `make demo-pack`
+uses when it is there. The pack is signed with the local TEST key in `build/sign/test-signing.key`
+(`DEMO_SIGN_KEY=` for another). To compare with another build, use the `files` hash of each `[pack]`
+line: it is the same from any clean clone. `bundle` carries the build time, and `code` (the shared
+JS/Python runtime) is not built bit for bit by componentize-js/-py.
 
 ## Proof examples
 

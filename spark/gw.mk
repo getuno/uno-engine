@@ -145,11 +145,12 @@ endif
 # the same from any clean clone, so it is the line to set against another build. `bundle` is what the signed
 # manifest names and carries the build time; `code` is the shared runtime, which componentize-js/-py do not
 # build bit for bit (compare their pinned versions instead).
-# Needs the builder's pinned tools once: crates/spark-builder/setup-tools.sh [SPARK_TOOLS_PREFIX].
+# Needs the builder's pinned tools once: crates/spark-builder/setup-tools.sh [SPARK_TOOLS_PREFIX], or the
+# full scripts/setup-linux.sh (without --core), whose vendor/linux-x86_64 has the same layout and is used if present.
 # LEAN=<dir with sort.wasm fastfib.wasm primes.wasm> (examples/lean) and VERUS=<verus-search.wasm>
 # (examples/verus) add the proof examples as the node has them.
 DEMO_PACK ?= build/demo.pack
-SPARK_TOOLS_PREFIX ?= $(HOME)/.cache/spark-tools
+SPARK_TOOLS_PREFIX ?= $(if $(wildcard $(CURDIR)/vendor/linux-x86_64/py-comp/bin/componentize-py),$(CURDIR)/vendor/linux-x86_64,$(HOME)/.cache/spark-tools)
 DEMO_LEAN_IDS ?= sort fastfib primes
 DEMO_SIGN_KEY ?= $(CURDIR)/build/sign/test-signing.key
 DEMO_PACK_BIN := $(abspath $(or $(CARGO_TARGET_DIR),target))/release/spark-demo-pack
