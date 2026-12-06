@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Uno
 # SPDX-License-Identifier: GPL-3.0-or-later
-# rustup + toolchain 1.99.0 (profile minimal, llvm-tools, aarch64-unknown-none) into $UNO_OPT/{rustup,cargo}.
+# rustup + toolchain 1.99.0 (profile minimal, llvm-tools, aarch64-unknown-none, x86_64-unknown-uefi) into $UNO_OPT/{rustup,cargo}.
 # Nothing outside $UNO_OPT is touched (no ~/.rustup, no shell profile edits).
 # rustup-init is pinned by sha256 (deps.lock); toolchain components are verified by rustup itself
 # against the signed-over-HTTPS channel manifest.
@@ -24,6 +24,6 @@ else
   "$W/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none >/dev/null 2>&1
 fi
 PATH=$CARGO_HOME/bin:$PATH
-rustup toolchain install "$TC" --profile minimal -c llvm-tools -t aarch64-unknown-none --no-self-update
+rustup toolchain install "$TC" --profile minimal -c llvm-tools -t aarch64-unknown-none -t x86_64-unknown-uefi --no-self-update
 rustup default "$TC" >/dev/null
 rustc --version

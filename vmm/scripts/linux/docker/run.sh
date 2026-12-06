@@ -23,7 +23,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 IMAGE=${UNO_IMAGE:-uno-vmm-stand:1}
 JOBS=${JOBS:-5}
 UNO_CACHE=${UNO_CACHE:-$HOME/.cache/uno-vmm-build}
-WT=${UNO_WT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}
+WT=${UNO_WT:-$(cd "$D/../../.." && pwd)}   # the checkout this script is in (in uno-engine: vmm/, not the repo root)
 WT=$(cd "$WT" && pwd)
 NAME=$(basename "$WT")
 say() { printf '[stand] %s\n' "$*" >&2; }

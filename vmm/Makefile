@@ -3474,7 +3474,7 @@ image-nostd:
 #                                     with the TEST key of build/image-sign (QEMU only) -> out/usb/<var>-uno.img
 #   make usb-image-efi EFI_VAR=m1-s64 the stick with our loader and that image -> out/usb/<var>-efi-usb.img
 #   make usb-rehearsal STICK_IMG=out/usb/m1-s64-efi-usb.img   boots it in QEMU+OVMF as the GRUB stick
-# Crates: vendored per machine like image/ (boot/efi/.cargo/config.toml, untracked; cargo vendor).
+# Crates: make deps fetches them (cargo fetch --locked, like image/); the build itself runs --offline.
 EFI_DIR      := $(ROOT)/boot/efi
 EFI_TARGET   ?= $(ROOT)/build/efi-target
 EFI_JOBS     ?= 2

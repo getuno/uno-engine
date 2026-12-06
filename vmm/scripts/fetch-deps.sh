@@ -92,3 +92,7 @@ say "Microkit SDK $SDK: OK"
 
 # --- vendor/spark: Spark's patched Microkit and kernel patches, built from scripts/linux/spark-patches ---
 "$ROOT/scripts/linux/make-spark-mirror.sh"
+
+# --- crates of the workspaces with external deps: image/ and boot/efi/ build with --locked --offline ---
+for w in image boot/efi; do (cd "$ROOT/$w" && rustup run 1.99.0 cargo fetch --locked -q); done
+say "cargo fetch (image, boot/efi): OK"
