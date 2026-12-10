@@ -13,6 +13,14 @@ We aim to acknowledge reports within a few working days and coordinate disclosur
 
 **There is no bug bounty program.** We are glad to credit reporters who want it.
 
+## Assurance
+
+Most of the code at these boundaries is **tested** (property tests, fuzzing, Miri, review), not proved. A few
+parts pass a bounded model checker (CBMC, Kani) within stated bounds. seL4's machine-checked proofs do not
+cover the configuration we run on x86-64 (virtualisation, several cores, MCS CPU budgets, the IOMMU) or our
+kernel patches. What is checked how, boundary by boundary: [`spark/VERIFICATION.md`](spark/VERIFICATION.md)
+and [`vmm/README.md`](vmm/README.md) ("Assurance").
+
 ## Scope
 
 We focus security engineering on the **walls and rails** — the boundaries whose failure breaks tenant isolation, leaks secrets, or compromises the host node:

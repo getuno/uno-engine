@@ -1,14 +1,16 @@
 # Uno Engine
 
-**Runs code with no OS on bare metal, with a formally verified border.¹**
+**Runs code with no OS on bare metal, behind a tested border; parts of it are formally checked.¹**
 
 Each function gets its own WebAssembly cell on the seL4 microkernel: no Linux, no hypervisor, no containers
 underneath. Live demo on one bare-metal server: [run.uno.place](https://run.uno.place).
 
-> ¹ **Proof scope.** seL4's machine-checked proofs do not cover x86 with virtualisation, several cores or an
-> IOMMU, which is how our server runs, and they do not cover our own kernel patches. Today we rely on tests,
-> review and bounded formal checks (see [`vmm/README.md`](vmm/README.md), "Assurance"). Next: a proof pilot on
-> ARM, where seL4's proofs exist.
+> ¹ **Proof scope.** seL4's machine-checked proofs do not cover x86 with virtualisation, several cores, MCS
+> (the kernel-enforced CPU budgets) or an IOMMU, which is how our server runs, and they do not cover our own
+> kernel patches. Most of the border is tested, not proved: property tests, fuzzing, Miri and review, with
+> bounded model checking (CBMC, Kani) on a few parts. What is checked how, boundary by boundary:
+> [`spark/VERIFICATION.md`](spark/VERIFICATION.md) and [`vmm/README.md`](vmm/README.md), "Assurance". Next: a
+> proof pilot on ARM, where seL4's proofs exist.
 
 ## How it works
 
