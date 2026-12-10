@@ -150,10 +150,12 @@ impl<'a> Msg<'a> {
     }
 }
 
+/// `b` is exactly 4 bytes long (from `need(_, 4)`, a `[a..a + 4]` slice or a `chunks(4)` of a length that is a multiple of 4).
 fn u32_of(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().unwrap())
 }
 
+/// `b` is exactly 8 bytes long (from `need(_, 8)`).
 fn u64_of(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
 }
@@ -267,7 +269,8 @@ pub fn verify(server: &Server, request: &[u8], answer: &[u8]) -> Result<Reply, B
         if v != server.version.number() || vers.len() % 4 != 0 || !vers.chunks(4).any(|c| u32_of(c) == v) {
             return Err(Bad::Version);
         }
-    } else if m.get(VER).map(u32_of) != Some(server.version.number()) {
+    } else if u32_of(m.need(VER, 4)?) != server.version.number() {
+        // draft 11: unsigned, outside SREP; exactly 4 bytes (an empty one parses: 0 is a multiple of 4)
         return Err(Bad::Version);
     }
     // the delegation, by the pinned key

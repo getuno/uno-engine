@@ -350,3 +350,42 @@ fn a_window_is_wider_by_the_round_trip() {
     assert_eq!(w, Interval { lo: 1_794_450_000_000 - 1000 - 10_300, hi: 1_794_450_000_000 + 1000 - 10_000 });
     assert_eq!(w.width(), 2_300);
 }
+
+// ---------------------------------------------------------------- draft 11's unsigned VER
+
+/// The tags and values of a message (the recorded answers are well formed).
+fn pairs_of(b: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let rd = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let n = rd(0) as usize;
+    let base = 4 + 4 * (n - 1) + 4 * n;
+    let ends: Vec<usize> = (0..n).map(|i| if i + 1 < n { base + rd(4 + 4 * i) as usize } else { b.len() }).collect();
+    (0..n).map(|i| (rd(4 + 4 * (n - 1) + 4 * i), b[if i == 0 { base } else { ends[i - 1] }..ends[i]].to_vec())).collect()
+}
+
+fn framed(m: Vec<u8>) -> Vec<u8> {
+    let mut a = b"ROUGHTIM".to_vec();
+    a.extend_from_slice(&(m.len() as u32).to_le_bytes());
+    a.extend_from_slice(&m);
+    a
+}
+
+#[test]
+fn draft11_empty_or_oversized_ver_does_not_panic() {
+    // A draft-11 answer carries its version outside the signed part, so anyone who can put a UDP
+    // packet in front of the node can change it. Cloudflare's recorded answer with VER emptied
+    // (a length of 0 is a multiple of 4, so the message parses) or grown to 8 bytes that start with
+    // the right version: refused as a missing VER, before any signature is looked at, never a panic.
+    let f = fixtures().into_iter().find(|f| f.server.version == Version::Draft11).unwrap();
+    let ver = tag("VER");
+    let outer = pairs_of(&f.resp[12..]);
+    assert!(outer.iter().any(|(t, v)| *t == ver && v.len() == 4), "the recorded answer has a 4-byte VER");
+    let with_ver = |v: Vec<u8>| framed(msg(outer.iter().map(|(t, x)| (*t, if *t == ver { v.clone() } else { x.clone() })).collect()));
+    let good = outer.iter().find(|(t, _)| *t == ver).unwrap().1.clone();
+    // rebuilt as it was, it still verifies: only VER differs in the cases below
+    assert!(verify(&f.server, &f.req, &with_ver(good.clone())).is_ok());
+    let mut long = good.clone();
+    long.extend_from_slice(&[0; 4]);
+    for v in [vec![], long, [good.clone(), good].concat()] {
+        assert_eq!(verify(&f.server, &f.req, &with_ver(v.clone())), Err(Bad::Missing(ver)), "VER of {} bytes", v.len());
+    }
+}
