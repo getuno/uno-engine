@@ -163,7 +163,7 @@ int main(void)
         bool src_mac_ok = !f.mac_armed || memcmp(frame + 6, mac, 6) == 0;
         bool src_ip_ok = !f.ip4_armed || rd32(frame + 26) == f.ip4;
         if (type == 0x0800 && (frame[14] >> 4) == 4 && src_mac_ok && src_ip_ok && rd32(frame + 30) != FRAME_FILTER_MMDS_IP4) {
-            __CPROVER_assert(v == FF_PASS, "DOC §5.2б/§5.12: not fully armed, IPv4 to the gateway (non-MMDS) passes");
+            __CPROVER_assert(v == FF_PASS, "DOC §5.2b/§5.12: not fully armed, IPv4 to the gateway (non-MMDS) passes");
         }
     }
     if (!f.mac_armed && !f.ip4_armed) {

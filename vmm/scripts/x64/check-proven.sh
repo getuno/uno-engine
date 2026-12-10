@@ -6,7 +6,7 @@
 # KernelVerificationBuild, one core, no MCS, and therefore no VT-x, no SVM, no IOMMU) is built three
 # times from the SAME directory (paths end up in the binary):
 #   pristine  the upstream tarball as is
-#   spark     + Spark's cells/patches/sel4-*.patch (../spark/) (VT-d fixes; VT-d is off in X64)
+#   spark     + Spark's cells/patches/sel4-*.patch (vendor/spark or SPARK_ENGINE; VT-d fixes; VT-d is off in X64)
 #   ours      + kernel-patches/svm, vtx, mcs — the VT-x kernel line (Spark, X1, G1, U1)
 #   ours_amd  + kernel-patches/svm, amdvi — the AMD-Vi kernel line (P1)
 # and compared: the preprocessed kernel (kernel_all_pp.c, the text l4v's C parser reads; the
@@ -31,10 +31,21 @@ say() { printf '%s\n' "$*" | tee -a "$R" >&2; }
 rm -rf "$W/pristine" "$W/spark" "$W/ours" "$W/ours_amd" "$W/b" "$W/k" "$W"/out.* "$W"/*.diff "$R"
 : > "$R"
 say "== check-proven $(date -u +%Y-%m-%dT%H:%MZ) · seL4 $REV · X64_verified · $(${X86_CROSS}gcc --version | head -1)"
+# Ubuntu's binutils 2.42-4ubuntu2.11 (noble-security, Dec 2026) refuses a call from a section declared without
+# flags (seL4's head.S: `.section .boot.text`): "relocation R_X86_64_PLT32 ... in non-alloc section"; older ld
+# merged it into the code section .boot.text of the C objects. Probe the linker once; if it refuses, head.S.obj
+# gets that section's flags (alloc, code, readonly) before the link, the same in every tree — no source changes.
+FIXBOOT=; pr=$(mktemp -d)
+printf '.section .boot.text\ncall foo\n' > "$pr/a.s"
+printf '.section .boot.text,"ax"\n.globl foo\nfoo: ret\n.text\n.globl _start\n_start: ret\n' > "$pr/b.s"
+if "${X86_CROSS}as" "$pr/a.s" -o "$pr/a.o" && "${X86_CROSS}as" "$pr/b.s" -o "$pr/b.o" \
+   && ! "${X86_CROSS}ld" "$pr/b.o" "$pr/a.o" -o "$pr/x" 2>/dev/null; then FIXBOOT=1; fi
+rm -rf "$pr"
+[ -z "$FIXBOOT" ] || say "linker: ${X86_CROSS}ld refuses seL4's head.S (.boot.text without flags) — head.S.obj gets .boot.text=alloc,code,readonly in every tree"
 
-# spark tree via the usual preparation (tarball, sha256, venv, Spark's patches), svm patches left out
-if [ -z "${SPARK_ENGINE:-}" ] && [ ! -d "$ROOT/../spark-engine/cells/patches" ]; then SPARK_ENGINE=$ROOT/vendor/spark; export SPARK_ENGINE; fi
-SPARK=${SPARK_ENGINE:-$ROOT/../spark-engine}
+# spark tree via the usual preparation (tarball, sha256, venv, Spark's patches), svm patches left out;
+# the patches come from where prepare-src.sh takes them: SPARK_ENGINE, else vendor/spark (made by make deps)
+SPARK=${SPARK_ENGINE:-$ROOT/vendor/spark}
 KPATCH_SKIP="$(ls "$ROOT"/kernel-patches/svm/*.patch | sed 's|.*/\(....\).*|svm/\1|' | tr '\n' ' ')" "$ROOT/scripts/svm/prepare-src.sh" "$W/spark" >/dev/null
 grep -q KernelX86SVM "$W/spark/src/arch/x86/config.cmake" && { say "spark tree carries svm patches — KPATCH_SKIP did not apply"; exit 2; }
 rm -f "$W/spark/.ksrc-stamp"
@@ -64,6 +75,10 @@ build() { # tree -> out.<tree>/
   PATH="$VENV/bin:$PATH" cmake -GNinja -C "$W/b/configs/X64_verified.cmake" -DCROSS_COMPILER_PREFIX="$X86_CROSS" \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DPYTHON3="$VENV/bin/python3" -S "$W/b" -B "$W/k" > "$W/$1.cmake.log" 2>&1 || { cat "$W/$1.cmake.log"; exit 1; }
   PATH="$VENV/bin:$PATH" cmake --build "$W/k" -j "$JOBS" --target kernel.elf kernel_all_pp_wrapper > "$W/$1.build.log" 2>&1 \
+    || { [ -n "$FIXBOOT" ] && ho="$W/k/CMakeFiles/kernel.elf.dir/src/arch/x86/64/head.S.obj" && [ -f "$ho" ] \
+         && "${X86_CROSS}objcopy" --set-section-flags .boot.text=alloc,code,readonly "$ho" \
+         && PATH="$VENV/bin:$PATH" cmake --build "$W/k" -j "$JOBS" --target kernel_all_pp_wrapper >> "$W/$1.build.log" 2>&1 \
+         && (cd "$W/k" && eval "$(PATH="$VENV/bin:$PATH" ninja -t commands kernel.elf | tail -1)") >> "$W/$1.build.log" 2>&1; } \
     || { grep -E -B2 -A12 "error|Error" "$W/$1.build.log" | head -80; exit 1; }
   cp "$W/k/kernel.elf" "$W/k/kernel_all_pp.c" "$W/k/gen_config/kernel/gen_config.h" "$W/out.$1/"
   grep -v '^# [0-9][0-9]* "' "$W/k/kernel_all_pp.c" > "$W/out.$1/kernel_all_pp.nolines.c"
@@ -103,7 +118,7 @@ changed_syms() { grep '^[-+][^-+]' "$W/$1-vs-$2.symbols.txt.diff" 2>/dev/null | 
 
 # 1. Spark's own kernel patches against upstream: reported, not judged here (Spark's decision;
 #    docs/VERIFICATION_MAP.md item 4). 2. ours against spark: the verdict of this script.
-pair pristine spark || say "   spark-engine's patches change the X64_verified kernel: symbols $(changed_syms pristine spark)"
+pair pristine spark || say "   Spark's patches change the X64_verified kernel: symbols $(changed_syms pristine spark)"
 ours_ok=0
 pair spark ours || {
   syms=$(changed_syms spark ours); bad=""
