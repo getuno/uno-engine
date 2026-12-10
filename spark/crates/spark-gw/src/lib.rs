@@ -1714,7 +1714,7 @@ mod tests {
         let m = UnoMachines::new(
             Access::Accounts(vec![7, 8]),
             Caps::default(),
-            Box::new(HttpMachinesApi::new("https://API.uno.example:8443/", Box::new(|a| (a == 7).then(|| "uno_k".to_string())))),
+            Box::new(HttpMachinesApi::new("https://API.uno.example:8443/", Box::new(|a| (a == 7).then(|| "uno_k".to_string()))).unwrap()),
         );
         let spark = |account: u64| Spark {
             account,
@@ -1743,12 +1743,12 @@ mod tests {
         let env = |e: &remote::EdgeRec| e.env.iter().filter(|(k, _)| k != NODE_FETCH.as_bytes() && k != NODE_BODY_MAX.as_bytes()).map(|(k, v)| (String::from_utf8_lossy(k).into(), String::from_utf8_lossy(v).into())).collect::<Vec<(String, String)>>();
         let with = |b: &str| vec![("__UNO_MACHINES_BASE".to_string(), b.to_string()), ("__UNO_MACHINES_CAPS".to_string(), "small,900,300,10".to_string())];
         let e = edge_rec(&spark(7), true, &NoAi, &m, None);
-        assert_eq!(env(&e), with("https://API.uno.example:8443"));
+        assert_eq!(env(&e), with("https://api.uno.example:8443"));
         let s = e.secrets.unwrap();
         let k = s.get(NODE_UNO_KEY).unwrap();
         assert_eq!((k.value.as_slice(), k.hosts.as_slice(), k.readable), (&b"uno_k"[..], &["api.uno.example".to_string()][..], false));
         let e = edge_rec(&spark(8), true, &NoAi, &m, None);
-        assert!(env(&e) == with("https://API.uno.example:8443") && e.secrets.is_none(), "no key: the URL and ceilings only");
+        assert!(env(&e) == with("https://api.uno.example:8443") && e.secrets.is_none(), "no key: the URL and ceilings only");
         let e = edge_rec(&spark(9), true, &NoAi, &m, None);
         assert!(env(&e).is_empty() && e.secrets.is_none(), "no env.UNO for account 9");
         // fetch on the node (GAPS S4): the plan's limits, the same for every Spark of the plan

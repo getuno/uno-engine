@@ -10,7 +10,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 use core::fmt;
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::str::FromStr;
 
 /// Public addresses of the operator's own infrastructure that no app may fetch, fixed when the PD is
@@ -26,8 +26,9 @@ pub fn uno_infra_deny() -> Vec<DenyNet> {
 }
 
 /// An address or a network apps may never fetch: `1.2.3.4`, `1.2.3.0/24`, `2001:db8::/32`.
-/// Kept in canonical form ([`canonical_ip`]); a NAT64/6to4/IPv4-compatible *network* is refused
-/// (`64:ff9b::/96` would stand for all of IPv4), as in the gateway.
+/// Kept in canonical form ([`canonical_ip`]); a mapped or SIIT network `/96+n` is the IPv4 network
+/// `/n`; a NAT64/6to4/IPv4-compatible *network* is refused (`64:ff9b::/96` would stand for all of
+/// IPv4), as in the gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DenyNet {
     addr: IpAddr,
@@ -69,7 +70,7 @@ impl FromStr for DenyNet {
         let Some(p) = prefix else { return Ok(host) };
         let p = match ip {
             IpAddr::V6(v6) if host.addr.is_ipv4() => {
-                if v6.to_ipv4_mapped().is_none() {
+                if v6.to_ipv4_mapped().is_none() && siit_v4(v6).is_none() {
                     return Err(format!("{s:?}: a NAT64, 6to4 or IPv4-compatible network stands for IPv4 addresses; name the IPv4 network itself (a.b.c.d/n)"));
                 }
                 p.checked_sub(96).ok_or_else(bad)?
@@ -89,54 +90,68 @@ impl fmt::Display for DenyNet {
     }
 }
 
-/// The IPv4 address an IPv6 one stands for (IPv4-mapped, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`,
-/// IPv4-compatible `::a.b.c.d`) or the address itself.
+/// The IPv4 address an IPv6 one stands for (IPv4-mapped `::ffff:a.b.c.d`, SIIT `::ffff:0:a.b.c.d`,
+/// NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, IPv4-compatible `::a.b.c.d`) or the address itself.
 pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     let IpAddr::V6(v6) = ip else { return ip };
-    if let Some(v4) = v6.to_ipv4_mapped() {
+    if let Some(v4) = carried_v4(v6) {
         return IpAddr::V4(v4);
     }
     let s = v6.segments();
-    let v4 = |hi: u16, lo: u16| IpAddr::V4(Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8));
-    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-        return v4(s[6], s[7]);
-    }
-    if s[0] == 0x2002 {
-        return v4(s[1], s[2]);
-    }
     if s[0..6] == [0, 0, 0, 0, 0, 0] && !(s[6] == 0 && s[7] <= 1) {
-        return v4(s[6], s[7]);
+        return IpAddr::V4(v4_of(s[6], s[7]));
     }
     ip
 }
 
-/// Public unicast address that guest code may reach.
+fn v4_of(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+}
+
+/// SIIT's IPv4-translated address `::ffff:0:a.b.c.d` (RFC 6145, RFC 7915): a translator on the
+/// way turns it into the IPv4 address `a.b.c.d`.
+fn siit_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    match v6.segments() {
+        [0, 0, 0, 0, 0xffff, 0, hi, lo] => Some(v4_of(hi, lo)),
+        _ => None,
+    }
+}
+
+/// The IPv4 address a connection to `v6` reaches through a mapping or a translator, judged as that
+/// address: IPv4-mapped `::ffff:0:0/96`, SIIT `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`.
+fn carried_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| siit_v4(v6)) {
+        return Some(v4);
+    }
+    let s = v6.segments();
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        return Some(v4_of(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return Some(v4_of(s[1], s[2]));
+    }
+    None
+}
+
+/// Public unicast address that guest code may reach. IPv6: an address that carries IPv4 is judged
+/// by it ([`carried_v4`]); anything else only inside global unicast `2000::/3` — never loopback,
+/// link/site/unique local, multicast, IPv4-compatible, local-use or other NAT64 prefixes
+/// (`64:ff9b:1::/48`, RFC 8215), discard-only, SRv6 or reserved blocks — and there not in the
+/// special-purpose blocks that reach no web server: `2001::/23` (IETF protocol assignments: Teredo,
+/// benchmarking, ORCHID, ORCHIDv2, DRIP, AMT, AS112, anycast), documentation `2001:db8::/32` and
+/// `3fff::/20` (RFC 9637).
 pub fn ip_is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4_public(v4),
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = carried_v4(v6) {
                 return v4_public(v4);
             }
             let s = v6.segments();
-            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-                return v4_public(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
-            }
-            if s[0] == 0x2002 {
-                return v4_public(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8));
-            }
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00 // unique local
-                || (s[0] & 0xffc0) == 0xfe80 // link local
-                || (s[0] & 0xffc0) == 0xfec0 // site local (deprecated)
-                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
-                || (s[0] == 0x2001 && s[1] == 0) // Teredo 2001::/32
-                || (s[0] == 0x2001 && s[1] == 2 && s[2] == 0) // benchmarking 2001:2::/48
-                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) // local-use NAT64 64:ff9b:1::/48
-                || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]) // discard-only
-                || s[0..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible ::a.b.c.d
+            (s[0] & 0xe000) == 0x2000 // global unicast 2000::/3
+                && !(s[0] == 0x2001 && s[1] < 0x0200) // IETF protocol assignments 2001::/23
+                && !(s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+                && !(s[0] == 0x3fff && s[1] < 0x1000) // documentation 3fff::/20
         }
     }
 }
@@ -301,6 +316,50 @@ mod tests {
             assert!(r.is_err(), "{bad:?} must not parse: {r:?}");
         }
         assert_eq!(uno_infra_deny().len(), UNO_INFRA_DENY.split(',').filter(|s| !s.trim().is_empty()).count());
+    }
+
+    /// B4: IPv6 spellings that once passed the guard. SIIT `::ffff:0:a.b.c.d` is judged by the IPv4
+    /// address it carries; IPv6 outside global unicast `2000::/3` is refused, and so are the
+    /// special-purpose blocks inside it (`2001::/23`, `2001:db8::/32`, `3fff::/20`).
+    #[test]
+    fn siit_and_non_global_ipv6_are_refused() {
+        let g = Guard::default();
+        for a in [
+            // SIIT (RFC 6145/7915) around private IPv4
+            "::ffff:0:127.0.0.1", "::ffff:0:169.254.169.254", "::ffff:0:10.0.0.1", "::ffff:0:100.64.0.1", "::ffff:0:0.0.0.0",
+            "::ffff:0:192.168.1.1", "::ffff:0:203.0.113.5",
+            // outside 2000::/3: NAT64 neighbours that are not 64:ff9b::/96, reserved and unassigned blocks
+            "64:ff9b:0:1::127.0.0.1", "64:ff9b:0:1::1.1.1.1", "64:ff9b:1::1.1.1.1", "64:ff9b:1:ffff::1", "::1:0:0:1", "::1:1.1.1.1",
+            "100::1", "100:0:0:1::1", "4000::", "4000::1", "5f00::1", "8000::1", "e000::1", "fe00::1", "fec0::1", "ff02::1",
+            // inside 2000::/3 but not global: documentation 3fff::/20 (RFC 9637), the IETF block 2001::/23
+            // (ORCHID 2001:10::/28, ORCHIDv2 2001:20::/28, DRIP 2001:30::/28, AMT, AS112, anycast)
+            "3fff::1", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", "2001:10::1", "2001:1f:ffff::1", "2001:20::1", "2001:2f:ffff::1",
+            "2001:30::1", "2001:3f:ffff::1", "2001:1::1", "2001:3::1", "2001:4:112::1", "2001:1ff:ffff::1",
+        ] {
+            assert!(!ip_is_public(ip(a)), "{a} must not be public");
+            assert!(!g.allows(ip(a), 443), "{a} must be refused");
+            assert!(g.check(ip(a), 443).is_none(), "{a} must be refused");
+        }
+        for a in [
+            "::ffff:0:1.1.1.1", "64:ff9b::101:101", "2002:101:101::1", "2001:200::1", "2001:4860:4860::8888", "2620:4f:8000::1",
+            "2a00:1450:4001::1", "3fff:1000::1", "3ffe::1", "2606:4700::1111",
+        ] {
+            assert!(ip_is_public(ip(a)), "{a} must be public");
+        }
+        assert_eq!(canonical_ip(ip("::ffff:0:1.2.3.4")), ip("1.2.3.4"));
+        assert_eq!(canonical_ip(ip("::ffff:0:0.0.0.0")), ip("0.0.0.0"));
+        // an infra deny entry holds for the SIIT spelling, and a SIIT network is an IPv4 one, as mapped
+        let d = Guard { deny: alloc::vec!["203.0.114.7".parse().unwrap()], ..Default::default() };
+        for a in ["::ffff:0:203.0.114.7", "::ffff:0:cb00:7207"] {
+            assert!(!d.allows(ip(a), 443), "{a} must be refused");
+        }
+        assert!(g.allows(ip("::ffff:0:203.0.114.7"), 443));
+        let n: DenyNet = "::ffff:0:198.51.100.0/120".parse().unwrap();
+        assert_eq!(n.to_string(), "198.51.100.0/24");
+        assert!(n.contains(ip("198.51.100.9")) && n.contains(ip("::ffff:0:198.51.100.9")) && n.contains(ip("::ffff:198.51.100.9")));
+        assert_eq!("::ffff:0:1.2.3.4".parse::<DenyNet>().unwrap().to_string(), "1.2.3.4/32");
+        assert!("::ffff:0:0:0/95".parse::<DenyNet>().is_err());
+        assert!(DenyNet::host(ip("1.2.3.4")).contains(ip("::ffff:0:1.2.3.4")));
     }
 
     /// TESTS ONLY `dev_shift`: only the dev pairs move, and only when it is set; the default dials

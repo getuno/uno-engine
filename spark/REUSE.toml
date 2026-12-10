@@ -59,6 +59,7 @@ path = [
   "Cargo.lock",
   "README.md",
   "SETUP.md",
+  "VERIFICATION.md",
   "cell-system/broker/Cargo.lock",
   "cell-system/cell/Cargo.lock",
   "cell-system/manager/Cargo.lock",

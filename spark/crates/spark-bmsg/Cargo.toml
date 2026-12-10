@@ -22,3 +22,6 @@ relay = []
 spark-proto = { path = "../spark-proto", optional = true }
 postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
 spark-link = { path = "../spark-link", optional = true }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

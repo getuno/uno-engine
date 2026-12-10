@@ -48,6 +48,8 @@ p256 = { version = "0.13.2", features = ["ecdsa", "pkcs8"] }
 rsa = { version = "0.9", features = ["sha2"] }
 sha2 = { version = "0.10", features = ["oid"] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
+# tests/b4_proptest.rs, b5_proptest.rs, b8_proptest.rs: property tests (B4 SSRF guard, B5, B8)
+proptest = { version = "1", default-features = false, features = ["std"] }
 # tests/secrets.rs (not in the open tree) runs the gateway's own secrets code next to ours
 
 # the tests run TLS handshakes and RSA in pure Rust: optimise the dependencies, not our code

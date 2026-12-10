@@ -690,7 +690,7 @@ impl Core {
                 (MAccess::Off, _) | (_, None) => Arc::new(UnoMachines::off()),
                 (access, Some(base)) => {
                     let keys = machine_keys.clone();
-                    Arc::new(UnoMachines::new(access.clone(), cfg.uno_machines_caps.clone(), Box::new(HttpMachinesApi::new(base, Box::new(move |account| keys.get(account))))))
+                    Arc::new(UnoMachines::new(access.clone(), cfg.uno_machines_caps.clone(), Box::new(HttpMachinesApi::new(base, Box::new(move |account| keys.get(account)))?)))
                 }
             }
         };

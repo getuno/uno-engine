@@ -3296,6 +3296,7 @@ name = "spark-bmsg"
 version = "0.1.0"
 dependencies = [
  "postcard",
+ "proptest",
  "spark-link",
  "spark-proto",
 ]
@@ -3426,6 +3427,7 @@ name = "spark-proto"
 version = "0.1.0"
 dependencies = [
  "postcard",
+ "proptest",
  "serde",
  "serde_json",
 ]

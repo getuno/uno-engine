@@ -43,7 +43,8 @@ pub struct ConsoleSource {
 
 impl ConsoleSource {
     pub fn new(base: &str, token_file: &Path) -> Result<ConsoleSource, String> {
-        let base = base.trim_end_matches('/').to_string();
+        // the gateway token goes there: https://, plain http:// for loopback only
+        let base = spark_gw::console::http::check_base_url(base).map_err(|e| format!("SPARK_UNO_CONSOLE={base:?}: {e}"))?;
         let t = std::fs::read_to_string(token_file).map_err(|e| format!("{}: {e}", token_file.display()))?;
         let token = t.trim().to_string();
         if token.is_empty() || token.len() > 300 || !token.bytes().all(|b| b.is_ascii_graphic()) {
@@ -224,6 +225,21 @@ mod tests {
             self.1.fetch_add(1, Ordering::SeqCst);
             self.0.lock().unwrap().remove(0)
         }
+    }
+
+    #[test]
+    fn console_source_base_url_must_be_https_unless_loopback() {
+        let dir = std::env::temp_dir().join(format!("exit-base-url-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("token");
+        std::fs::write(&token, "gw-token\n").unwrap();
+        for bad in ["http://console.example", "http://localhost.evil.com", "http://127.0.0.1@evil.com"] {
+            assert!(ConsoleSource::new(bad, &token).is_err(), "{bad} must be refused");
+        }
+        for ok in ["https://console.uno.place", "http://127.0.0.1:41400/"] {
+            assert!(ConsoleSource::new(ok, &token).is_ok(), "{ok} must be taken");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     const OK: &str = r#"{"country":"DE","own":false,"exit_ip":"1.2.3.4","proxy":{"kind":"http","host":"1.2.3.4","port":11000,"username":"u1","password":"p1"}}"#;

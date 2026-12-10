@@ -67,7 +67,7 @@ pub fn nonce_hex(n: &[u8; NONCE_LEN]) -> String {
     s
 }
 
-fn host_allowed(patterns: &[String], host: &str) -> bool {
+pub fn host_allowed(patterns: &[String], host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     // one trailing dot is the same host written in full (`api.telegram.org.`, as before 10.11);
     // any other empty label (`.w.test`, `a..w.test`, `w.test..`) is no host a secret is for

@@ -999,6 +999,7 @@ static void test_fetch(void)
         { 192, 0, 0, 8 }, { 192, 0, 2, 1 }, { 198, 18, 0, 1 }, { 198, 19, 255, 1 }, { 198, 51, 100, 7 }, { 203, 0, 113, 9 },
         { 192, 0, 2, 171 } /* ours */, { 192, 0, 2, 129 } /* the gateway */, { 198, 51, 100, 151 } /* a deny entry */,
         { 203, 0, 114, 200 } /* in a deny network */,
+        { 192, 0, 0, 9 }, { 192, 0, 0, 10 }, { 239, 255, 255, 255 }, /* "global" to Python's is_global: netcfg.py must not differ */
     };
     int all = 1;
     for (size_t i = 0; i < sizeof priv / sizeof priv[0]; i++) {
@@ -1012,6 +1013,11 @@ static void test_fetch(void)
     CHECK(all, "... but the public neighbours of those ranges are reachable");
     CHECK(st.st.fetch_tx_bad == bad + 7 + sizeof priv / sizeof priv[0], "every refusal is counted (%llu)",
           (unsigned long long)(st.st.fetch_tx_bad - bad));
+    {
+        size_t n6 = mk_out(p, MY_IP, 50000, SITE_IP, 443, 10);
+        p[0] = 0x60; /* an IPv6 header in place of the IPv4 one: fetch is IPv4-only */
+        CHECK(fetch_tx(p, n6) == 0, "fetch cannot send an IPv6 packet");
+    }
     CHECK(pub_tx(p, mk_out(p, MY_IP, 50000, SITE_IP, 443, 10)) == 0, "the edge cannot send from a fetch port");
     CHECK(fwd_tx(p, mk_out(p, MY_IP, 50000, PEER_IP, 443, 10)) == 0, "the broker cannot send from a fetch port");
 

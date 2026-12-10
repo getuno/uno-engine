@@ -106,12 +106,15 @@ pub struct HttpMachinesApi {
 }
 
 impl HttpMachinesApi {
-    pub fn new(base: &str, key_for: Box<dyn Fn(u64) -> Option<String> + Send + Sync>) -> HttpMachinesApi {
-        HttpMachinesApi {
-            base: base.trim_end_matches('/').to_string(),
+    /// `base`: as [`check_base_url`](crate::console::http::check_base_url) takes it — the account's
+    /// machine key goes there, so `https://` (plain `http://` for loopback only).
+    pub fn new(base: &str, key_for: Box<dyn Fn(u64) -> Option<String> + Send + Sync>) -> Result<HttpMachinesApi, String> {
+        let base = crate::console::http::check_base_url(base).map_err(|e| e.replace("console URL", "boxes API URL"))?;
+        Ok(HttpMachinesApi {
+            base,
             key_for,
             agent: ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(3)).user_agent("Uno-Spark-Gateway/1").build(),
-        }
+        })
     }
 }
 
@@ -1020,6 +1023,16 @@ mod tests {
     /// The real client: the key goes only in the API request, as a bearer token, to `/api/v1`;
     /// the app gets the trimmed answer, never the key.
     #[test]
+    fn http_machines_api_base_url_must_be_https_unless_loopback() {
+        for bad in ["http://console.example", "http://localhost.evil.com", "http://127.0.0.1.evil.com", "http://127.0.0.1@evil.com", "https://k@api.example"] {
+            assert!(HttpMachinesApi::new(bad, Box::new(|_| None)).is_err(), "{bad} must be refused");
+        }
+        for ok in ["https://api.example/", "http://127.0.0.1:9", "http://localhost:9", "http://[::1]:9"] {
+            assert!(HttpMachinesApi::new(ok, Box::new(|_| None)).is_ok(), "{ok} must be taken");
+        }
+    }
+
+    #[test]
     fn the_http_client_sends_the_owners_key_only_to_the_api() {
         use std::io::{Read, Write};
         let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1046,7 +1059,7 @@ mod tests {
             write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             String::from_utf8_lossy(&got).to_string()
         });
-        let api = HttpMachinesApi::new(&format!("http://{addr}/"), Box::new(|a| (a == 85).then(|| "uno_secretkey85".to_string())));
+        let api = HttpMachinesApi::new(&format!("http://{addr}/"), Box::new(|a| (a == 85).then(|| "uno_secretkey85".to_string()))).unwrap();
         let u = UnoMachines::new(Access::All, Caps::default(), Box::new(api));
         let (s, v) = u.handle(85, "bot", "POST", "/v1/run", br#"{"cmd":"echo ok"}"#, WALL);
         assert_eq!(s, 200, "{v}");
@@ -1058,7 +1071,7 @@ mod tests {
         assert!(req.contains("X-Uno-App: spark:bot\r\n"), "{req}");
         assert!(req.contains(r#""cmd":"echo ok""#), "{req}");
         // No key for the account: refused without a request.
-        let api = HttpMachinesApi::new("http://127.0.0.1:9/", Box::new(|_| None));
+        let api = HttpMachinesApi::new("http://127.0.0.1:9/", Box::new(|_| None)).unwrap();
         let u = UnoMachines::new(Access::All, Caps::default(), Box::new(api));
         assert_eq!(u.handle(1, "bot", "POST", "/v1/run", br#"{"cmd":"x"}"#, WALL).1["error"], "no_key");
     }

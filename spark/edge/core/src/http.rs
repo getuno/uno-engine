@@ -187,6 +187,10 @@ fn parse_end(b: &[u8], end: usize, body_rules: bool) -> Parse {
     }
     // the port, if any, is not part of the name an app is found by
     let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host).to_ascii_lowercase();
+    // `Host: :80` names no host at all (RFC 9112 3.2: an invalid Host is a 400), not an empty one
+    if host.is_empty() {
+        return Parse::Bad(400);
+    }
     Parse::Ok(Head { method: method.into(), path: path.into(), host, keep_alive, headers, head_len: end, body_len, chunked, expect_continue, http10: version == "HTTP/1.0" })
 }
 
@@ -197,7 +201,7 @@ fn parse_end(b: &[u8], end: usize, body_rules: bool) -> Parse {
 /// `chunked` (the body's end unknown: 400, as hyper), `chunked` twice (400); codings before
 /// `chunked` (`gzip, chunked`) are ones the edge does not undo: 501 (RFC 9112 6.1). Empty list
 /// elements are ignored (RFC 9110 5.6.1).
-fn te_refused(te: &[&str], version: &str, clen: bool) -> Option<u16> {
+pub fn te_refused(te: &[&str], version: &str, clen: bool) -> Option<u16> {
     if version != "HTTP/1.1" || clen {
         return Some(400);
     }

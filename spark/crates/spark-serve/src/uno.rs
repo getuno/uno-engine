@@ -94,10 +94,8 @@ pub struct Console {
 
 impl Console {
     pub fn new(base: &str) -> Result<Console, String> {
-        let base = base.trim_end_matches('/');
-        if !base.starts_with("https://") && !base.starts_with("http://127.0.0.1") && !base.starts_with("http://localhost") {
-            return Err(format!("SPARK_UNO_CONSOLE={base:?}: https:// only"));
-        }
+        // the gateway token and the clients' uno_ tokens go there: https://, plain http:// for loopback only
+        let base = spark_gw::console::http::check_base_url(base).map_err(|e| format!("SPARK_UNO_CONSOLE={base:?}: {e}"))?;
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_secs(2))
@@ -287,6 +285,16 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    #[test]
+    fn console_base_url_must_be_https_unless_loopback() {
+        for bad in ["http://console.example", "http://localhost.evil.com", "http://127.0.0.1.evil.com", "http://127.0.0.1@evil.com", "http://localhost@evil.com"] {
+            assert!(Console::new(bad).is_err(), "{bad} must be refused");
+        }
+        for ok in ["https://console.uno.place/", "http://127.0.0.1:41400", "http://localhost:8080"] {
+            assert!(Console::new(ok).is_ok(), "{ok} must be taken");
+        }
+    }
 
     struct Table {
         calls: Arc<AtomicU32>,

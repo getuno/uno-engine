@@ -58,5 +58,11 @@ with tempfile.TemporaryDirectory() as d:
     check(run(d, PROD[:-1] + ["fetch_dev_shift=40000"])[0] != 0, "a shift without test pairs is refused")
     check(run(d, TEST + ["fetch_dev_shift=60000"])[0] != 0, "a shift past port 65535 is refused")
     check(run(d, ["fetch=", "fetch_dev_shift=1000"])[0] != 0, "a shift without fetch is refused")
+    key = "A" * 43 + "="  # 32 zero bytes in base64: only the address is under test here
+    rc, js, _, _ = run(d, PROD + ["fetch_time=rt:162.159.200.1:2002:1:" + key])
+    check(rc == 0 and "162.159.200.1" in js, "fetch_time takes a public time server")
+    # proto.c fetch_public() refuses these; Python's is_global calls them global (multicast 224/4, 192.0.0.9, 192.0.0.10)
+    for a in ("192.0.0.9", "192.0.0.10", "224.0.0.1", "239.255.255.255", "240.0.0.1", "100.64.0.1", "10.0.2.2", "198.18.0.1"):
+        check(run(d, PROD + ["fetch_time=rt:%s:2002:1:%s" % (a, key)])[0] != 0, "fetch_time refuses non-public/multicast/special IPv4 %s" % a)
 print("netcfg: %s" % ("ALL PASS" if not fails else "%d FAILED" % fails))
 sys.exit(1 if fails else 0)

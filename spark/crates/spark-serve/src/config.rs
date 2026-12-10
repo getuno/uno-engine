@@ -444,6 +444,12 @@ pub fn valid_domain(d: &str) -> bool {
         && d.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
 }
 
+/// A service base URL from the environment (`name`): tokens and keys go there, so `https://`, plain
+/// `http://` only for exact loopback, no credentials, query or fragment — spark-gw's one rule.
+fn base_url(name: &str, u: &str) -> Result<String, String> {
+    spark_gw::console::http::check_base_url(u).map_err(|e| format!("{name}={u:?}: {}", e.replace("console URL", "the URL")))
+}
+
 impl Config {
     pub fn from_env() -> Result<Config, String> {
         let domain = var("SPARK_DOMAIN").ok_or("SPARK_DOMAIN is not set (apps live at <name>.SPARK_DOMAIN)")?.to_ascii_lowercase();
@@ -557,7 +563,7 @@ impl Config {
             access_file: var("SPARK_ACCESS_FILE").unwrap_or_else(|| "/etc/spark-serve/access.conf".into()).into(),
             uno_console: match var("SPARK_AUTH").as_deref() {
                 None | Some("tokens") => None,
-                Some("uno") => Some(var("SPARK_UNO_CONSOLE").unwrap_or_else(|| "https://console.uno.place".into())),
+                Some("uno") => Some(base_url("SPARK_UNO_CONSOLE", &var("SPARK_UNO_CONSOLE").unwrap_or_else(|| "https://console.uno.place".into()))?),
                 Some(o) => return Err(format!("SPARK_AUTH={o:?}: tokens (default) or uno")),
             },
             uno_gateway_token_file: var("SPARK_UNO_GATEWAY_TOKEN_FILE").map(PathBuf::from),
@@ -582,15 +588,13 @@ impl Config {
             uno_apps_paid: some(num("SPARK_UNO_APPS_PAID", 0)?).map(|n| n.min(u32::MAX as u64) as u32),
             ai_url: match var("SPARK_AI_URL") {
                 None => None,
-                Some(u) if u.starts_with("https://") || u.starts_with("http://127.0.0.1") => Some(u.trim_end_matches('/').to_string()),
-                Some(u) => return Err(format!("SPARK_AI_URL={u:?}: https:// only")),
+                Some(u) => Some(base_url("SPARK_AI_URL", &u)?),
             },
             ai_model: var("SPARK_AI_MODEL").unwrap_or_else(|| "default".into()),
             uno_machines: spark_gw::uno_machines::Access::parse(&var("SPARK_UNO_MACHINES").unwrap_or_default()).map_err(|e| format!("SPARK_UNO_MACHINES: {e}"))?,
             uno_machines_url: match var("SPARK_UNO_MACHINES_URL") {
                 None => None,
-                Some(u) if u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost") => Some(u.trim_end_matches('/').to_string()),
-                Some(u) => return Err(format!("SPARK_UNO_MACHINES_URL={u:?}: https:// only")),
+                Some(u) => Some(base_url("SPARK_UNO_MACHINES_URL", &u)?),
             },
             uno_machines_caps: spark_gw::uno_machines::Caps::new(
                 &var("SPARK_UNO_MACHINES_MAX_SIZE").unwrap_or_else(|| "small".into()),
@@ -841,5 +845,34 @@ impl Config {
             fetch_parallel_paid: spark_gw::plan::FETCH_PARALLEL_PAID,
             fetch_threads_max: spark_gw::plan::FETCH_THREADS_MAX,
         }
+    }
+}
+
+#[cfg(test)]
+mod base_url_tests {
+    use super::base_url;
+
+    #[test]
+    fn service_urls_are_https_unless_exact_loopback() {
+        for ok in ["https://console.uno.place", "https://ai.example/v1/", "http://127.0.0.1:41400", "http://localhost:8080", "http://[::1]:8080"] {
+            assert!(base_url("SPARK_AI_URL", ok).is_ok(), "{ok} must be taken");
+        }
+        for bad in [
+            "http://console.example",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://localhost@evil.com",
+            "http://user@127.0.0.1",
+            "https://user:pw@console.example",
+            "https://console.example/?x=1",
+            "https://console.example/#f",
+            "ftp://console.example",
+            "console.example",
+        ] {
+            let e = base_url("SPARK_UNO_MACHINES_URL", bad).expect_err(bad);
+            assert!(e.starts_with("SPARK_UNO_MACHINES_URL="), "{e}");
+        }
+        assert_eq!(base_url("SPARK_UNO_CONSOLE", "https://Console.Uno.Place/").unwrap(), "https://console.uno.place");
     }
 }

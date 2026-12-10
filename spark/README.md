@@ -12,6 +12,9 @@ whole node: the seL4 patches, the protection domains, the runtime crates, the SD
 Build and test it on Ubuntu 24.04 (x86-64): [`SETUP.md`](SETUP.md), then `make check-fast` (pinned
 toolchains, seL4 and the engine built from a clean tree and booted in QEMU, with the test suites).
 
+What is checked by a model checker, what is tested, and what is outside the scope of verification:
+[`VERIFICATION.md`](VERIFICATION.md).
+
 ## Layout
 
 | Folder | What |

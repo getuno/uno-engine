@@ -224,6 +224,17 @@ def time_servers(c):
     return [(n, a, p) for n, a, p, _ in out]
 
 
+def v4_public(a):
+    """netlog proto.c v4_private() negated, 1:1 with fetch/core guard.rs and spark-gw fetch.rs v4_public().
+    Not ipaddress's is_global: that calls multicast 224/4 and 192.0.0.9, 192.0.0.10 global."""
+    o = a.packed
+    return not (o[0] == 0 or o[0] == 10 or o[0] == 127 or (o[0] == 100 and (o[1] & 0xc0) == 64)
+                or (o[0] == 169 and o[1] == 254) or (o[0] == 172 and (o[1] & 0xf0) == 16) or (o[0] == 192 and o[1] == 168)
+                or (o[0] == 192 and o[1] == 0 and o[2] == 0) or (o[0] == 192 and o[1] == 0 and o[2] == 2)
+                or (o[0] == 198 and (o[1] & 0xfe) == 18) or (o[0] == 198 and o[1] == 51 and o[2] == 100)
+                or (o[0] == 203 and o[1] == 0 and o[2] == 113) or o[0] >= 224)
+
+
 def fetch_check(c, ip, gw):
     if c["fetch"] not in ("", "1"):
         raise ValueError("fetch must be empty or 1")
@@ -253,7 +264,7 @@ def fetch_check(c, ip, gw):
             raise ValueError("fetch_dev_shift %d: the shifted ports must stay 1..65535" % shift)
     for name, a, p in time_servers(c):
         # the same wall as netlog's fetch_public(): a time server must be a public address fetch may reach
-        if not a.is_global or a in (ip, gw) or any(a in n for n in deny):
+        if not v4_public(a) or a in (ip, gw) or any(a in n for n in deny):
             raise ValueError("fetch_time %s: %s is not a public address fetch may reach" % (name, a))
     own = [("port", c["port"]), ("pub", c["pub"]), ("pub_http", c["pub_http"]), ("fwd", c["fwd"])]
     if c["fwd"]:

@@ -284,7 +284,7 @@ def add_io_address_space(xml, bdf, domain):
     lines = [
         "    <!-- Foundation: the only memory the NVMe can reach by DMA, identity-mapped (iova = paddr) so the",
         "         driver programs physical addresses as upstream does. Without this element every DMA of the",
-        "         device faults under VT-d; without VT-d nothing confines the device (docs/IOMMU_GATE.md). -->",
+        "         device faults under VT-d; without VT-d nothing confines the device. -->",
         '    <io_address_space name="fnd_nvme" peripheral_id="%s" domain_id="%d">' % (bdf, domain),
     ]
     for name, paddr in dma_region_names(xml):
