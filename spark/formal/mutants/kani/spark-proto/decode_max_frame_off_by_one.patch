@@ -1,0 +1,13 @@
+diff --git a/crates/spark-proto/src/lib.rs b/crates/spark-proto/src/lib.rs
+index 8684ab51..8486df52 100644
+--- a/crates/spark-proto/src/lib.rs
++++ b/crates/spark-proto/src/lib.rs
+@@ -1061,7 +1061,7 @@ pub fn decode(buf: &[u8]) -> Result<(u64, Frame, usize), DecodeError> {
+         return Err(DecodeError::Short);
+     }
+     let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+-    if len > MAX_FRAME {
++    if len > MAX_FRAME + 1 {
+         return Err(DecodeError::TooBig);
+     }
+     if len < 10 {

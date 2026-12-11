@@ -1,0 +1,13 @@
+diff --git a/crates/spark-proto/src/lib.rs b/crates/spark-proto/src/lib.rs
+index 8684ab51..e6ee2e46 100644
+--- a/crates/spark-proto/src/lib.rs
++++ b/crates/spark-proto/src/lib.rs
+@@ -1910,7 +1910,7 @@ pub fn request_bearer(head: &[u8]) -> Option<Vec<u8>> {
+         None => json_header_value(head, b"authorization")?,
+     };
+     let v = value.trim_ascii();
+-    let t = v.get(..7).filter(|p| p.eq_ignore_ascii_case(b"bearer ")).map(|_| v[7..].trim_ascii())?;
++    let t = v.get(..7).filter(|p| p.eq_ignore_ascii_case(b"bearer ")).map(|_| &v[7..])?;
+     (!t.is_empty()).then(|| t.to_vec())
+ }
+ 

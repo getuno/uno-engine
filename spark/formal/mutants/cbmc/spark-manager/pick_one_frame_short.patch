@@ -1,0 +1,13 @@
+diff --git a/cell-system/manager/region.h b/cell-system/manager/region.h
+index 0f00fe57..80854329 100644
+--- a/cell-system/manager/region.h
++++ b/cell-system/manager/region.h
+@@ -44,7 +44,7 @@ static inline int rgn_pick(const struct region *g, int max, uint64_t n, bool *fr
+ {
+     int best = -1, empty = -1;
+     for (int i = 0; i < max; i++) {
+-        if (g[i].state == RGN_DEAD && g[i].held >= n && (best < 0 || g[i].held < g[best].held)) best = i;
++        if (g[i].state == RGN_DEAD && g[i].held + 1 >= n && (best < 0 || g[i].held < g[best].held)) best = i;
+         if (g[i].state == RGN_EMPTY && empty < 0) empty = i;
+     }
+     *fresh = best < 0;

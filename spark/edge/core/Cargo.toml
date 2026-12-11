@@ -47,3 +47,7 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 smoltcp = { path = "../smoltcp" }
 
 [workspace]
+
+[lints.rust]
+# Kani proofs (src/http_kani.rs): `cargo kani --exact --harness http::kani_proofs::<name>`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

@@ -19,6 +19,7 @@ pub mod kv_move;
 pub mod exec;
 pub mod exit_ip;
 pub mod fetch;
+pub mod ip_rules;
 pub mod meter;
 pub mod plan;
 pub mod remote;

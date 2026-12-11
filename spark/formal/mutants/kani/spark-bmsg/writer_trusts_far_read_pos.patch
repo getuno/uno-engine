@@ -1,0 +1,13 @@
+diff --git a/crates/spark-bmsg/src/lib.rs b/crates/spark-bmsg/src/lib.rs
+index 50231f2f..cc1ace19 100644
+--- a/crates/spark-bmsg/src/lib.rs
++++ b/crates/spark-bmsg/src/lib.rs
+@@ -1237,7 +1237,7 @@ impl Writer {
+ 
+     fn free(&self) -> Result<usize, RingError> {
+         let r = self.raw.word(OFF_RPOS).load(Ordering::Acquire);
+-        if r > self.w || self.w - r > self.raw.cap {
++        if r > self.w {
+             return Err(RingError::PeerBroken);
+         }
+         Ok((self.raw.cap - (self.w - r)) as usize)

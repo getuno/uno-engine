@@ -1,0 +1,13 @@
+diff --git a/crates/spark-proto/src/cont.rs b/crates/spark-proto/src/cont.rs
+index 918ac588..97c1999e 100644
+--- a/crates/spark-proto/src/cont.rs
++++ b/crates/spark-proto/src/cont.rs
+@@ -104,7 +104,7 @@ impl Assembly {
+         if offset == 0 {
+             // A new message; a half-gathered one is dropped with no word from the sender.
+             self.clear();
+-            if total > self.limit {
++            if total > self.limit + 1 {
+                 return Push::Refused(Refusal::TooLarge);
+             }
+             if data.is_empty() || data.len() > total {

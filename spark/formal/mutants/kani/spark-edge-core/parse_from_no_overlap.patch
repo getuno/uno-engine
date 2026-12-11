@@ -1,0 +1,11 @@
+--- a/edge/core/src/http.rs
++++ b/edge/core/src/http.rs
+@@ -76,7 +76,7 @@
+ /// the end is found (or the head is refused) `scanned` is 0 again.
+ pub fn parse_from(b: &[u8], scanned: &mut usize) -> Parse {
+     let lim = b.len().min(HEAD_MAX);
+-    let from = (*scanned).min(lim).saturating_sub(3);
++    let from = (*scanned).min(lim);
+     match find_end(&b[from..lim]) {
+         Some(e) => {
+             *scanned = 0;

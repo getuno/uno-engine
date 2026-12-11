@@ -25,3 +25,7 @@ spark-link = { path = "../spark-link", optional = true }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+# Kani proofs (src/kani_proofs.rs): `cargo kani -p spark-bmsg`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

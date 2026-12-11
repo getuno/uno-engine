@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-manager-kani"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Kani proofs of the cell manager's KV meter (src/cellmsg.rs kv_gate), on the image's own file included by path. Host only: nothing an image is built from depends on it."
+
+# Its own workspace: the image builds and `make check-fast` never see it.
+[workspace]
+
+[dependencies]
+spark-proto = { path = "../../../crates/spark-proto" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+# `alloc` with a model `BTreeMap`, taken as `alloc` under Kani only (src/lib.rs).
+spark-alloc-model = { path = "alloc-model" }
+
+[lints.rust]
+# Kani proofs (src/kani_proofs.rs): `cargo kani --harness ...` from this folder.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

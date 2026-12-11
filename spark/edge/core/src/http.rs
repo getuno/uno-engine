@@ -1023,3 +1023,8 @@ mod open_tests {
         assert_eq!(out, pieces.concat());
     }
 }
+
+// Kani proofs of the parser and the chunked decoder (`cargo kani`, not built otherwise).
+#[cfg(kani)]
+#[path = "http_kani.rs"]
+mod kani_proofs;

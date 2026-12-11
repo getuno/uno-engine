@@ -1,0 +1,11 @@
+--- a/edge/core/src/http.rs
++++ b/edge/core/src/http.rs
+@@ -202,7 +202,7 @@
+ /// `chunked` (`gzip, chunked`) are ones the edge does not undo: 501 (RFC 9112 6.1). Empty list
+ /// elements are ignored (RFC 9110 5.6.1).
+ pub fn te_refused(te: &[&str], version: &str, clen: bool) -> Option<u16> {
+-    if version != "HTTP/1.1" || clen {
++    if clen {
+         return Some(400);
+     }
+     let codings = te.iter().flat_map(|v| v.split(',')).map(|c| c.trim_matches(|c| c == ' ' || c == '\t')).filter(|c| !c.is_empty());

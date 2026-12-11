@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "spark-alloc-model"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "For the Kani proofs of cellmsg.rs only: `alloc` as it is, but with `collections::BTreeMap` a sorted-Vec model of the map (the methods cellmsg.rs and its proofs use), so the model checker sees a few array operations instead of the B-tree's node code. Its test holds it equal to the real BTreeMap."
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

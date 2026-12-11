@@ -1,0 +1,13 @@
+diff --git a/fetch/core/src/dns.rs b/fetch/core/src/dns.rs
+index e6302a48..e1351875 100644
+--- a/fetch/core/src/dns.rs
++++ b/fetch/core/src/dns.rs
+@@ -148,7 +148,7 @@ fn read_name(p: &[u8], mut at: usize) -> Option<(String, usize)> {
+             0xc0 => {
+                 let lo = *p.get(at + 1)? as usize;
+                 if end.is_none() {
+-                    end = Some(at + 2);
++                    end = Some(at + 3);
+                 }
+                 jumps += 1;
+                 if jumps > 32 {

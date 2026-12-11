@@ -1,0 +1,13 @@
+diff --git a/crates/spark-proto/src/lib.rs b/crates/spark-proto/src/lib.rs
+index 8684ab51..63347044 100644
+--- a/crates/spark-proto/src/lib.rs
++++ b/crates/spark-proto/src/lib.rs
+@@ -1296,7 +1296,7 @@ pub mod cell {
+         }
+         let ((outcome, usage, response), after) = postcard::take_from_bytes::<(Outcome, Usage, Option<(Vec<u8>, u64)>)>(rest).ok()?;
+         let (head, body_len) = response?;
+-        Some(DoneHead { outcome, usage, head, body_len: usize::try_from(body_len).ok()?, body_at: first.len() - after.len() })
++        Some(DoneHead { outcome, usage, head, body_len: usize::try_from(body_len).ok()?, body_at: first.len() - after.len() + 1 })
+     }
+ 
+     /// Bytes of the encoded [`CellOut::Done`] that follow a response's body, at most: the error

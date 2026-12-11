@@ -1,0 +1,13 @@
+diff --git a/fetch/core/src/ip_rules.rs b/fetch/core/src/ip_rules.rs
+index 81ac9ab6..3417553d 100644
+--- a/fetch/core/src/ip_rules.rs
++++ b/fetch/core/src/ip_rules.rs
+@@ -77,7 +77,7 @@ pub(crate) fn siit_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+ /// The IPv4 address a connection to `v6` reaches through a mapping or a translator, judged as that
+ /// address: IPv4-mapped `::ffff:0:0/96`, SIIT `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`.
+ fn carried_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+-    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| siit_v4(v6)) {
++    if let Some(v4) = v6.to_ipv4_mapped() {
+         return Some(v4);
+     }
+     let s = v6.segments();

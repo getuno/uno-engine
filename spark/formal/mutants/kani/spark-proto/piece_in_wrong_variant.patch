@@ -1,0 +1,13 @@
+diff --git a/crates/spark-proto/src/lib.rs b/crates/spark-proto/src/lib.rs
+index 8684ab51..3e1e93ed 100644
+--- a/crates/spark-proto/src/lib.rs
++++ b/crates/spark-proto/src/lib.rs
+@@ -1141,7 +1141,7 @@ pub mod cell {
+     /// The encoding of `CellIn::Piece { data, end }` without building the variant.
+     pub fn piece_in(data: &[u8], end: i32) -> Vec<u8> {
+         let mut v = Vec::with_capacity(data.len() + 16);
+-        v.push(6); // variant 6, `Piece` (a test holds it)
++        v.push(5); // variant 6, `Piece` (a test holds it)
+         postcard::to_extend(&(data, end), v).expect("postcard encode into Vec cannot fail")
+     }
+ 

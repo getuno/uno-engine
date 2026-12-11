@@ -1,0 +1,13 @@
+diff --git a/crates/spark-bmsg/src/lib.rs b/crates/spark-bmsg/src/lib.rs
+index 50231f2f..8ad9491b 100644
+--- a/crates/spark-bmsg/src/lib.rs
++++ b/crates/spark-bmsg/src/lib.rs
+@@ -1080,7 +1080,7 @@ impl MsgHdr {
+             K_TIMERS_IMPORT => len >= 1 && len <= TIMERS_REC_MAX,
+             K_EDGE_CERT_SET => len >= 1 && len <= EDGE_CHAIN_MAX,
+             K_ARTIFACT => len >= 32 && len <= 32 + SIGNED_LEN && self.b <= 2,
+-            K_CHUNK => len > 32 && len <= 32 + CHUNK_MAX,
++            K_CHUNK => len > 32 && len <= 32 + 2 * CHUNK_MAX,
+             K_DEPLOY => len == 32 || len == 64,
+             K_DEPLOY_SIGNED => len >= 2 + SIGNED_LEN && len <= 1 + APP_NAME_MAX + SIGNED_LEN,
+             K_INVOKE => len >= 1 && len <= CELL_MSG_MAX,

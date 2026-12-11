@@ -1,0 +1,11 @@
+--- a/edge/core/src/http.rs
++++ b/edge/core/src/http.rs
+@@ -345,7 +345,7 @@
+                 if room == 0 {
+                     return (i, Chunk::Full);
+                 }
+-                let n = self.left.min(input.len() - i).min(room);
++                let n = self.left.min(input.len() - i);
+                 out.extend_from_slice(&input[i..i + n]);
+                 (i, self.left, self.got) = (i + n, self.left - n, self.got + n);
+                 if self.left == 0 {

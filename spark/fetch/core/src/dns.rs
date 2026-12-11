@@ -262,6 +262,10 @@ fn parse_inner(p: &[u8], id: u16, name: &str) -> Option<Parsed> {
     Some(Parsed::Answer(Answer::NoData, u32::MAX))
 }
 
+#[cfg(kani)]
+#[path = "dns_kani.rs"]
+mod kani_proofs;
+
 impl Resolver {
     pub fn new(cfg: DnsConfig) -> Self {
         Resolver { cfg, cache: BTreeMap::new(), queries: Vec::new(), stats: DnsStats::default() }

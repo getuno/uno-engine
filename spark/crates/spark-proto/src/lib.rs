@@ -24,6 +24,11 @@ pub mod evict;
 pub mod json;
 pub mod store;
 
+#[cfg(kani)]
+mod kani_proofs;
+#[cfg(any(kani, test))]
+mod kani_ref;
+
 pub const PROTO_VERSION: u16 = 1;
 
 /// 8-byte marker a cell system sends once, before its first frame, so the gateway can resync past

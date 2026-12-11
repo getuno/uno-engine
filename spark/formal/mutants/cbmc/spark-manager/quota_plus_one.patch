@@ -1,0 +1,13 @@
+diff --git a/cell-system/manager/engine.c b/cell-system/manager/engine.c
+index 43bf672c..eab0bced 100644
+--- a/cell-system/manager/engine.c
++++ b/cell-system/manager/engine.c
+@@ -995,7 +995,7 @@ uint64_t eng_cell_serial(int k) { return k >= 0 && k < MAX_CELLS ? cells[k].seri
+  * unwind with the reason. */
+ static uint16_t blk_take(struct cell *c)
+ {
+-    if (c->nblk >= c->quota_blk) { fail_code = DEATH_MEMLIMIT; die("cell memory quota"); }
++    if (c->nblk > c->quota_blk) { fail_code = DEATH_MEMLIMIT; die("cell memory quota"); }
+     while (!pool_nfree && spark_reclaim((int)(c - cells))) {}
+     if (!pool_nfree) { fail_code = DEATH_NOMEM; die("pool empty"); }
+     uint16_t b = pool_free[--pool_nfree];

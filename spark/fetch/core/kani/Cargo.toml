@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Uno
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The Kani runner for the fetch PD's border proofs: it compiles the PRODUCT files
+# (../src/ip_rules.rs, ../src/guard.rs, ../src/dns.rs) through #[path], with only the one
+# dependency they need, so CBMC runs on the code as shipped without building rustls, RSA and
+# the rest of the fetch PD (they do not fit a 4 GB machine's disk next to Kani).
+#   cd fetch/core/kani && cargo kani --harness guard::kani_proofs:: --harness dns::kani_proofs::
+[package]
+name = "spark-fetch-core-kani"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

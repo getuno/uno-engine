@@ -1,0 +1,11 @@
+--- a/edge/core/src/http.rs
++++ b/edge/core/src/http.rs
+@@ -94,7 +94,7 @@
+ }
+ 
+ fn parse_with(b: &[u8], body_rules: bool) -> Parse {
+-    match find_end(&b[..b.len().min(HEAD_MAX)]) {
++    match find_end(&b[1..b.len().min(HEAD_MAX)]) {
+         Some(e) => parse_end(b, e, body_rules),
+         None if b.len() >= HEAD_MAX => Parse::Bad(431),
+         None => Parse::Need,

@@ -58,6 +58,10 @@ opt-level = 2
 
 [workspace]
 
+[lints.rust]
+# Kani proofs (src/guard_kani.rs, src/dns_kani.rs), run from the slim crate kani/ (see its Cargo.toml).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 # small target dir (the build machine's disk is shared): no debug info, no incremental cache
 [profile.dev]
 debug = 0

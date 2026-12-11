@@ -83,6 +83,12 @@ impl Assembly {
         self.total
     }
 
+    /// The bytes reserved for the open message (Kani proofs only).
+    #[cfg(kani)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
     /// Forget the open message and free its buffer.
     pub fn clear(&mut self) {
         self.total = 0;

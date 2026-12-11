@@ -1,0 +1,12 @@
+--- a/edge/core/src/http.rs
++++ b/edge/core/src/http.rs
+@@ -142,9 +142,6 @@
+         }
+         headers.push((k.to_ascii_lowercase(), String::from(v)));
+         if k.eq_ignore_ascii_case("host") {
+-            if host.is_some() {
+-                return Parse::Bad(400);
+-            }
+             host = Some(v);
+         } else if k.eq_ignore_ascii_case("content-length") {
+             let n = match v.parse::<usize>() {

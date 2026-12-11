@@ -1,0 +1,13 @@
+diff --git a/fetch/core/src/ip_rules.rs b/fetch/core/src/ip_rules.rs
+index 81ac9ab6..f1ef3266 100644
+--- a/fetch/core/src/ip_rules.rs
++++ b/fetch/core/src/ip_rules.rs
+@@ -32,7 +32,7 @@ impl DenyNet {
+ 
+     /// Whether `ip`, in any spelling, is in this network.
+     pub fn contains(&self, ip: IpAddr) -> bool {
+-        match (self.addr, canonical_ip(ip)) {
++        match (self.addr, ip) {
+             (IpAddr::V4(n), IpAddr::V4(a)) => {
+                 let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+                 (u32::from(n) & mask) == (u32::from(a) & mask)

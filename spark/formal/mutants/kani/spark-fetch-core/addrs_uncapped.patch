@@ -1,0 +1,13 @@
+diff --git a/fetch/core/src/dns.rs b/fetch/core/src/dns.rs
+index e6302a48..861bbf18 100644
+--- a/fetch/core/src/dns.rs
++++ b/fetch/core/src/dns.rs
+@@ -242,7 +242,7 @@ fn parse_inner(p: &[u8], id: u16, name: &str) -> Option<Parsed> {
+         let mut a_ttl = u32::MAX;
+         for (owner, typ, t, data, _) in &recs {
+             if *owner == cur && *typ == 1 && data.len() == 4 {
+-                if addrs.len() < MAX_ADDRS && !addrs.contains(&Ipv4Addr::new(data[0], data[1], data[2], data[3])) {
++                if !addrs.contains(&Ipv4Addr::new(data[0], data[1], data[2], data[3])) {
+                     addrs.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+                 }
+                 a_ttl = a_ttl.min(*t);

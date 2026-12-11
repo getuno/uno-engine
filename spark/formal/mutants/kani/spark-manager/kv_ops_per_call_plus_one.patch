@@ -1,0 +1,13 @@
+diff --git a/cell-system/manager/src/cellmsg.rs b/cell-system/manager/src/cellmsg.rs
+index c689fdda..17a7ca91 100644
+--- a/cell-system/manager/src/cellmsg.rs
++++ b/cell-system/manager/src/cellmsg.rs
+@@ -144,7 +144,7 @@ pub(crate) fn kv_gate(grants: &mut BTreeMap<u64, KvGrant>, used: &mut BTreeMap<u
+         return Ok(None);
+     };
+     *in_call += reads + writes;
+-    if *in_call > g.ops_per_call || g.reads < reads || g.writes < writes {
++    if *in_call > g.ops_per_call.saturating_add(1) || g.reads < reads || g.writes < writes {
+         u.refused += reads + writes;
+         return Err(());
+     }

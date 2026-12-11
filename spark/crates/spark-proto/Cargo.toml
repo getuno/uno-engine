@@ -20,3 +20,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 # tests/json_cost.rs: a `Value` as the guardian PD and the manager build it (no_std: `alloc`, BTreeMap maps)
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+# Kani proofs (src/kani_proofs.rs): `cargo kani -p spark-proto`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

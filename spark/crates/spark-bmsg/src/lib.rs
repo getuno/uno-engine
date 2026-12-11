@@ -24,9 +24,18 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(kani)]
+mod kani_proofs;
+
 /// Bytes at the start of a ring's memory region that hold the two published positions and the
 /// writer's "wake me" flag; the data follows.
+#[cfg(not(kani))]
 pub const RING_HDR: usize = 0x1000;
+/// Kani proofs only (src/kani_proofs.rs): a smaller header page, so the model checker's copy of a
+/// ring stays within a 4 GB machine. The ring code uses `RING_HDR` only as the data area's offset,
+/// and every header word (`OFF_*`, up to `OFF_AUX + 8` = 200) lies below 256.
+#[cfg(kani)]
+pub const RING_HDR: usize = 0x100;
 /// Size of a message header on the ring.
 pub const MSG_HDR: usize = 64;
 /// The largest message a cell can be handed: the manager ↔ cell mailbox (1 MiB) minus its control
@@ -1165,6 +1174,7 @@ const OFF_WANT: usize = 128;
 /// broker's heartbeat (a counter that moves while the broker is alive); in the manager → broker ring
 /// the manager's boot id (the gateway learns from it whether its uploads are still there).
 pub const OFF_AUX: usize = 192;
+const _: () = assert!(OFF_AUX + 8 <= RING_HDR);
 
 #[derive(Clone, Copy)]
 struct Raw {

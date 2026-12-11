@@ -1,0 +1,12 @@
+--- a/edge/core/src/http.rs
++++ b/edge/core/src/http.rs
+@@ -334,6 +334,9 @@
+     /// takes nothing more.
+     pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>, limit: usize) -> (usize, Chunk) {
+         let mut i = 0;
++        if self.st == St::Size {
++            self.digits = 0;
++        }
+         while i < input.len() {
+             match self.st {
+                 St::Done => return (i, Chunk::Done),

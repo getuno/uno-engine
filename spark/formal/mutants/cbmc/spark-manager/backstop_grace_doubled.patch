@@ -1,0 +1,13 @@
+diff --git a/cell-system/manager/engine.c b/cell-system/manager/engine.c
+index 43bf672c..738f4f8b 100644
+--- a/cell-system/manager/engine.c
++++ b/cell-system/manager/engine.c
+@@ -1354,7 +1354,7 @@ bool eng_cell_fatal(int k)
+  * plus the grace, or the whole invocation past the limit plus the start-up allowance. */
+ static bool over_backstop(const struct cell *f)
+ {
+-    bool guest_over = f->has_guest && f->cpu_us - f->mark_guest > f->limit_us + GRACE_US;
++    bool guest_over = f->has_guest && f->cpu_us - f->mark_guest > f->limit_us + 2 * GRACE_US;
+     return guest_over || f->cpu_us > f->limit_us + START_ALLOWANCE_US;
+ }
+ 

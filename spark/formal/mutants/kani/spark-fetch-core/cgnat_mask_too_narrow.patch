@@ -1,0 +1,13 @@
+diff --git a/fetch/core/src/ip_rules.rs b/fetch/core/src/ip_rules.rs
+index 81ac9ab6..3d8e827e 100644
+--- a/fetch/core/src/ip_rules.rs
++++ b/fetch/core/src/ip_rules.rs
+@@ -119,7 +119,7 @@ pub fn v4_public(ip: Ipv4Addr) -> bool {
+     !(o[0] == 0
+         || o[0] == 10
+         || o[0] == 127
+-        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64/10
++        || (o[0] == 100 && (o[1] & 0xe0) == 64) // CGNAT 100.64/10
+         || (o[0] == 169 && o[1] == 254) // link local, cloud metadata
+         || (o[0] == 172 && (o[1] & 0xf0) == 16)
+         || (o[0] == 192 && o[1] == 168)

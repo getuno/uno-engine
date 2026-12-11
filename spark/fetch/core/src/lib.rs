@@ -13,6 +13,7 @@ pub mod dev;
 pub mod dns;
 pub mod fetch;
 pub mod guard;
+pub mod ip_rules;
 pub mod http;
 pub mod secrets;
 pub mod tls;
