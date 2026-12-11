@@ -46,6 +46,24 @@ the way we do. Firecracker from a snapshot wins raw throughput: 6,366 Rust calls
 over an 8 ms link (100 customers). Today's image caps the cell pool at 512 MiB and 256 warm cells;
 Firecracker ran 1,000 VMs.
 
+## Run your own code on it
+
+On a Linux x86-64 machine with Docker, git and make (tested on Ubuntu 24.04):
+
+```bash
+git clone https://github.com/getuno/uno-engine && cd uno-engine && make up
+```
+
+`make up` builds the engine in a container (pinned toolchains, seL4 with our patches, the node image), boots
+it on seL4 in QEMU, deploys [`app/app.js`](app/app.js) into a WebAssembly cell there and calls it. At the end
+it prints the line to call your app with, `curl http://hello.spark.localhost:8787/`, and the answer. Edit
+`app/app.js`, then `make reload` deploys the new version into the running engine in about a second; `make down`
+stops it. The first run took 7 minutes on a 16-core machine without KVM, most of it building; the next
+`make up` took 16 s. Without KVM, QEMU emulates the CPU (TCG): slower, the same code. The engine uses a TEST
+signing key made on your machine and listens on 127.0.0.1 only. The container runs as your user, without
+privileges, but with Docker's seccomp filter off: the app builder isolates every build in a user namespace. How it works: [`quickstart/up.sh`](quickstart/up.sh),
+[`quickstart/node.sh`](quickstart/node.sh).
+
 ## Build and run in QEMU
 
 Ubuntu 24.04 (x86-64). The two parts build separately.
