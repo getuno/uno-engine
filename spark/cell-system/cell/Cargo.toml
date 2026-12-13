@@ -38,4 +38,4 @@ debug = false
 # Wasmtime with Uno's external epoch counter (cell-system/patches, scripts/vendor-wasmtime.sh):
 # the cell keeps the counter in its mailbox and the manager advances it (docs/S1D_E2E.md §7).
 [patch.crates-io]
-wasmtime = { path = "../../vendor/wasmtime-49.0.2-spark" }
+wasmtime = { path = "../../vendor/wasmtime-50.0.4-spark" }

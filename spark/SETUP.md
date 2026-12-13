@@ -41,7 +41,7 @@ This installs, pinned and into `vendor/linux-x86_64/` (or `~/.rustup`, `~/.cargo
 |---|---|---|
 | Rust (rustup) | the channel in `rust-toolchain.toml` (1.99.0) with its targets `aarch64-unknown-none`, `x86_64-unknown-none`, `wasm32-unknown-unknown`; the setup script adds `wasm32-wasip1` | the node, cells, host crates, guests |
 | Microkit SDK | 2.3.1 (PGP signature checked) | board files; the patched SDK is built over it |
-| Wasmtime CLI | 49.0.2 | ahead-of-time compilation of the apps for the cells |
+| Wasmtime CLI | 50.0.4 | ahead-of-time compilation of the apps for the cells |
 | wasi-sdk | 34 | C guests |
 | Go | 1.27.1 | Go guests |
 | qemu-system-aarch64 | Ubuntu's 8.2.2 package, unpacked | the aarch64 suites, if `qemu-system-arm` is not installed |

@@ -10,7 +10,7 @@ description = "Spark S0: platform-independent WASM runner + benchmarks (no_std +
 [dependencies]
 spark-proto = { path = "../spark-proto" }
 wasmi = { version = "2.0.0", default-features = false, features = ["stable", "validate", "libm"] }
-wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime"], optional = true }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime"], optional = true }
 
 # On x86_64-unknown-none LLVM does not turn wasmi's handler-to-handler calls into
 # tail calls (stack overflow observed in S0) -> use the loop dispatcher there.
@@ -29,5 +29,5 @@ external-epoch = ["wasmtime"]
 
 [dev-dependencies]
 spark-deploy = { path = "../spark-deploy" }
-wat = "~1.258"
-wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std"] }
+wat = "~1.261"
+wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "std"] }

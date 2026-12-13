@@ -24,7 +24,7 @@ spark-manifest = { path = "../spark-manifest" }
 spark-core = { path = "../spark-core", features = ["wasmtime", "component"] }
 spark-proto = { path = "../spark-proto" }
 # Native Wasmtime (std: threads, signals) for the probe, as in spark-gw.
-wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std"] }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "std"] }
 sha2 = "0.10"
 libc = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -34,4 +34,4 @@ tar = { version = "0.4", default-features = false }
 # The end-to-end test deploys what the builder made into an in-process gateway and calls it.
 spark-gw = { path = "../spark-gw" }
 # Test fixtures in the text format (the compile bomb, a module with a start function).
-wat = "~1.258"
+wat = "~1.261"

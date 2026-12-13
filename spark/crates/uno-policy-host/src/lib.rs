@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Prototype of how the guardian PD hosts its policy engine (strategy/foundation/M1_SPEC.md §12
 //! variant (c)): `uno-policy` built as a wasm module (`--features module`, ABI 1, wire v2) runs in
-//! Wasmtime =49.0.2 with the settings Spark's seL4 cells use (`spark-core/src/wt.rs`: no signal
+//! Wasmtime =50.0.4 with the settings Spark's seL4 cells use (`spark-core/src/wt.rs`: no signal
 //! traps, no reservations or guard pages, explicit bounds checks, 256 KiB wasm stack, no CoW).
 //!
 //! - One persistent instance per space (LRU, `max_spaces`): a space's policies are compiled

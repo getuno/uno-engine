@@ -24,7 +24,7 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     SPARK_HOST=linux-x86_64
     SPARK_VENDOR_HOST="$_spark_root/vendor/linux-x86_64"
-    SPARK_WASMTIME_CLI="$SPARK_VENDOR_HOST/wasmtime-cli/wasmtime-v49.0.2-x86_64-linux/wasmtime"
+    SPARK_WASMTIME_CLI="$SPARK_VENDOR_HOST/wasmtime-cli/wasmtime-v50.0.4-x86_64-linux/wasmtime"
     SPARK_PYTHON=python3
     SPARK_X86_CROSS=x86_64-linux-gnu-
     SPARK_WASI_SDK="$SPARK_VENDOR_HOST/wasi-sdk/wasi-sdk-34.0-x86_64-linux"
@@ -47,7 +47,7 @@ case "$(uname -s)-$(uname -m)" in
   *)
     SPARK_HOST=macos-aarch64
     SPARK_VENDOR_HOST="$_spark_root/vendor"
-    SPARK_WASMTIME_CLI="$SPARK_VENDOR_HOST/wasmtime-cli/wasmtime-v49.0.2-aarch64-macos/wasmtime"
+    SPARK_WASMTIME_CLI="$SPARK_VENDOR_HOST/wasmtime-cli/wasmtime-v50.0.4-aarch64-macos/wasmtime"
     SPARK_PYTHON=python3.14
     SPARK_X86_CROSS=x86_64-elf-
     SPARK_WASI_SDK="$SPARK_VENDOR_HOST/wasi-sdk/wasi-sdk-34.0-arm64-macos"

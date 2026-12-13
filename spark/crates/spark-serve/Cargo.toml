@@ -50,16 +50,16 @@ http-body-util = "0.1"
 bytes = "1"
 # DEV builder only (feature `dev-builder`): compiles a .wasm/.wat in-process and signs with the
 # suites' TEST key. Never in a preview build.
-wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std", "cranelift"], optional = true }
-wat = { version = "~1.258", optional = true }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "std", "cranelift"], optional = true }
+wat = { version = "~1.261", optional = true }
 
 [features]
 default = []
 dev-builder = ["dep:wasmtime", "dep:wat"]
 
 [dev-dependencies]
-wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std", "cranelift"] }
-wat = "~1.258"
+wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "std", "cranelift"] }
+wat = "~1.261"
 # The spare cells' tests: a remote cell system (the native model) in a thread of the test.
 spark-cell-sim = { path = "../spark-cell-sim" }
 # The owners tool's tests: a guardian in the test (src/owners.rs).

@@ -5,7 +5,7 @@
 //! The runtime in a cell is built for `x86_64-unknown-none`, a soft-float target: its functions
 //! take `f32`/`f64` in integer registers. Code that Wasmtime compiles passes them in SSE registers.
 //! The two meet only in the engine's own helpers ("libcalls") that take floats or vectors
-//! (wasmtime 49.0.2, `crates/environ/src/builtin.rs`):
+//! (wasmtime 50.0.4, `crates/environ/src/builtin.rs`):
 //!
 //! | helper | compiled code calls it when the artifact was compiled |
 //! |---|---|
@@ -23,7 +23,7 @@
 //! The settings an artifact was compiled with are in its ELF section `.wasmtime.engine`: a version
 //! header, then the postcard-encoded `Metadata` with `isa_flags: Vec<(&str, FlagValue)>`. In
 //! postcard a string is its length and its bytes, `FlagValue::Bool(true)` is `02 01`. The format is
-//! Wasmtime 49.0.2's; the manifest of a signed artifact pins that version.
+//! Wasmtime 50.0.4's; the manifest of a signed artifact pins that version.
 
 use alloc::format;
 use alloc::string::String;
@@ -119,7 +119,7 @@ mod tests {
     /// The engine section as Wasmtime writes it: version byte, version string, then (here) only
     /// the flags, each `(name, Bool(on))`.
     fn meta(flags: &[(&str, bool)]) -> Vec<u8> {
-        let mut m = Vec::from(&b"\0\x0649.0.2\x13x86_64-unknown-none\0"[..]);
+        let mut m = Vec::from(&b"\0\x0650.0.4\x13x86_64-unknown-none\0"[..]);
         m.push(flags.len() as u8);
         for (name, on) in flags {
             m.push(name.len() as u8);

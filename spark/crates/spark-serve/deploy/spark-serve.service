@@ -17,7 +17,7 @@ Group=spark-serve
 EnvironmentFile=/etc/spark-serve/spark-serve.env
 # The builder's toolchains (crates/spark-builder/setup-tools.sh) and the repository checkout they use.
 Environment=SPARK_TOOLS_ROOT=/usr/local/share/spark-serve
-Environment=SPARK_WASMTIME_CLI=/usr/local/lib/spark-tools/wasmtime-cli/wasmtime-v49.0.2-x86_64-linux/wasmtime
+Environment=SPARK_WASMTIME_CLI=/usr/local/lib/spark-tools/wasmtime-cli/wasmtime-v50.0.4-x86_64-linux/wasmtime
 Environment=SPARK_PY314=/usr/local/lib/spark-tools/python/cpython-3.14.4+20260414/python/bin/python3.14
 Environment=SPARK_PY_COMP=/usr/local/lib/spark-tools/py-comp
 Environment=SPARK_NODE=/usr/local/lib/spark-tools/node/node-v26.5.0-linux-x64/bin/node

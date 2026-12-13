@@ -185,7 +185,7 @@ pub struct BuilderConfig {
     pub python314: PathBuf,
     /// The componentize-py virtualenv. `SPARK_PY_COMP`.
     pub py_comp: PathBuf,
-    /// Wasmtime CLI 49.0.2, the pinned compiler. `SPARK_WASMTIME_CLI`.
+    /// Wasmtime CLI 50.0.4, the pinned compiler. `SPARK_WASMTIME_CLI`.
     pub wasmtime_cli: PathBuf,
     /// Target of the cells: `None` — this host (the preview's in-process cells; the manifest says
     /// `spark_manifest::OWN_TARGET`), or `x86_64-unknown-none` for seL4 cells.

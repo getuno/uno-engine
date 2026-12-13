@@ -14,7 +14,7 @@
 //!      `instances`, `memories`, `memory_growing`, `memory_grow_failed`) and `ended()` outcome
 //!      classification on exact boundary and over-limit inputs.
 //! 2. End-to-end `Compiler` + `Runner::invoke` checks: run automatically whenever
-//!    `SPARK_WASMTIME_CLI` is set (the pinned Wasmtime 49.0.2 compiler used by `spark-deploy`).
+//!    `SPARK_WASMTIME_CLI` is set (the pinned Wasmtime 50.0.4 compiler used by `spark-deploy`).
 
 extern crate std;
 

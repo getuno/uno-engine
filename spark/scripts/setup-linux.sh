@@ -25,8 +25,8 @@ RUSTUP_SHA=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
 MK=microkit-sdk-2.3.1-linux-x86-64
 MK_SHA=b1b285b8785db7557eba6d0665dd4fbf2f265ea5c0b39d6f91ae3dcc43d2c424
 MK_KEY=FE91486443B0F4EB9ECC36524D868A34EDF3FDCA   # gitleaks:allow — the public PGP fingerprint of the Microkit release signer (UNSW)
-WT=wasmtime-v49.0.2-x86_64-linux
-WT_SHA=a4d6e9e3a5a60f527cf7793d674c48930c80c2e8977995b8a275cad3254b9322
+WT=wasmtime-v50.0.4-x86_64-linux
+WT_SHA=0f15b808df1b8ab41bf0b5d8a7a1218a18c8eb64580a413c7dfdb23e07c5af66
 # S1 languages. The sha256 values are the ones the publishers list (GitHub release asset digests,
 # go.dev/dl JSON, nodejs.org SHASUMS256.txt, PyPI), fetched when pinned.
 WASI=wasi-sdk-34.0-x86_64-linux
@@ -114,7 +114,7 @@ cat "$SPARK_MICROKIT_SDK/VERSION"
 
 # 4. Wasmtime CLI (AOT compiler on the host; the cells get the precompiled module)
 if [ ! -x "$SPARK_WASMTIME_CLI" ]; then
-    fetch "https://github.com/bytecodealliance/wasmtime/releases/download/v49.0.2/$WT.tar.xz" "$DL/$WT.tar.xz" "$WT_SHA"
+    fetch "https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.4/$WT.tar.xz" "$DL/$WT.tar.xz" "$WT_SHA"
     mkdir -p "$SPARK_VENDOR_HOST/wasmtime-cli"
     tar -xJf "$DL/$WT.tar.xz" -C "$SPARK_VENDOR_HOST/wasmtime-cli"
 fi

@@ -32,7 +32,7 @@ uno-repl = { path = "../uno-repl", features = ["std"] }
 spark-core = { path = "../spark-core", features = ["wasmtime"] }
 spark-proto = { path = "../spark-proto", features = ["std"] }
 # `cranelift`: a `.wasm` module is compiled at start; a `.cwasm` (spark-deploy) is mapped as is.
-wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std", "cranelift"] }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "std", "cranelift"] }
 serde_json = "1"
 base64 = "0.22"
 # Spark /v1/run client, as spark-gw's console client.
@@ -60,4 +60,4 @@ spark-deploy = { path = "../spark-deploy", default-features = false }
 # copy tunnelled to the keeper (tests/space_cell.rs).
 spark-cell-sim = { path = "../spark-cell-sim" }
 # WAT apps of examples/servecheck.rs, built for the cell system by the pinned wasmtime CLI.
-wat = "~1.258"
+wat = "~1.261"

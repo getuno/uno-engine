@@ -217,6 +217,20 @@ fn built_for(v: &Version) -> Option<String> {
     spark_manifest::Manifest::decode(m).ok().map(|m| m.target().to_string())
 }
 
+/// The Wasmtime a stored version was compiled with (from its signed manifest). Code of another
+/// version does not load in this binary's engine, and the cells refuse its manifest: after an
+/// engine upgrade (13.12: 49.0.2 -> 50.0.4, GHSA-grwg-pjfq-cww7) every stored app is built again
+/// from its source at its first load.
+fn built_with(v: &Version) -> Option<String> {
+    let m = v.envelope.get(spark_manifest::KEY_ID_LEN + spark_manifest::SIG_LEN..)?;
+    spark_manifest::Manifest::decode(m).ok().map(|m| m.wasmtime().to_string())
+}
+
+/// `v` was compiled by another Wasmtime than this binary's.
+fn other_engine(v: &Version) -> bool {
+    built_with(v).as_deref() != Some(spark_manifest::WASMTIME_VERSION)
+}
+
 #[derive(Clone)]
 struct App {
     meta: AppMeta,
@@ -1904,6 +1918,11 @@ impl Core {
             // Built for other cells (the server moved between the seL4 cell system and the cells
             // in this process): built again from its source, as a new version.
             (meta, v) = self.rebuild(&app.meta, have.as_deref().unwrap_or("?"), &want)?;
+        } else if other_engine(&v) {
+            // Compiled by another Wasmtime (an engine upgrade of this release): built again from
+            // its source, as a new version.
+            let had = format!("wasmtime {}", built_with(&v).as_deref().unwrap_or("?"));
+            (meta, v) = self.rebuild(&app.meta, &had, &format!("wasmtime {}", spark_manifest::WASMTIME_VERSION))?;
         }
         self.activate(&meta, &app.env, &v)?;
         // Called, with an engine of its own: its host copy for the spare cells, in the background.

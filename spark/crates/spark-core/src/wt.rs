@@ -183,7 +183,7 @@ pub fn run_suite<P: Platform + ?Sized>(
     label: &str,
 ) {
     out(p, format_args!(
-        "SPARK S0 suite on {label}: wasmtime 49.0.2 (AOT native code, no signals, no virtual memory), artifact {} bytes\n",
+        "SPARK S0 suite on {label}: wasmtime 50.0.4 (AOT native code, no signals, no virtual memory), artifact {} bytes\n",
         cwasm.len()
     ));
     let h0 = p.heap_in_use();

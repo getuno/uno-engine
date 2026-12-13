@@ -28,7 +28,7 @@ hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 # feature wasm: the runtime only (no compiler, no std) — the cells' Wasmtime; spark-core for its
 # PD-style engine settings (`wt::config`) and the x86 float-ABI check of an artifact (`x86abi`).
-wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime"], optional = true }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime"], optional = true }
 spark-core = { path = "../spark-core", default-features = false, features = ["wasmtime"], optional = true }
 
 [dev-dependencies]

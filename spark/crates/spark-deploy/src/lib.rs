@@ -531,7 +531,7 @@ impl std::error::Error for BuildError {}
 /// The pinned Wasmtime CLI and the cell it compiles for.
 #[derive(Clone, Debug)]
 pub struct Compiler {
-    /// `wasmtime` 49.0.2 (the same version as the runtime in the cell).
+    /// `wasmtime` 50.0.4 (the same version as the runtime in the cell).
     pub wasmtime_cli: PathBuf,
     /// Target triple of the cell (`x86_64-unknown-none`, `aarch64-unknown-none`); `None` for an
     /// executor on this host (the in-process cell, `spark-cell-sim`).

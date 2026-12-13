@@ -29,7 +29,7 @@ fn which(prog: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Writes `<work_dir>/wasmtime-limited` and returns the compiler that runs through it. Checks the
-/// pinned version (49.0.2) and that `prlimit` (util-linux) and `timeout` (coreutils) exist.
+/// pinned version (50.0.4) and that `prlimit` (util-linux) and `timeout` (coreutils) exist.
 pub fn limited_compiler(cfg: &BuilderConfig) -> Result<Compiler, String> {
     limited_compiler_at(cfg, cfg.limits.compile_wall, "wasmtime-limited")
 }

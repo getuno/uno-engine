@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 spark-proto = { path = "../spark-proto", features = ["std"] }
 spark-core = { path = "../spark-core", features = ["wasmtime", "component"] }
-wasmtime = { version = "=49.0.2", default-features = false, features = ["runtime", "std"] }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "std"] }
 sha2 = "0.10"
 # Signed manifests: the same checks, by the same code, as the seL4 cell manager.
 spark-manifest = { path = "../spark-manifest" }

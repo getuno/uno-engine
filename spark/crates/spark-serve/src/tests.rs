@@ -615,6 +615,49 @@ fn an_app_built_for_other_cells_is_built_again_from_its_source() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn an_app_compiled_by_another_wasmtime_is_built_again() {
+    // 13.12 (GHSA-grwg-pjfq-cww7): the release moves to another Wasmtime. The version on disk was
+    // compiled by the old one: its code does not load in this engine and the cells refuse its
+    // manifest. The first call builds the app again from its stored source, as a new version.
+    let dir = tmpdir("reengine");
+    access(&dir, "");
+    let c = core(&dir);
+    assert_eq!(deploy(&c, TOKEN_A, "oldwt").status, 201);
+    assert_eq!(text(&call(&c, "oldwt", "hi")), "hello");
+    drop(c);
+    let app_dir = dir.join("state/apps/oldwt");
+    let seq_of = || {
+        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(app_dir.join("app.json")).unwrap()).unwrap();
+        meta["seq"].as_u64().unwrap()
+    };
+    let seq = seq_of();
+    let v = app_dir.join(format!("v{seq}"));
+    let env = std::fs::read(v.join("manifest.sig")).unwrap();
+    let old = spark_manifest::Manifest::decode(&env[spark_manifest::KEY_ID_LEN + spark_manifest::SIG_LEN..]).unwrap();
+    assert_eq!(old.wasmtime(), spark_manifest::WASMTIME_VERSION);
+    let m = spark_manifest::Manifest::new(1, "oldwt", seq, old.component, old.code, old.code_len, old.bundle, old.target(), "49.0.2", old.cpu_features, old.epoch).unwrap();
+    let signer = spark_signer::TestSigner::load(&spark_signer::dev_key_path()).unwrap();
+    std::fs::write(v.join("manifest.sig"), signer.sign(&m)).unwrap();
+
+    let c = core(&dir);
+    let r = call(&c, "oldwt", "hi");
+    assert_eq!((r.status, text(&r).as_str()), (200, "hello"), "built again");
+    let seq2 = seq_of();
+    assert!(seq2 > seq, "a new version: {seq} -> {seq2}");
+    let env = std::fs::read(app_dir.join(format!("v{seq2}/manifest.sig"))).unwrap();
+    let m = spark_manifest::Manifest::decode(&env[spark_manifest::KEY_ID_LEN + spark_manifest::SIG_LEN..]).unwrap();
+    assert_eq!(m.wasmtime(), spark_manifest::WASMTIME_VERSION);
+    let logs = text(&api(&c, "GET", "/v1/apps/oldwt/logs", TOKEN_A, b""));
+    assert!(logs.contains(&format!("wasmtime {}", spark_manifest::WASMTIME_VERSION)), "{logs}");
+    // A restart: simply loaded, nothing to build any more.
+    drop(c);
+    let c = core(&dir);
+    assert_eq!(text(&call(&c, "oldwt", "hi")), "hello");
+    assert_eq!(seq_of(), seq2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `SPARK_AUTH=uno`: a client's Uno token limited to Spark deploys under its `users.id`; the
 /// account key never reaches the console from here; refusals of the console reach the client;
 /// Free holds 3 apps, a paid plan more; organisers' `spk_` tokens keep their own numbers.

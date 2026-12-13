@@ -21,7 +21,7 @@ if [ "${NOKEEPER:-}" = 1 ]; then sleep 0 & else $T/uno-repl-recv serve --dir $D/
 KP=$!
 sleep 1
 NETCHECK_DISK=$D/disk.img SPARK_GW=${SPARK_GW:-$HOME/.cache/spark-gw-edge-target/debug/examples/servecheck} SPARK_REPL_LOCAL=127.0.0.1:${KEEPER_PORT:-8791} \
-  SPARK_WASMTIME_CLI=$PWD/vendor/linux-x86_64/wasmtime-cli/wasmtime-v49.0.2-x86_64-linux/wasmtime \
+  SPARK_WASMTIME_CLI=$PWD/vendor/linux-x86_64/wasmtime-cli/wasmtime-v50.0.4-x86_64-linux/wasmtime \
   FND_OPRUN_CWASM=$D/fnd-oprun-none.cwasm FND_OPRUN_SIGNED=$D/fnd-oprun-none.signed \
   SERVECHECK_TICKET=$(cat $D/repl/ticket-ok) SERVECHECK_TICKET_EXPIRED=$(cat $D/repl/ticket-expired) \
   SERVECHECK_TICKET_WRONG_SPACE=$(cat $D/repl/ticket-wrong-space) SERVECHECK_EXPECT_EDGE=1 SERVECHECK_KV_BOOT=${KV_BOOT:-} SERVECHECK_TIMERS_PREV=${TIMERS_PREV:-} \

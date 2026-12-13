@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Installs what the preview builder needs on a Linux x86_64 node (docs/PREVIEW_BUILDER.md §4),
 # without root, everything pinned by sha256 (the same pins as scripts/setup-linux.sh):
-#   wasmtime CLI 49.0.2 (the pinned compiler), CPython 3.14.4 (python-build-standalone),
+#   wasmtime CLI 50.0.4 (the pinned compiler), CPython 3.14.4 (python-build-standalone),
 #   componentize-py 0.25.1 in a venv, Node 26.5.0, and tools/js/node_modules (npm ci, lock file,
 #   no package scripts).
 # Usage: crates/spark-builder/setup-tools.sh [PREFIX]   (default ~/.cache/spark-tools)
@@ -21,8 +21,8 @@ fetch() { # <url> <file> <sha256>
     [ -f "$2" ] || { curl -sSL --fail -o "$2.part" "$1"; mv "$2.part" "$2"; }
     echo "$3  $2" | sha256sum -c --quiet
 }
-WT=wasmtime-v49.0.2-x86_64-linux
-WT_SHA=a4d6e9e3a5a60f527cf7793d674c48930c80c2e8977995b8a275cad3254b9322
+WT=wasmtime-v50.0.4-x86_64-linux
+WT_SHA=0f15b808df1b8ab41bf0b5d8a7a1218a18c8eb64580a413c7dfdb23e07c5af66
 PY_TAG=20260414
 PY=cpython-3.14.4+$PY_TAG
 PY_SHA=e17275eaf95ceb5877aa6816e209b7733f41fee401d39c3921b88fb73fc4a4ba
@@ -30,7 +30,7 @@ NODE=node-v26.5.0-linux-x64
 NODE_SHA=9f619528f1db5ddc41dccf54211066fb42228d69a156733c69cb9d6cc92e358c
 
 if [ ! -x "$P/wasmtime-cli/$WT/wasmtime" ]; then
-    fetch "https://github.com/bytecodealliance/wasmtime/releases/download/v49.0.2/$WT.tar.xz" "$DL/$WT.tar.xz" $WT_SHA
+    fetch "https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.4/$WT.tar.xz" "$DL/$WT.tar.xz" $WT_SHA
     mkdir -p "$P/wasmtime-cli" && tar -xJf "$DL/$WT.tar.xz" -C "$P/wasmtime-cli" && rm "$DL/$WT.tar.xz"
 fi
 "$P/wasmtime-cli/$WT/wasmtime" --version
