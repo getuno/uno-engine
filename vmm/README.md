@@ -30,7 +30,10 @@ seL4 has machine-checked proofs for specific configurations. **Our kernel is not
 
 - the proofs cover x86-64 only **without** VT-x/SVM, **without** an IOMMU, on **one core**, **without**
   MCS; we use all four;
-- we carry several thousand lines of our own kernel patches (`kernel-patches/`), which are not verified;
+- we carry several thousand lines of our own kernel patches (`kernel-patches/`), which are not verified.
+  The exception is the two aarch64 patches in `kernel-patches/snapshot/`: they are proven in seL4's proofs
+  (l4v) in the AArch64 verified configuration (one core, no MCS), see `docs/FORMAL_L4V_AARCH64.md`. Our
+  aarch64 build uses MCS, so even there the binary we run is outside the proven configuration;
 - the user-level parts (manager, VMMs, drivers) were never covered by seL4's proofs.
 
 What we do instead (harnesses, proofs and their mutants are in `formal/`; the registry of every check with
@@ -41,6 +44,7 @@ its status, the per-tool notes and the TLA+ model are being translated and come 
 | Lean (via Aeneas) | ring and disk-queue arithmetic, RTC parsing | theorems about code extracted from Rust, with stated assumptions |
 | Kani, CBMC | protocol parser, frame filter, selected kernel and VMM functions | bounded model checking (all inputs within stated bounds) |
 | TLA+ / TLC | manager state machine | model checking of a model, not of the code |
+| Isabelle (seL4's l4v) | our aarch64 kernel patches (VM snapshot calls, stage-2 fault address), `formal/l4v-aarch64/` | refinement proof down to C, in seL4's AArch64 verified configuration |
 | `make x64-proven` | our kernel patches compile out of the proven X64 configuration | preprocessor-level comparison |
 | tests, fuzzing, mutation tests | everything | testing |
 

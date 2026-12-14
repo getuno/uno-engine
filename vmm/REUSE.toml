@@ -38,6 +38,7 @@ SPDX-License-Identifier = "BSD-2-Clause"
 [[annotations]]
 path = [
   "d1/guest/patches/**",
+  "formal/l4v-aarch64/**",
   "formal/x64/pristine-vs-spark.norm.diff",
   "formal/x64/pristine-vs-spark.symbols.diff",
   "formal/x64/spark-vs-ours.norm.diff",
@@ -90,6 +91,7 @@ path = [
   "boot/efi/Cargo.lock",
   "cpuprof/profiles/**",
   "deps.lock",
+  "docs/FORMAL_L4V_AARCH64.md",
   "docs/README.md",
   "formal/aeneas/lake-manifest.json",
   "formal/aeneas/lean-toolchain",
