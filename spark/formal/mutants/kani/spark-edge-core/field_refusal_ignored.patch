@@ -1,0 +1,13 @@
+--- a/edge/core/src/http.rs
++++ b/edge/core/src/http.rs
+@@ -124,9 +124,7 @@
+     };
+     let mut f = Fields { host: None, clen: None, te: Vec::new(), expect_continue: false, keep_alive, headers: Vec::new() };
+     for l in lines {
+-        if let Err(st) = field(l, version, &mut f) {
+-            return Parse::Bad(st);
+-        }
++        let _ = field(l, version, &mut f);
+     }
+     let Fields { host, clen, te, expect_continue, keep_alive, headers } = f;
+     let host = match host {

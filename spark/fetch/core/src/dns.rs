@@ -223,43 +223,81 @@ fn parse_inner(p: &[u8], id: u16, name: &str) -> Option<Parsed> {
         _ => return Some(Parsed::ServerFail),
     }
     // the records, then the chain from our name through CNAMEs to its A records
-    let mut recs: Vec<(String, u16, u32, Vec<u8>, Option<String>)> = Vec::new();
+    let mut recs: Vec<Rec> = Vec::new();
     for _ in 0..an.min(MAX_RECORDS) {
-        let (owner, a) = read_name(p, at)?;
-        let (typ, class, ttl, len) = (be16(p, a)?, be16(p, a + 2)?, be32(p, a + 4)?, be16(p, a + 8)? as usize);
-        let data = p.get(a + 10..a + 10 + len)?;
-        at = a + 10 + len;
-        if class != 1 {
-            continue;
+        let (rec, next) = record(p, at)?;
+        at = next;
+        if let Some(r) = rec {
+            recs.push(r);
         }
-        let target = if typ == 5 { Some(read_name(p, a + 10)?.0) } else { None };
-        recs.push((owner, typ, ttl, data.to_vec(), target));
     }
-    let mut cur = String::from(name);
+    Some(chain(&recs, name))
+}
+
+/// An answer record of class IN: owner, type, TTL, data, and the CNAME's target (type 5).
+type Rec = (String, u16, u32, Vec<u8>, Option<String>);
+
+/// The answer record at `at`: the record (`None`: not of class IN, skipped) and where the next one
+/// starts; `None` if it cannot be read.
+fn record(p: &[u8], at: usize) -> Option<(Option<Rec>, usize)> {
+    let (owner, a) = read_name(p, at)?;
+    let (typ, class, ttl, len) = (be16(p, a)?, be16(p, a + 2)?, be32(p, a + 4)?, be16(p, a + 8)? as usize);
+    let data = p.get(a + 10..a + 10 + len)?;
+    let next = a + 10 + len;
+    if class != 1 {
+        return Some((None, next));
+    }
+    let target = if typ == 5 { Some(read_name(p, a + 10)?.0) } else { None };
+    Some((Some((owner, typ, ttl, data.to_vec(), target)), next))
+}
+
+/// The chain from our `name` through CNAMEs (at most [`MAX_CNAME`]) to its A records in `recs`.
+fn chain(recs: &[Rec], name: &str) -> Parsed {
+    let mut cur: &str = name;
     let mut ttl = u32::MAX;
     for _ in 0..=MAX_CNAME {
-        let mut addrs = Vec::new();
-        let mut a_ttl = u32::MAX;
-        for (owner, typ, t, data, _) in &recs {
-            if *owner == cur && *typ == 1 && data.len() == 4 {
-                if addrs.len() < MAX_ADDRS && !addrs.contains(&Ipv4Addr::new(data[0], data[1], data[2], data[3])) {
-                    addrs.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
-                }
-                a_ttl = a_ttl.min(*t);
-            }
-        }
+        let (addrs, a_ttl) = addrs_of(recs, cur);
         if !addrs.is_empty() {
-            return Some(Parsed::Answer(Answer::Addrs(addrs), ttl.min(a_ttl)));
+            return Parsed::Answer(Answer::Addrs(addrs), ttl.min(a_ttl));
         }
-        match recs.iter().find(|r| r.0 == cur && r.1 == 5) {
-            Some((_, _, t, _, Some(target))) => {
-                ttl = ttl.min(*t);
-                cur = target.clone();
+        match cname_of(recs, cur) {
+            Some((target, t)) => {
+                ttl = ttl.min(t);
+                cur = target;
             }
-            _ => break,
+            None => break,
         }
     }
-    Some(Parsed::Answer(Answer::NoData, u32::MAX))
+    Parsed::Answer(Answer::NoData, u32::MAX)
+}
+
+/// The A records of `cur` in `recs`: up to [`MAX_ADDRS`] different addresses, and the least TTL
+/// among all of them.
+fn addrs_of(recs: &[Rec], cur: &str) -> (Vec<Ipv4Addr>, u32) {
+    let mut addrs = Vec::new();
+    let mut a_ttl = u32::MAX;
+    for (owner, typ, t, data, _) in recs {
+        if owner == cur && *typ == 1 && data.len() == 4 {
+            add_addr(&mut addrs, Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+            a_ttl = a_ttl.min(*t);
+        }
+    }
+    (addrs, a_ttl)
+}
+
+/// `ip` added to `addrs` unless it is there already or there are [`MAX_ADDRS`].
+fn add_addr(addrs: &mut Vec<Ipv4Addr>, ip: Ipv4Addr) {
+    if addrs.len() < MAX_ADDRS && !addrs.contains(&ip) {
+        addrs.push(ip);
+    }
+}
+
+/// The first CNAME record of `cur` in `recs`, if it names a target: the target and its TTL.
+fn cname_of<'a>(recs: &'a [Rec], cur: &str) -> Option<(&'a str, u32)> {
+    match recs.iter().find(|r| r.0 == cur && r.1 == 5) {
+        Some((_, _, t, _, Some(target))) => Some((target.as_str(), *t)),
+        _ => None,
+    }
 }
 
 #[cfg(kani)]

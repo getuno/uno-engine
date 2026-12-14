@@ -128,6 +128,26 @@ fn from_utf8_ascii(v: &[u8]) -> Result<&str, core::str::Utf8Error> {
     Ok(unsafe { core::str::from_utf8_unchecked(v) })
 }
 
+/// [`from_utf8_ascii`] answers as core's `str::from_utf8` on any ASCII bytes up to 16: both `Ok`,
+/// with the same bytes (same address and length).
+#[kani::proof]
+#[kani::unwind(18)]
+fn from_utf8_stub_is_core() {
+    let b: [u8; 16] = kani::any();
+    let n: usize = kani::any();
+    kani::assume(n <= 16);
+    let mut i = 0;
+    while i < 16 {
+        kani::assume(b[i] < 0x80);
+        i += 1;
+    }
+    let v = &b[..n];
+    match (from_utf8_ascii(v), core::str::from_utf8(v)) {
+        (Ok(a), Ok(c)) => assert!(a.as_ptr() == c.as_ptr() && a.len() == c.len() && a.len() == n),
+        _ => panic!("both are Ok on ASCII"),
+    }
+}
+
 /// `core::slice::memchr::memchr` as a plain scan: the first `x` in `text`.
 fn memchr_naive(x: u8, text: &[u8]) -> Option<usize> {
     let mut i = 0;
@@ -206,6 +226,40 @@ fn rsplit_once_ascii<'a, P: core::str::pattern::Pattern>(s: &'a str, delimiter: 
         }
     }
     None
+}
+
+/// The same answer, as places in `s`: both `None`, or both halves at the same address and length.
+fn same_split(a: Option<(&str, &str)>, b: Option<(&str, &str)>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some((a1, a2)), Some((b1, b2))) => {
+            a1.as_ptr() == b1.as_ptr() && a1.len() == b1.len() && a2.as_ptr() == b2.as_ptr() && a2.len() == b2.len()
+        }
+        _ => false,
+    }
+}
+
+/// [`split_once_ascii`] and [`rsplit_once_ascii`] answer as core's `split_once(':')` and
+/// `rsplit_once(':')` on any ASCII text up to 24 bytes (the smuggling harnesses' lines), any
+/// number of colons anywhere. `memchr`/`memrchr` under core's search are [`memchr_naive`] /
+/// [`memrchr_naive`], themselves compared with core's in [`memchr_stubs_are_memchr`].
+#[kani::proof]
+#[kani::unwind(26)]
+#[kani::stub(core::slice::memchr::memchr, memchr_naive)]
+#[kani::stub(core::slice::memchr::memrchr, memrchr_naive)]
+fn split_once_stubs_are_core() {
+    let b: [u8; 24] = kani::any();
+    let n: usize = kani::any();
+    kani::assume(n <= 24);
+    let mut i = 0;
+    while i < 24 {
+        kani::assume(b[i] < 0x80);
+        i += 1;
+    }
+    // SAFETY: ASCII.
+    let s = unsafe { core::str::from_utf8_unchecked(&b[..n]) };
+    assert!(same_split(split_once_ascii(s, ':'), s.split_once(':')));
+    assert!(same_split(rsplit_once_ascii(s, ':'), s.rsplit_once(':')));
 }
 
 /// `Vec::new` in the smuggling harnesses: the same empty vector with room for 8 elements
@@ -825,3 +879,715 @@ macro_rules! chunked_split {
 chunked_split!(chunked_split_4, 4, 6);
 // 6 bytes: out of memory on 4 GB (2026-12-11).
 
+
+// ---- Round 3 (13.12): request smuggling by parts ----
+//
+// `parse_end` reads the header lines one by one with `field` (moved out of its loop, behaviour
+// unchanged). The part: `field` meets [`field_spec`] on any line and any state before it
+// ([`field_meets_its_spec`], harnesses `field_colon_NN` / `field_no_colon`); `te_refused` meets [`te_refused_spec`] ([`te_refused_meets_its_spec`]).
+// The composition: `parse` / `parse_head` on any head of N lines, with `field` and `te_refused`
+// replaced by those specifications ([`smuggle_lines_N`]). One text per specification: the part's
+// proof asserts it, the stub assumes it. (Kani 0.68 loop contracts do not take a `for` over
+// `str::Split`, and a `Vec` growing under one runs out of memory; function contracts would need
+// `kani::Arbitrary` for `Fields`: composition by hand.)
+
+/// A line's field name: what is before its first `:`.
+fn name_of(l: &str) -> Option<&str> {
+    l.split_once(':').map(|(k, _)| k)
+}
+
+/// A line's field value: what is after its first `:`, without the spaces and tabs around it.
+fn value_of(l: &str) -> &str {
+    l.split_once(':').map_or("", |(_, v)| v.trim_matches(|c| c == ' ' || c == '\t'))
+}
+
+/// The line is a field named `n` (any case).
+fn is_named(l: &str, n: &str) -> bool {
+    name_of(l).is_some_and(|k| k.eq_ignore_ascii_case(n))
+}
+
+/// What the smuggling rules look at in [`Fields`]: the Host value, the Content-Length, the
+/// Transfer-Encoding values, how many fields so far.
+struct View<'a> {
+    host: Option<&'a str>,
+    clen: Option<usize>,
+    te: Vec<&'a str>,
+    fields: usize,
+}
+
+fn view<'a>(f: &Fields<'a>) -> View<'a> {
+    View { host: f.host, clen: f.clen, te: f.te.clone(), fields: f.headers.len() }
+}
+
+/// How many fields and Transfer-Encoding values may come before a line in [`field_spec`]
+/// (proven for any state up to this: [`field_meets_its_spec`]).
+const FIELDS_BEFORE: usize = 5;
+
+/// When [`field_spec`] applies: at most [`FIELDS_BEFORE`] fields and TE values before the line.
+fn field_pre(pre: &View) -> bool {
+    pre.fields <= FIELDS_BEFORE && pre.te.len() <= FIELDS_BEFORE
+}
+
+/// The same slice: the same place and length (so also the same text). `field` stores slices of the
+/// line, so the spec says which slice — stronger than equal text, and with no `memcmp` in the model
+/// (comparing the TE values by text unwound `memcmp` 1426 times and ran CBMC out of memory).
+fn same(a: &str, b: &str) -> bool {
+    a.as_ptr() == b.as_ptr() && a.len() == b.len()
+}
+
+fn same_opt(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => same(a, b),
+        _ => false,
+    }
+}
+
+fn same_all(a: &[&str], b: &[&str]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !same(a[i], b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// What [`field_spec`] reads of a line: which of the fields the smuggling rules look at it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Host,
+    ContentLength,
+    TransferEncoding,
+    Other,
+}
+
+/// The line's [`Kind`] by its name (any case); a line with no `:` is `Other`. (A name is one name,
+/// so at most one of the three matches.)
+fn kind_of(l: &str) -> Kind {
+    if is_named(l, "host") {
+        Kind::Host
+    } else if is_named(l, "content-length") {
+        Kind::ContentLength
+    } else if is_named(l, "transfer-encoding") {
+        Kind::TransferEncoding
+    } else {
+        Kind::Other
+    }
+}
+
+/// What `field` does with line `l`, from state `pre` to `post`, answering `r`: [`field_spec_kind`]
+/// of the line's kind and value. This is the only definition — the field proofs
+/// (`field_colon_NN`) check `field` against it, and the composition ([`smuggle_kinds`]) assumes
+/// [`field_spec_kind`] of any kind and value, so both read the same meaning.
+fn field_spec(l: &str, pre: &View, post: &View, r: Result<(), u16>) -> bool {
+    let k = kind_of(l);
+    // the value only where it is read (Host, Transfer-Encoding)
+    let v = if k == Kind::Host || k == Kind::TransferEncoding { value_of(l) } else { "" };
+    field_spec_kind(k, v, pre, post, r)
+}
+
+/// [`field_spec`] by a line's kind `k` and value `v`: a refusal is 400 (431 only at MAX_PAIRS
+/// fields); a line taken is one more field and —
+/// a Host line: there was no Host before, and now the Host is the value (that slice);
+/// a Content-Length line: there was none before, and now there is one;
+/// a Transfer-Encoding line: its value (that slice) is added at the end of the TE values;
+/// any other line: Host, Content-Length and TE values stay as they were.
+fn field_spec_kind(k: Kind, v: &str, pre: &View, post: &View, r: Result<(), u16>) -> bool {
+    match r {
+        Err(st) => st == 400 || (st == 431 && pre.fields == spark_proto::MAX_PAIRS),
+        Ok(()) => {
+            post.fields == pre.fields + 1
+                && if k == Kind::Host { pre.host.is_none() && same_opt(post.host, Some(v)) } else { same_opt(post.host, pre.host) }
+                && if k == Kind::ContentLength { pre.clen.is_none() && post.clen.is_some() } else { post.clen == pre.clen }
+                && if k == Kind::TransferEncoding {
+                    let n = pre.te.len();
+                    post.te.len() == n + 1 && same_all(&post.te[..n], &pre.te) && same(post.te[n], v)
+                } else {
+                    same_all(&post.te, &pre.te)
+                }
+        }
+    }
+}
+
+/// The length of a line in [`field_meets_its_spec`] and [`smuggle_lines_N`].
+const LINE: usize = 24;
+
+/// A string of any ASCII bytes but CR and LF, of any length up to `N`, in `buf`.
+fn any_ascii<const N: usize>(buf: &mut [u8; N]) -> &str {
+    *buf = kani::any();
+    let n: usize = kani::any();
+    kani::assume(n <= N);
+    let mut i = 0;
+    while i < n {
+        kani::assume(buf[i] < 0x80 && buf[i] != b'\r' && buf[i] != b'\n');
+        i += 1;
+    }
+    // SAFETY: ASCII.
+    unsafe { core::str::from_utf8_unchecked(&buf[..n]) }
+}
+
+/// `field` on any line of up to [`LINE`] ASCII bytes but CR and LF whose first `:` is at `colon`
+/// (`None`: no `:` at all) — any name, any value, any length past the colon; the 25 harnesses `field_colon_NN` and
+/// `field_no_colon` together take every line of [`smuggle_lines_N`] —, in HTTP/1.0 or 1.1, after
+/// any state [`field_pre`] allows (Host none or any value of up to 4 bytes, Content-Length none or
+/// any, up to [`FIELDS_BEFORE`] TE values and fields, keep-alive and Expect any): no panic, and it
+/// meets [`field_spec`]. (One harness for all lines — the colon's place symbolic — had not ended
+/// symbolic execution in 32 min: every length after it was symbolic. Fixing the place by
+/// assumptions alone still left `split_once`'s answer symbolic — 10 min for one place —, so
+/// `split_once` is [`split_once_at_colon`]: the place given, checked against the line; the
+/// line's length stays symbolic.)
+fn field_meets_its_spec(colon: Option<usize>) {
+    let mut lb: [u8; LINE] = kani::any();
+    let mut i = 0;
+    while i < LINE {
+        kani::assume(lb[i] < 0x80 && lb[i] != b'\r' && lb[i] != b'\n');
+        if colon.is_none_or(|c| i < c) {
+            kani::assume(lb[i] != b':');
+        }
+        i += 1;
+    }
+    if let Some(c) = colon {
+        lb[c] = b':';
+    }
+    let n: usize = kani::any();
+    kani::assume(n <= LINE && colon.is_none_or(|c| c < n));
+    // SAFETY: ASCII.
+    let l = unsafe { core::str::from_utf8_unchecked(&lb[..n]) };
+    let version = if kani::any() { "HTTP/1.1" } else { "HTTP/1.0" };
+    let mut hb = [0u8; 4];
+    let mut tb = [0u8; 4];
+    let host = if kani::any() { Some(any_ascii(&mut hb)) } else { None };
+    let tv = any_ascii(&mut tb);
+    // room for the line's field from the start: capacity is not observable by `field`, and the
+    // model then has no reallocation in it
+    let mut f = Fields {
+        host,
+        clen: kani::any(),
+        te: Vec::with_capacity(FIELDS_BEFORE + 1),
+        expect_continue: kani::any(),
+        keep_alive: kani::any(),
+        headers: Vec::with_capacity(FIELDS_BEFORE + 1),
+    };
+    let (nt, nf): (usize, usize) = (kani::any(), kani::any());
+    kani::assume(nt <= FIELDS_BEFORE && nf <= FIELDS_BEFORE);
+    let mut i = 0;
+    while i < nt {
+        f.te.push(tv);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < nf {
+        f.headers.push((String::new(), String::new()));
+        i += 1;
+    }
+    // SAFETY: one thread; read only by split_once_at_colon.
+    unsafe { COLON = colon.unwrap_or(NO_COLON) };
+    let pre = view(&f);
+    let r = field(l, version, &mut f);
+    let post = view(&f);
+    assert!(field_spec(l, &pre, &post, r));
+    // dropping the fields' strings is not `field`'s code (it unwound to 26 for nothing)
+    core::mem::forget((f, pre, post));
+}
+
+/// Where the first `:` of the line in [`field_meets_its_spec`] is ([`NO_COLON`]: none), a
+/// constant in each harness.
+static mut COLON: usize = NO_COLON;
+const NO_COLON: usize = usize::MAX;
+
+/// `str::split_once(':')` on the line of [`field_meets_its_spec`], split at [`COLON`] — exactly
+/// `split_once`, as asserted: the delimiter is `:`, no `:` before `COLON` (none at all for
+/// [`NO_COLON`]) and a `:` at it. (Asserts, not branches: the split place stays concrete.)
+fn split_once_at_colon<'a, P: core::str::pattern::Pattern>(s: &'a str, delimiter: P) -> Option<(&'a str, &'a str)> {
+    assert!(ascii_char(delimiter) == b':', "the stub is for split_once(':')");
+    // SAFETY: one thread; set by the harness before the call.
+    let at = unsafe { COLON };
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && i < at {
+        assert!(b[i] != b':');
+        i += 1;
+    }
+    if at == NO_COLON {
+        return None;
+    }
+    assert!(at < b.len() && b[at] == b':');
+    // SAFETY: at and at + 1 are char boundaries (around an ASCII byte).
+    Some(unsafe { (s.get_unchecked(..at), s.get_unchecked(at + 1..)) })
+}
+
+macro_rules! field_colon {
+    ($($name:ident $colon:expr;)*) => {$(
+        #[kani::proof]
+        #[kani::unwind(26)]
+        #[kani::stub(core::slice::memchr::memchr, memchr_naive)]
+        #[kani::stub(core::slice::memchr::memrchr, memrchr_naive)]
+        #[kani::stub(str::split_once, split_once_at_colon)]
+        fn $name() {
+            field_meets_its_spec($colon);
+        }
+    )*};
+}
+field_colon! {
+    field_no_colon None;
+    field_colon_00 Some(0); field_colon_01 Some(1); field_colon_02 Some(2); field_colon_03 Some(3);
+    field_colon_04 Some(4); field_colon_05 Some(5); field_colon_06 Some(6); field_colon_07 Some(7);
+    field_colon_08 Some(8); field_colon_09 Some(9); field_colon_11 Some(11);
+    field_colon_12 Some(12); field_colon_13 Some(13); field_colon_14 Some(14); field_colon_15 Some(15);
+    field_colon_16 Some(16); field_colon_18 Some(18); field_colon_19 Some(19);
+    field_colon_20 Some(20); field_colon_21 Some(21); field_colon_22 Some(22); field_colon_23 Some(23);
+}
+
+/// `str::trim` in [`field_colon_10`]: any piece of the string that starts and ends on character
+/// boundaries — `trim` returns one of them, so this is a superset of what it can return. In
+/// `field` `trim` is called only on the pieces of a Connection value (`v.split(',')`), and its
+/// result is only compared with "close" and "keep-alive", so a superset of results covers every
+/// behaviour. Why: with the real `trim` (UTF-8 decoding from both ends of every piece) the
+/// colon-at-10 case — the only one where the name can be "connection" — ran out of memory in
+/// symbolic execution after about 2 h (14 GB, spark-kani-tmp, 14.12).
+fn trim_any(s: &str) -> &str {
+    let a: usize = kani::any();
+    let b: usize = kani::any();
+    kani::assume(a <= b && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b));
+    // SAFETY: a <= b <= len, both on character boundaries.
+    unsafe { s.get_unchecked(a..b) }
+}
+
+/// [`field_meets_its_spec`] with the colon at 10 — the length of "connection" — and `str::trim` by
+/// [`trim_any`]; the other positions are [`field_colon!`].
+#[kani::proof]
+#[kani::unwind(26)]
+#[kani::stub(core::slice::memchr::memchr, memchr_naive)]
+#[kani::stub(core::slice::memchr::memrchr, memrchr_naive)]
+#[kani::stub(str::split_once, split_once_at_colon)]
+#[kani::stub(str::trim, trim_any)]
+fn field_colon_10() {
+    field_meets_its_spec(Some(10));
+}
+
+/// `Vec::push` in [`field_colon_17`]: `push` when there is room — write the element at `len`,
+/// `len + 1` — and a failed check if there is none. The harness gives every list room for one
+/// more than it fills ([`FIELDS_BEFORE`] + 1) and `field` pushes at most one into each, so the
+/// check holds, and the proof checks it; nothing is assumed (the growth of a vector is not
+/// modelled). Why: CBMC cannot see that `push`'s "grow" branch never runs (the length is
+/// symbolic), and each grow is a new heap object with a copy of the old one; with the colon at
+/// 17 — the length of "transfer-encoding", the one case with a second push (`f.te`) — the solver
+/// ran out of memory after 42 min (14 GB, spark-kani-tmp, 14.12).
+fn push_in_room<T, A: core::alloc::Allocator>(v: &mut Vec<T, A>, x: T) {
+    let n = v.len();
+    assert!(n < v.capacity(), "push_in_room: no room");
+    // SAFETY: n < capacity, so the slot is inside the allocation and not initialised yet.
+    unsafe {
+        v.as_mut_ptr().add(n).write(x);
+        v.set_len(n + 1);
+    }
+}
+
+/// [`field_meets_its_spec`] with the colon at 17 — the length of "transfer-encoding" — and
+/// `Vec::push` by [`push_in_room`]; the other positions are [`field_colon!`].
+#[kani::proof]
+#[kani::unwind(26)]
+#[kani::stub(core::slice::memchr::memchr, memchr_naive)]
+#[kani::stub(core::slice::memchr::memrchr, memrchr_naive)]
+#[kani::stub(str::split_once, split_once_at_colon)]
+#[kani::stub(alloc::vec::Vec::push, push_in_room)]
+fn field_colon_17() {
+    field_meets_its_spec(Some(17));
+}
+
+/// What `te_refused` does for the versions `parse_end` lets through (1.0, 1.1): with a
+/// Content-Length, or in HTTP/1.0, the request is refused with 400 (RFC 9112 6.1).
+fn te_refused_spec(version: &str, clen: bool, r: Option<u16>) -> bool {
+    !(version == "HTTP/1.0" || clen) || r == Some(400)
+}
+
+/// `te_refused` meets [`te_refused_spec`] for any Transfer-Encoding values (up to three of any
+/// ASCII bytes up to 8 each): the three cases of the spec, each with its version and
+/// Content-Length as given (the values are not read in them).
+#[kani::proof]
+#[kani::unwind(10)]
+fn te_refused_meets_its_spec() {
+    let (mut a, mut b, mut c) = ([0u8; 8], [0u8; 8], [0u8; 8]);
+    let vals = [any_ascii(&mut a), any_ascii(&mut b), any_ascii(&mut c)];
+    let n: usize = kani::any();
+    kani::assume(n <= 3);
+    let te = &vals[..n];
+    assert!(te_refused_spec("HTTP/1.1", true, te_refused(te, "HTTP/1.1", true)));
+    assert!(te_refused_spec("HTTP/1.0", true, te_refused(te, "HTTP/1.0", true)));
+    assert!(te_refused_spec("HTTP/1.0", false, te_refused(te, "HTTP/1.0", false)));
+}
+
+/// `te_refused` in [`smuggle_lines_N`]: any answer [`te_refused_spec`] allows (the version is
+/// asserted to be one of the two it is proven for).
+fn te_refused_by_spec(_te: &[&str], version: &str, clen: bool) -> Option<u16> {
+    assert!(version == "HTTP/1.1" || version == "HTTP/1.0");
+    let r: Option<u16> = kani::any();
+    kani::assume(te_refused_spec(version, clen, r));
+    r
+}
+
+/// `field` in [`smuggle_lines_N`]: any outcome [`field_spec`] allows (its precondition
+/// [`field_pre`] asserted). The outcomes are drawn from: Host, Content-Length, TE values each
+/// either as before or as `field` may set them (the line's value, any length, the value added),
+/// one field more (a placeholder: the field list goes only to the app, the rules never read
+/// it), keep-alive and Expect any — every outcome of the real `field` on a line taken is among
+/// these, and [`field_spec`] keeps those it allows; a refusal leaves `parse_end` at once, so the
+/// state after one is not looked at.
+fn field_by_spec<'a>(l: &'a str, _version: &str, f: &mut Fields<'a>) -> Result<(), u16> {
+    let pre = view(f);
+    assert!(field_pre(&pre), "field_spec is proven up to FIELDS_BEFORE fields");
+    let r: Result<(), u16> = if kani::any() { Ok(()) } else { Err(kani::any()) };
+    if kani::any() {
+        f.host = Some(value_of(l));
+    }
+    if kani::any() {
+        f.clen = Some(kani::any());
+    }
+    if kani::any() {
+        f.te.push(value_of(l));
+    }
+    f.headers.push((String::new(), String::new()));
+    f.expect_continue = kani::any();
+    f.keep_alive = kani::any();
+    kani::assume(field_spec(l, &pre, &view(f), r));
+    r
+}
+
+/// The request line of [`smuggle_lines_N`]'s heads; the version's last digit is chosen.
+const REQ_LINE: &[u8] = b"GET / HTTP/1.1\r\n";
+/// Where the head's text (without its final blank line) and each line start; set by the harness.
+static mut HEAD_TEXT: usize = 0;
+static mut HEAD_LINES: usize = 0;
+static mut HEAD_FROM: usize = 0;
+/// The length of each header line of the head (the harness's `SL`).
+static mut HEAD_LINE_LEN: usize = 0;
+
+/// `split("\r\n")`'s search over a head of [`smuggle_lines_N`]: the request line, then lines of
+/// [`HEAD_LINE_LEN`] bytes each, CRLF after each. The harness fills the lines with bytes other than CR and
+/// LF, so these are the only CRLFs: the real search's answers. (No loop: the global unwinding
+/// bound stays at a line's length.)
+fn crlf_lines<'a: 'a, 'b: 'b>(s: &mut core::str::pattern::StrSearcher<'a, 'b>) -> Option<(usize, usize)> {
+    let h = s.haystack().as_bytes();
+    // SAFETY: Kani runs one thread.
+    let (text, lines, from, line) = unsafe { (HEAD_TEXT, HEAD_LINES, HEAD_FROM, HEAD_LINE_LEN) };
+    assert!(h.as_ptr() as usize == text && h.len() == REQ_LINE.len() - 2 + lines * (line + 2), "the split stub is for the harness's head only");
+    let at = if from == 0 { REQ_LINE.len() - 2 } else { from + line };
+    if at + 1 < h.len() {
+        assert!(h[at] == b'\r' && h[at + 1] == b'\n');
+        // SAFETY: Kani runs one thread.
+        unsafe { HEAD_FROM = at + 2 };
+        Some((at, at + 2))
+    } else {
+        // SAFETY: Kani runs one thread.
+        unsafe { HEAD_FROM = h.len() };
+        None
+    }
+}
+
+/// `find_end` for a head of [`smuggle_lines_N`]: its end, the only blank line (the lines have
+/// no CR or LF). `find_end` itself is proven on any bytes up to 32 (kani.spark-edge-core.http_framing).
+fn find_end_lines(b: &[u8]) -> Option<usize> {
+    // SAFETY: Kani runs one thread.
+    let text = unsafe { HEAD_TEXT };
+    assert!(b.as_ptr() as usize == text);
+    let n = b.len();
+    assert!(b[n - 4] == b'\r' && b[n - 3] == b'\n' && b[n - 2] == b'\r' && b[n - 1] == b'\n');
+    Some(n)
+}
+
+/// `str::from_utf8` on a head of [`smuggle_lines_N`]: the harness builds it of ASCII only, where
+/// the real one answers `Ok` with the same bytes.
+fn from_utf8_built(v: &[u8]) -> Result<&str, core::str::Utf8Error> {
+    // SAFETY: the harness's heads are ASCII.
+    Ok(unsafe { core::str::from_utf8_unchecked(v) })
+}
+
+/// The answer is forgotten, not dropped (as [`is_400`]).
+fn bad(p: &Parse) -> Option<u16> {
+    match p {
+        Parse::Bad(st) => Some(*st),
+        _ => None,
+    }
+}
+
+/// Any head of `N` header lines in any order: each line any `$len` ASCII bytes but CR and LF
+/// (24 — [`LINE`], the longest `field` is proven on — or 20)
+/// (a field of any name — Host, Content-Length, Transfer-Encoding in any case, or another, or
+/// not a field at all — with any value; a shorter field is the same with spaces after its value,
+/// which are not part of it), HTTP/1.1 or 1.0. With `field` and `te_refused` by their proven
+/// specifications ([`field_by_spec`], [`te_refused_by_spec`]), by `parse` and by `parse_head`:
+/// two Host lines — 400; two Content-Length lines — 400; and by `parse` (the body rules):
+/// Content-Length and Transfer-Encoding — 400; Transfer-Encoding in HTTP/1.0 — 400. A head
+/// either takes has exactly one Host line, and its host is that line's value without the port,
+/// lowercased, not empty (so a Host of only a port is refused).
+macro_rules! smuggle_lines {
+    ($name:ident, $n:literal, $len:literal, $unwind:literal) => {
+        #[kani::proof]
+        #[kani::unwind($unwind)]
+        #[kani::stub(core::str::from_utf8, from_utf8_built)]
+        #[kani::stub(core::slice::memchr::memchr, memchr_naive)]
+        #[kani::stub(core::slice::memchr::memrchr, memrchr_naive)]
+        #[kani::stub(<core::str::pattern::StrSearcher as core::str::pattern::Searcher>::next_match, crlf_lines)]
+        #[kani::stub(super::find_end, find_end_lines)]
+        #[kani::stub(str::split_once, split_once_ascii)]
+        #[kani::stub(str::rsplit_once, rsplit_once_ascii)]
+        #[kani::stub(super::field, field_by_spec)]
+        #[kani::stub(super::te_refused, te_refused_by_spec)]
+        #[kani::stub(alloc::vec::Vec::new, vec_new_with_room)]
+        #[kani::stub(alloc::vec::Vec::push, push_in_room)]
+        fn $name() {
+            const N: usize = $n;
+            const SL: usize = $len;
+            const LEN: usize = REQ_LINE.len() + N * (SL + 2) + 2;
+            let mut r = [0u8; LEN];
+            r[..REQ_LINE.len()].copy_from_slice(REQ_LINE);
+            let http10: bool = kani::any();
+            if http10 {
+                r[REQ_LINE.len() - 3] = b'0';
+            }
+            let mut k = 0;
+            while k < N {
+                let at = REQ_LINE.len() + k * (SL + 2);
+                let line: [u8; SL] = kani::any();
+                let mut i = 0;
+                while i < SL {
+                    kani::assume(line[i] < 0x80 && line[i] != b'\r' && line[i] != b'\n');
+                    i += 1;
+                }
+                r[at..at + SL].copy_from_slice(&line);
+                r[at + SL] = b'\r';
+                r[at + SL + 1] = b'\n';
+                k += 1;
+            }
+            r[LEN - 2] = b'\r';
+            r[LEN - 1] = b'\n';
+            // the lines as `field` gets them
+            // SAFETY: ASCII (assumed above).
+            let line = |k: usize| unsafe { core::str::from_utf8_unchecked(&r[REQ_LINE.len() + k * (SL + 2)..][..SL]) };
+            let (mut hosts, mut cls, mut tes, mut host_line) = (0, 0, 0, 0);
+            let mut k = 0;
+            while k < N {
+                if is_named(line(k), "host") {
+                    hosts += 1;
+                    host_line = k;
+                }
+                cls += is_named(line(k), "content-length") as usize;
+                tes += is_named(line(k), "transfer-encoding") as usize;
+                k += 1;
+            }
+            let mut body_rules = true;
+            for p in [parse as fn(&[u8]) -> Parse, parse_head] {
+                // SAFETY: Kani runs one thread.
+                unsafe {
+                    HEAD_TEXT = r.as_ptr() as usize;
+                    HEAD_LINES = N;
+                    HEAD_LINE_LEN = SL;
+                    HEAD_FROM = 0;
+                }
+                let a = p(&r);
+                if hosts >= 2 || cls >= 2 {
+                    assert!(bad(&a) == Some(400));
+                }
+                if body_rules && tes >= 1 && (cls >= 1 || http10) {
+                    assert!(bad(&a) == Some(400));
+                }
+                if let Parse::Ok(h) = &a {
+                    assert!(hosts == 1);
+                    let v = value_of(line(host_line));
+                    let name = v.rsplit_once(':').map_or(v, |(h, _)| h);
+                    assert!(!h.host.is_empty() && h.host.len() == name.len());
+                    let mut i = 0;
+                    while i < name.len() {
+                        assert!(h.host.as_bytes()[i] == name.as_bytes()[i].to_ascii_lowercase());
+                        i += 1;
+                    }
+                }
+                kani::cover!(matches!(a, Parse::Ok(_)), "a head is taken");
+                core::mem::forget(a);
+                body_rules = false;
+            }
+        }
+    };
+}
+smuggle_lines!(smuggle_lines_2, 2, 24, 26);
+smuggle_lines!(smuggle_lines_3, 3, 24, 26);
+smuggle_lines!(smuggle_lines_4, 4, 24, 26);
+// the same with lines of 20 bytes ("transfer-encoding:" and a 2-byte value still fit)
+smuggle_lines!(smuggle_lines_2_20, 2, 20, 22);
+smuggle_lines!(smuggle_lines_3_20, 3, 20, 22);
+
+/// The most lines [`smuggle_kinds`] takes (within [`field_pre`]: at most [`FIELDS_BEFORE`] before
+/// a line).
+const KIND_LINES: usize = FIELDS_BEFORE + 1;
+/// The longest value a line of [`smuggle_kinds`] has.
+const KIND_VALUE: usize = 8;
+/// Line `i` of [`smuggle_kinds`]: its kind and value (pointer and length in the harness's
+/// buffer), and which line `field` is asked about next; set by the harness.
+static mut KINDS: [Kind; KIND_LINES] = [Kind::Other; KIND_LINES];
+static mut VALUES: [(*const u8, usize); KIND_LINES] = [(core::ptr::null(), 0); KIND_LINES];
+static mut NEXT_LINE: usize = 0;
+static mut KIND_N: usize = 0;
+
+/// `field` in [`smuggle_kinds`]: line `i` (by the order `parse_end` asks, the head's order) is
+/// any line of kind `KINDS[i]` with value `VALUES[i]` — any outcome [`field_spec_kind`] allows for
+/// them (its precondition [`field_pre`] asserted), drawn as in [`field_by_spec`]. Every real line
+/// has some kind and value ([`field_spec`] is [`field_spec_kind`] of them), and the harness takes
+/// every kind and value, so this covers every line `field` may get. The value is a slice of the
+/// harness's own buffer, not of the line: `parse_end` reads the Host only by its bytes (character
+/// check, `rsplit_once(':')`, lowercasing into a new string), the TE values only through
+/// `te_refused` (by its specification here, which does not read them), and never by where they
+/// are in the head; [`field_spec_kind`] compares them by address and length with this same value.
+fn field_by_kind<'a>(l: &'a str, _version: &str, f: &mut Fields<'a>) -> Result<(), u16> {
+    // SAFETY: Kani runs one thread.
+    let (i, n) = unsafe { (NEXT_LINE, KIND_N) };
+    assert!(i < n && l == "x", "field is asked about the head's lines, in order");
+    // SAFETY: as above.
+    let (k, (at, len)) = unsafe { (KINDS[i], VALUES[i]) };
+    unsafe { NEXT_LINE = i + 1 };
+    // SAFETY: the harness's value buffer outlives `parse` (it is the harness's local), ASCII. (A
+    // pointer, not an address: an integer cast back to a pointer may point anywhere for CBMC.)
+    let v: &'a str = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(at, len)) };
+    let pre = view(f);
+    assert!(field_pre(&pre), "field_spec is proven up to FIELDS_BEFORE fields");
+    let r: Result<(), u16> = if kani::any() { Ok(()) } else { Err(kani::any()) };
+    if kani::any() {
+        f.host = Some(v);
+    }
+    if kani::any() {
+        f.clen = Some(kani::any());
+    }
+    if kani::any() {
+        f.te.push(v);
+    }
+    f.headers.push((String::new(), String::new()));
+    f.expect_continue = kani::any();
+    f.keep_alive = kani::any();
+    kani::assume(field_spec_kind(k, v, &pre, &view(f), r));
+    r
+}
+
+/// The smuggling rules on any head of `N` header lines of any kinds — Host, Content-Length,
+/// Transfer-Encoding, other — with any values up to [`KIND_VALUE`] ASCII bytes, in any order,
+/// HTTP/1.1 or HTTP/1.0 (`http10`): with `field` by [`field_by_kind`] (so by its proven
+/// specification, on lines of any length `field` is proven on) and `te_refused` by
+/// [`te_refused_by_spec`], by `parse` and by `parse_head`: two Host lines — 400; two
+/// Content-Length lines — 400; and by `parse` (the body rules): Content-Length and
+/// Transfer-Encoding — 400; Transfer-Encoding in HTTP/1.0 — 400. A head either takes has exactly
+/// one Host line, and its host is that line's value without the port, lowercased, not empty. The
+/// head's bytes are fixed (each line is `x`: `field` is the only reader of a line), so
+/// `split("\r\n")` and `find_end` are the real ones; `from_utf8` is [`from_utf8_ascii`] (it asserts
+/// every byte is ASCII, where the answer is the same bytes: the real one's validation branches on the
+/// buffer's alignment, which the model does not fix).
+fn smuggle_kinds<const N: usize>(http10: bool) {
+    // the head: request line, N lines "x", blank line
+    let mut r = [b'x'; 64];
+    let rl: &[u8] = if http10 { b"GET / HTTP/1.0\r\n" } else { REQ_LINE };
+    r[..rl.len()].copy_from_slice(rl);
+    let mut at = rl.len();
+    let mut k = 0;
+    while k < N {
+        r[at + 1] = b'\r';
+        r[at + 2] = b'\n';
+        at += 3;
+        k += 1;
+    }
+    r[at] = b'\r';
+    r[at + 1] = b'\n';
+    let head = &r[..at + 2];
+    // the lines' kinds and values
+    let mut bufs = [[0u8; KIND_VALUE]; KIND_LINES];
+    let (mut hosts, mut cls, mut tes, mut host_line) = (0, 0, 0, 0);
+    let mut k = 0;
+    while k < N {
+        let kind = match kani::any::<u8>() % 4 {
+            0 => Kind::Host,
+            1 => Kind::ContentLength,
+            2 => Kind::TransferEncoding,
+            _ => Kind::Other,
+        };
+        let b: [u8; KIND_VALUE] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= KIND_VALUE);
+        let mut i = 0;
+        while i < KIND_VALUE {
+            kani::assume(b[i] < 0x80);
+            i += 1;
+        }
+        bufs[k] = b;
+        // SAFETY: Kani runs one thread.
+        unsafe {
+            KINDS[k] = kind;
+            VALUES[k] = (bufs[k].as_ptr(), len);
+        }
+        if kind == Kind::Host {
+            hosts += 1;
+            host_line = k;
+        }
+        cls += (kind == Kind::ContentLength) as usize;
+        tes += (kind == Kind::TransferEncoding) as usize;
+        k += 1;
+    }
+    let mut body_rules = true;
+    for p in [parse as fn(&[u8]) -> Parse, parse_head] {
+        // SAFETY: Kani runs one thread.
+        unsafe {
+            NEXT_LINE = 0;
+            KIND_N = N;
+        }
+        let a = p(head);
+        if hosts >= 2 || cls >= 2 {
+            assert!(bad(&a) == Some(400));
+        }
+        if body_rules && tes >= 1 && (cls >= 1 || http10) {
+            assert!(bad(&a) == Some(400));
+        }
+        if let Parse::Ok(h) = &a {
+            assert!(hosts == 1);
+            // SAFETY: as in field_by_kind.
+            let v = unsafe { core::str::from_utf8_unchecked(&bufs[host_line][..VALUES[host_line].1]) };
+            let name = v.rsplit_once(':').map_or(v, |(h, _)| h);
+            assert!(!h.host.is_empty() && h.host.len() == name.len());
+            let mut i = 0;
+            while i < name.len() {
+                assert!(h.host.as_bytes()[i] == name.as_bytes()[i].to_ascii_lowercase());
+                i += 1;
+            }
+        }
+        kani::cover!(matches!(a, Parse::Ok(_)), "a head is taken");
+        core::mem::forget(a);
+        body_rules = false;
+    }
+}
+
+macro_rules! smuggle_kinds {
+    ($($name:ident $n:literal $http10:literal $unwind:literal;)*) => {$(
+        #[kani::proof]
+        // the head is 16 + 3N + 2 bytes (the unwind covers it), the values 8; loops over the values
+        // get 9 by --unwindset (formal/kani_unwindset_run.sh), the unwinding checks stay on
+        #[kani::unwind($unwind)]
+        #[kani::stub(core::str::from_utf8, from_utf8_ascii)]
+        #[kani::stub(core::slice::memchr::memchr, memchr_naive)]
+        #[kani::stub(core::slice::memchr::memrchr, memrchr_naive)]
+        #[kani::stub(str::rsplit_once, rsplit_once_ascii)]
+        #[kani::stub(super::field, field_by_kind)]
+        #[kani::stub(super::te_refused, te_refused_by_spec)]
+        #[kani::stub(alloc::vec::Vec::new, vec_new_with_room)]
+        #[kani::stub(alloc::vec::Vec::push, push_in_room)]
+        fn $name() {
+            smuggle_kinds::<$n>($http10);
+        }
+    )*};
+}
+// NOT proven (kani.spark-edge-core.http_smuggling is did_not_fit): on the same code 2_11 is
+// green in one checkout and fails five __rust_dealloc checks in another (only the crate hash
+// differs); 3_10 and 4_11 fail the same way. See the registry entry.
+smuggle_kinds! {
+    smuggle_kinds_2_11 2 false 34; smuggle_kinds_2_10 2 true 34;
+    smuggle_kinds_3_11 3 false 34; smuggle_kinds_3_10 3 true 34;
+    smuggle_kinds_4_11 4 false 34; smuggle_kinds_4_10 4 true 34;
+}

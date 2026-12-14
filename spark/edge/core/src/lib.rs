@@ -5,8 +5,9 @@
 //! `no_std` + `alloc`; the PD (edge/pd) gives it packets, a clock and randomness. Requests go to
 //! the cell manager (cells.rs, docs/EDGE_CELLS.md) when the PD has the rings to it.
 #![no_std]
-// Kani proofs (http_kani.rs) name the substring searcher they stub
-#![cfg_attr(kani, feature(pattern, slice_internals))]
+// Kani proofs (http_kani.rs) name the substring searcher they stub, and `Allocator` for the
+// generic `Vec::push` stub
+#![cfg_attr(kani, feature(pattern, slice_internals, allocator_api))]
 extern crate alloc;
 
 pub mod cells;

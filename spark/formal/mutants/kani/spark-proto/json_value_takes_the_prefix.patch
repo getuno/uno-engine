@@ -1,0 +1,11 @@
+--- a/crates/spark-proto/src/lib.rs
++++ b/crates/spark-proto/src/lib.rs
+@@ -1975,7 +1975,7 @@
+             }
+             ve += 1;
+         }
+-        return (ve < head.len()).then(|| head[vs..ve].to_vec());
++        return (ve < head.len()).then(|| head[..=ve].to_vec());
+     }
+     None
+ }

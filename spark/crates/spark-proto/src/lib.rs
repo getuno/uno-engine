@@ -8,6 +8,7 @@
 //! (wasi:http, docs/COMPONENTS.md) are the exception that proves it: their HTTP heads travel as
 //! the typed [`ReqHead`] / [`RespHead`] (postcard), so the cell still never parses JSON.
 #![no_std]
+#![cfg_attr(kani, feature(stmt_expr_attributes, proc_macro_hygiene))]
 
 extern crate alloc;
 
@@ -1920,6 +1921,7 @@ pub fn request_bearer(head: &[u8]) -> Option<Vec<u8>> {
 /// whose name matches case-insensitively; a value with a backslash escape → `None`.
 fn json_header_value(head: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     let mut i = 0;
+    #[cfg_attr(kani, kani::loop_invariant(i <= head.len()))]
     while i < head.len() {
         // A string token: `"…"` with no escapes (a header name never has any).
         if head[i] != b'"' {
@@ -1929,6 +1931,7 @@ fn json_header_value(head: &[u8], name: &[u8]) -> Option<Vec<u8>> {
         let start = i + 1;
         let mut j = start;
         let mut escaped = false;
+        #[cfg_attr(kani, kani::loop_invariant(start <= j && j <= head.len() + 1 && start <= head.len()))]
         while j < head.len() && head[j] != b'"' {
             if head[j] == b'\\' {
                 escaped = true;
@@ -1948,6 +1951,7 @@ fn json_header_value(head: &[u8], name: &[u8]) -> Option<Vec<u8>> {
         // `"name"` followed by `,` and the value string: a pair. (`"name":` would be an object key,
         // not a header; the request's own JSON values are never header pairs.)
         let mut k = i;
+        #[cfg_attr(kani, kani::loop_invariant(k <= head.len()))]
         while k < head.len() && (head[k] == b' ' || head[k] == b'\n' || head[k] == b'\r' || head[k] == b'\t') {
             k += 1;
         }
@@ -1955,6 +1959,7 @@ fn json_header_value(head: &[u8], name: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         k += 1;
+        #[cfg_attr(kani, kani::loop_invariant(k <= head.len()))]
         while k < head.len() && (head[k] == b' ' || head[k] == b'\n' || head[k] == b'\r' || head[k] == b'\t') {
             k += 1;
         }
@@ -1963,6 +1968,7 @@ fn json_header_value(head: &[u8], name: &[u8]) -> Option<Vec<u8>> {
         }
         let vs = k + 1;
         let mut ve = vs;
+        #[cfg_attr(kani, kani::loop_invariant(1 <= vs && vs <= ve && ve <= head.len()))]
         while ve < head.len() && head[ve] != b'"' {
             if head[ve] == b'\\' {
                 return None;

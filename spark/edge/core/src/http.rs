@@ -117,60 +117,18 @@ fn parse_end(b: &[u8], end: usize, body_rules: bool) -> Parse {
     if !token(method) || !path.starts_with('/') || path.bytes().any(|c| c <= b' ' || c == 0x7f) {
         return Parse::Bad(400);
     }
-    let mut keep_alive = match version {
+    let keep_alive = match version {
         "HTTP/1.1" => true,
         "HTTP/1.0" => false,
         _ => return Parse::Bad(505),
     };
-    let (mut host, mut clen, mut expect_continue) = (None::<&str>, None::<usize>, false);
-    let mut te: Vec<&str> = Vec::new();
-    let mut headers = Vec::new();
+    let mut f = Fields { host: None, clen: None, te: Vec::new(), expect_continue: false, keep_alive, headers: Vec::new() };
     for l in lines {
-        if l.starts_with(' ') || l.starts_with('\t') {
-            return Parse::Bad(400); // obsolete folding
-        }
-        let (k, v) = match l.split_once(':') {
-            Some((k, v)) if token(k) => (k, v.trim_matches(|c| c == ' ' || c == '\t')),
-            _ => return Parse::Bad(400),
-        };
-        // a bare CR or LF inside a line, or a NUL: never valid, and the app must not see it
-        if v.bytes().any(|c| c == b'\r' || c == b'\n' || c == 0) {
-            return Parse::Bad(400);
-        }
-        if headers.len() == spark_proto::MAX_PAIRS {
-            return Parse::Bad(431);
-        }
-        headers.push((k.to_ascii_lowercase(), String::from(v)));
-        if k.eq_ignore_ascii_case("host") {
-            if host.is_some() {
-                return Parse::Bad(400);
-            }
-            host = Some(v);
-        } else if k.eq_ignore_ascii_case("content-length") {
-            let n = match v.parse::<usize>() {
-                Ok(n) if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) => n,
-                _ => return Parse::Bad(400),
-            };
-            if clen.is_some() {
-                return Parse::Bad(400);
-            }
-            clen = Some(n);
-        } else if k.eq_ignore_ascii_case("transfer-encoding") {
-            te.push(v);
-        } else if k.eq_ignore_ascii_case("expect") {
-            // RFC 9110 10.1.1: the only expectation there is; a 1.0 client gets no 100
-            expect_continue = v.eq_ignore_ascii_case("100-continue") && version == "HTTP/1.1";
-        } else if k.eq_ignore_ascii_case("connection") {
-            for t in v.split(',') {
-                let t = t.trim();
-                if t.eq_ignore_ascii_case("close") {
-                    keep_alive = false;
-                } else if t.eq_ignore_ascii_case("keep-alive") && version == "HTTP/1.0" {
-                    keep_alive = true;
-                }
-            }
+        if let Err(st) = field(l, version, &mut f) {
+            return Parse::Bad(st);
         }
     }
+    let Fields { host, clen, te, expect_continue, keep_alive, headers } = f;
     let host = match host {
         Some(h) if !h.is_empty() && h.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-' || c == b':') => h,
         _ => return Parse::Bad(400),
@@ -192,6 +150,66 @@ fn parse_end(b: &[u8], end: usize, body_rules: bool) -> Parse {
         return Parse::Bad(400);
     }
     Parse::Ok(Head { method: method.into(), path: path.into(), host, keep_alive, headers, head_len: end, body_len, chunked, expect_continue, http10: version == "HTTP/1.0" })
+}
+
+/// What the header fields of a request say, as [`field`] reads them one by one.
+struct Fields<'a> {
+    host: Option<&'a str>,
+    clen: Option<usize>,
+    te: Vec<&'a str>,
+    expect_continue: bool,
+    keep_alive: bool,
+    headers: Vec<(String, String)>,
+}
+
+/// One header field line `l` (CRLF not included) of a request of HTTP `version`, into `f`; the
+/// status to refuse the request with.
+fn field<'a>(l: &'a str, version: &str, f: &mut Fields<'a>) -> Result<(), u16> {
+    if l.starts_with(' ') || l.starts_with('\t') {
+        return Err(400); // obsolete folding
+    }
+    let (k, v) = match l.split_once(':') {
+        Some((k, v)) if token(k) => (k, v.trim_matches(|c| c == ' ' || c == '\t')),
+        _ => return Err(400),
+    };
+    // a bare CR or LF inside a line, or a NUL: never valid, and the app must not see it
+    if v.bytes().any(|c| c == b'\r' || c == b'\n' || c == 0) {
+        return Err(400);
+    }
+    if f.headers.len() == spark_proto::MAX_PAIRS {
+        return Err(431);
+    }
+    f.headers.push((k.to_ascii_lowercase(), String::from(v)));
+    if k.eq_ignore_ascii_case("host") {
+        if f.host.is_some() {
+            return Err(400);
+        }
+        f.host = Some(v);
+    } else if k.eq_ignore_ascii_case("content-length") {
+        let n = match v.parse::<usize>() {
+            Ok(n) if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) => n,
+            _ => return Err(400),
+        };
+        if f.clen.is_some() {
+            return Err(400);
+        }
+        f.clen = Some(n);
+    } else if k.eq_ignore_ascii_case("transfer-encoding") {
+        f.te.push(v);
+    } else if k.eq_ignore_ascii_case("expect") {
+        // RFC 9110 10.1.1: the only expectation there is; a 1.0 client gets no 100
+        f.expect_continue = v.eq_ignore_ascii_case("100-continue") && version == "HTTP/1.1";
+    } else if k.eq_ignore_ascii_case("connection") {
+        for t in v.split(',') {
+            let t = t.trim();
+            if t.eq_ignore_ascii_case("close") {
+                f.keep_alive = false;
+            } else if t.eq_ignore_ascii_case("keep-alive") && version == "HTTP/1.0" {
+                f.keep_alive = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Why a request with Transfer-Encoding (the values of its fields, in order) is refused, if it is:

@@ -522,11 +522,78 @@ fn request_bearer_reads_any_typed_head() {
 /// read as the gateway's JSON by the real, hand-written reader (`json_header_value`), on any head
 /// of up to 28 bytes (the shortest JSON head that carries a token is 26): no panic; a token it
 /// returns is as in [`bearer_ok`].
+/// `[u8]::eq_ignore_ascii_case` in the JSON reader's proofs: its definition (same length, the
+/// same bytes after `to_ascii_lowercase`) written without a loop, for slices of up to 16 bytes
+/// (asserted: a longer pair of equal length fails the proof, never passes). Any loop in a function
+/// called from the reader's outer loop — core's own body, or an index loop — is flagged by the
+/// loop contracts' write-set check (its locals are not in the outer loop's write set), so the
+/// comparison is spelled out. The reader compares a token with `authorization` (13 bytes): a
+/// token of another length is unequal before any byte is read. Equal to core's on any two slices
+/// of up to 16 bytes: [`eq_ignore_ascii_case_stub_is_core`].
+fn eq_ignore_ascii_case_stub(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    assert!(a.len() <= 16, "the stub covers slices of up to 16 bytes");
+    macro_rules! at {
+        ($($k:literal)*) => { $( ($k >= a.len() || a[$k].to_ascii_lowercase() == b[$k].to_ascii_lowercase()) )&&* };
+    }
+    at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+}
+
+/// [`eq_ignore_ascii_case_stub`] is core's `[u8]::eq_ignore_ascii_case`: any two slices of up
+/// to 16 bytes (the reader compares tokens with `authorization`, 13), any bytes.
+#[kani::proof]
+#[kani::unwind(18)]
+fn eq_ignore_ascii_case_stub_is_core() {
+    let (a, n) = bytes::<16>();
+    let (b, m) = bytes::<16>();
+    assert!(eq_ignore_ascii_case_stub(&a[..n], &b[..m]) == a[..n].eq_ignore_ascii_case(&b[..m]));
+}
+
+/// Heads the JSON reader's proof takes: any bytes, any length up to this.
+const JSON_HEAD: usize = 64;
+/// Heads [`request_bearer_reads_any_json_head`] takes (the token checks after the reader walk the
+/// value byte by byte: with 64 the solver had not finished in 45 min).
+const BEARER_HEAD: usize = 28;
+
+/// The gateway's JSON head reader behind [`request_bearer`] (`json_header_value`, the product
+/// code with its loop invariants, `#[cfg_attr(kani, kani::loop_invariant(..))]`, checked here:
+/// base and step) on any head of up to [`JSON_HEAD`] bytes: no panic, it ends, and a value it
+/// returns is shorter than the head. This is the specification [`json_value_shorter`] stands on.
+#[kani::proof]
+#[kani::unwind(16)]
+#[kani::stub(<[u8]>::eq_ignore_ascii_case, eq_ignore_ascii_case_stub)]
+fn json_header_value_is_shorter() {
+    let (b, n) = bytes::<JSON_HEAD>();
+    if let Some(v) = crate::json_header_value(&b[..n], b"authorization") {
+        assert!(v.len() < n);
+    }
+}
+
+/// `json_header_value` in [`request_bearer_reads_any_json_head`]: nothing, or any bytes shorter
+/// than the head — every answer of the real reader is among these ([`json_header_value_is_shorter`]).
+fn json_value_shorter(head: &[u8], _name: &[u8]) -> Option<Vec<u8>> {
+    if !kani::any::<bool>() {
+        return None;
+    }
+    let v: [u8; JSON_HEAD] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len < head.len());
+    Some(v[..len].to_vec())
+}
+
+/// The bearer token of a request head in the gateway's JSON form ([`request_bearer`] when the
+/// postcard decoding refuses), on any head of up to [`BEARER_HEAD`] bytes: no panic; a token it
+/// returns is not empty, has no whitespace at either end, and is shorter than the head by at least
+/// `"Bearer "`. The reader is [`json_value_shorter`] (its specification, proved on the real reader
+/// by [`json_header_value_is_shorter`]).
 #[kani::proof]
 #[kani::unwind(30)]
 #[kani::stub(postcard::from_bytes, from_bytes_json)]
+#[kani::stub(crate::json_header_value, json_value_shorter)]
 fn request_bearer_reads_any_json_head() {
-    let (b, n) = bytes::<28>();
+    let (b, n) = bytes::<BEARER_HEAD>();
     if let Some(t) = request_bearer(&b[..n]) {
         bearer_ok(&t, n);
     }
@@ -675,3 +742,4 @@ fn assembly_never_takes_more_than_its_limit() {
         }
     }
 }
+
