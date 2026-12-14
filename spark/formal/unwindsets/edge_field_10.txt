@@ -1,0 +1,3 @@
+memcmp.0:9
+_RNvNtNtCs8xvirJzNMvV_4core5slice6memchr6memchr{C}.0:26
+_RNvXs_NtNtCs8xvirJzNMvV_4core3str7patternNtB4_12CharSearcherNtB4_8Searcher10next_match{C}.0:2

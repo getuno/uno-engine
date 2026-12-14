@@ -267,7 +267,7 @@ Command: `cargo kani -p spark-proto --exact --harness kani_proofs::<name>`.
 Commands: as above; `fetch_call_reads_any_cell_bytes` and `request_bearer_reads_any_typed_head` also take
 `-Z stubbing` and a `--unwindset` for the loops over the header list; `json_header_value_is_shorter`,
 `eq_ignore_ascii_case_stub_is_core` and `request_bearer_reads_any_json_head` take `-Z stubbing -Z loop-contracts`; the exact commands are in
-`formal/REGISTRY.toml` (entries `kani.spark-proto.*`). The `--unwindset` names are compiler-generated loop
+`formal/COMMANDS.md` (entries `kani.spark-proto.*`). The `--unwindset` names are compiler-generated loop
 names: they change with the Rust toolchain.
 
 Assumptions:
@@ -303,7 +303,7 @@ Assumptions:
 
 `fetch/core/src/dns.rs`, harnesses in `fetch/core/src/dns_kani.rs`, run through `fetch/core/kani`.
 Command: `cd fetch/core/kani && cargo kani -Z stubbing -Z unstable-options --exact --harness
-dns::kani_proofs::<name>`, with the `--unwindset` from `formal/REGISTRY.toml` (entries
+dns::kani_proofs::<name>`, with the `--unwindset` from `formal/COMMANDS.md` (entries
 `kani.spark-fetch.dns_read_name` and `kani.spark-fetch.dns_parse`). Use a clean `CARGO_TARGET_DIR`: a target shared with a broken copy
 can hand back the broken build.
 
@@ -377,10 +377,10 @@ These harnesses are in the tree. They are not counted as proved.
 
 | Harness | Boundary | What it would prove | Result |
 |---|---|---|---|
-| `smuggle_kinds_2_11`, `smuggle_kinds_2_10`, `smuggle_kinds_3_11`, `smuggle_kinds_3_10`, `smuggle_kinds_4_11` (`edge/core`) | B1 | the request head as a whole, safety only: two `Host`, two `Content-Length`, `Content-Length` with `Transfer-Encoding`, and `Transfer-Encoding` in HTTP/1.0 are refused with `400`; an accepted head has exactly one `Host`, and the host is its value. That a valid request is accepted is not part of it (the specification allows `400` on any line); unit tests in `http.rs` cover that | Proved in parts and composed by the kind of each header line: each line through the header field parser's specification (`field_by_kind`), values any ASCII bytes up to 8, 2 to 4 lines, the real line split and head end. **The result depends on the build.** In one checkout of the tree, 2 lines (HTTP/1.1 and 1.0) and 3 lines (HTTP/1.1) pass: 2,553 checks, 0 failed, 2.5 to 5 min, 5.5 to 8.7 GB. In other checkouts of the same code, where only the compiler's crate hash differs, the same harnesses report 5 failed checks, all in the standard library's memory release (`__rust_dealloc`), none in our code or in the harness's own checks. The traces point to a fault in the model, but that is not confirmed. Not resolved, so not counted. The parts were run on the final tree: the header field parser `field` meets its specification on any line up to 24 bytes (25 harnesses, one per position of the first `:`, 1,601 to 1,634 checks each, 0 failed; position 10 took 36 min and 15.5 GB). The version over raw bytes (each line any bytes) ran out of memory at 2 lines of 20 bytes (14.6 GB after 2 h 48 min). Numbers and commands: `formal/REGISTRY.toml`, entry `kani.spark-edge-core.http_smuggling`. |
+| `smuggle_kinds_2_11`, `smuggle_kinds_2_10`, `smuggle_kinds_3_11`, `smuggle_kinds_3_10`, `smuggle_kinds_4_11` (`edge/core`) | B1 | the request head as a whole, safety only: two `Host`, two `Content-Length`, `Content-Length` with `Transfer-Encoding`, and `Transfer-Encoding` in HTTP/1.0 are refused with `400`; an accepted head has exactly one `Host`, and the host is its value. That a valid request is accepted is not part of it (the specification allows `400` on any line); unit tests in `http.rs` cover that | Proved in parts and composed by the kind of each header line: each line through the header field parser's specification (`field_by_kind`), values any ASCII bytes up to 8, 2 to 4 lines, the real line split and head end. **The result depends on the build.** In one checkout of the tree, 2 lines (HTTP/1.1 and 1.0) and 3 lines (HTTP/1.1) pass: 2,553 checks, 0 failed, 2.5 to 5 min, 5.5 to 8.7 GB. In other checkouts of the same code, where only the compiler's crate hash differs, the same harnesses report 5 failed checks, all in the standard library's memory release (`__rust_dealloc`), none in our code or in the harness's own checks. The traces point to a fault in the model, but that is not confirmed. Not resolved, so not counted. The parts were run on the final tree: the header field parser `field` meets its specification on any line up to 24 bytes (25 harnesses, one per position of the first `:`, 1,601 to 1,634 checks each, 0 failed; position 10 took 36 min and 15.5 GB). The version over raw bytes (each line any bytes) ran out of memory at 2 lines of 20 bytes (14.6 GB after 2 h 48 min). Commands: `formal/COMMANDS.md`, entry `kani.spark-edge-core.http_smuggling`. |
 | `te_refused_is_rfc9112`, `te_unfit_04`, `te_unfit_10` (`edge/core`) | B1 | the `Transfer-Encoding` decision equals the RFC 9112 model on any bytes, and on two more fixed lists | no result in 120 to 900 s on 4 GB |
 
-Commands for these are in `formal/REGISTRY.toml`. Their behaviour on hostile input is covered by
+Commands for these are in `formal/COMMANDS.md`. Their behaviour on hostile input is covered by
 `b7_proptest`, `b8_proptest`, `b12_proptest` and the fuzz targets, not by a proof.
 
 ## Out of scope
