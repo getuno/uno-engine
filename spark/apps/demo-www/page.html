@@ -403,15 +403,15 @@ sup a{text-decoration:none;color:var(--violet-ink);font-size:.5em;vertical-align
 <main>
 <div class="hero hb"><div class="wrap"><div class="hgrid">
 <div><p class="eye"><i>U</i>Uno Engine</p>
-<h1>Run code with no OS on bare metal, <span>and formally verified.</span><sup><a href="#fine">1</a></sup></h1>
-<p class="lede">Each function gets its own cell on seL4. No Linux, no hypervisor, no containers underneath. This page runs on it.</p>
-<div class="ctas"><a class="b3 b3-main" href="#demo">Live demo ↓</a><a class="b3 b3-line" href="#open">See source</a></div></div>
+<h1>Run code on bare metal. <span>No OS. Formally verified isolation.</span><sup><a href="#fine">1</a></sup></h1>
+<p class="lede">Each function gets its own cell on seL4. No Linux, no hypervisor, no containers. This page runs on it.</p>
+<div class="ctas"><a class="b3 b3-main" href="#demo">Live demo ↓</a><a class="b3 b3-line" href="#open">View source</a></div></div>
 <div class="bign">
 <div><b>1.8 MiB</b><span>memory per isolated function<br><i>Firecracker: 14–78 MiB</i></span></div>
 <div><b>9 ms</b><span>first call, p50, over the internet</span></div>
 <div><b>0</b><span>lines of Linux on this server</span></div>
 </div></div>
-<p class="fn"><a href="#fine">¹</a> seL4's proofs don't yet cover x86 with several cores; details below.</p></div></div>
+<p class="fn"><a href="#fine">¹</a> seL4's proofs don't cover multi-core x86 yet — details below.</p></div></div>
 
 <div class="wrap">
 <section id="demo">

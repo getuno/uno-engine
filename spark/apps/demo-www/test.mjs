@@ -61,7 +61,7 @@ await test('the page claims no more than the build is (REVIEW-DEMO-ABUSE-3 §4.4
   assert.match(t, /<title>Uno Engine — run code with no OS on bare metal<\/title>/, 'the title of the one-page');
   // The one-page keeps its headline, footnoted to "What we don't claim yet", and the
   // roadmap heading about seL4; any other "verified" claim about this build fails.
-  const u = t.replace('and formally verified.</span><sup><a href="#fine">1</a></sup>', '').replace('<h2>From a verified kernel to verified apps</h2>', '');
+  const u = t.replace('No OS. Formally verified isolation.</span><sup><a href="#fine">1</a></sup>', '').replace('<h2>From a verified kernel to verified apps</h2>', '');
   assert.ok(!/formally (proven|verified)|verified (kernel|build|engine)/i.test(u), 'a "verified" claim about the build');
   assert.ok(t.includes('<b>The proof doesn\'t cover this server yet</b>'), 'the fine print the footnote points to');
   assert.ok(!/verified microkernel/i.test(t), '"verified microkernel" on the page');
